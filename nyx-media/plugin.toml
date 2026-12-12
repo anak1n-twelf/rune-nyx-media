@@ -1,6 +1,6 @@
 id = "nyx-media"
 name = "Nyx Media"
-version = "0.9.0"
+version = "0.9.1"
 contract = "1.15"
 description = "Stores Nyx media provider keys in the OS keyring, builds reAPI, CometAPI and OpenAI media requests, creates and checks media jobs with an explicit spend guard, saves the generated files, and shows each provider's balance."
 entry = "init.js"

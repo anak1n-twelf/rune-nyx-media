@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.1
+
+- **English approval line:** the note `nyx_media_generate` returns for a draft now asks the agent for one fixed
+  English line, "Press Generate in the Nyx Media panel.", instead of wording it in the conversation's language.
+- **Docs:** the repository README is now in English and Spanish, with a language switch.
+
 ## 0.9.0
 
 A human approves before anything is spent.
