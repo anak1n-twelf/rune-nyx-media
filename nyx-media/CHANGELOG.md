@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.2
 
 - **Nano Banana 3 on both providers:** `gemini-nano-banana-3` now builds on reAPI (wire ids
   `nano-banana-3` and the token-billed `nano-banana-3-official`, with task, aspect ratio, 1k-8k resolution,
