@@ -3,7 +3,7 @@
 Genera imágenes, vídeo y música desde el chat de OpenCode con reAPI, CometAPI y OpenAI, y aprueba cada generación
 con un clic antes de que se cobre nada.
 
-[English](README.md) · [Repositorio](../README.md) · [Privacidad](PRIVACY.md) · [Cambios](CHANGELOG.md)
+[English](README.md) · [Repositorio (README completo en español)](../README.es.md) · [Privacidad](PRIVACY.md) · [Cambios](CHANGELOG.md)
 
 ![Nyx Media: cuatro variantes de Midjourney en el chat y el panel de trabajos al lado](docs/images/hero.jpg)
 

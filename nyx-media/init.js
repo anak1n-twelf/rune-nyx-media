@@ -984,7 +984,8 @@ module.exports = plugin.defineWindow((ctx) => {
           card: card,
           note:
             "Nothing was sent or charged yet. The approval card is open in the Nyx Media side panel, in front;" +
-            " the user presses Generate or Cancel there. Tell the user that in one line. Do not paste the card" +
+            " the user presses Generate or Cancel there. Tell the user in one line, in English: \"Press Generate in the" +
+            " Nyx Media panel.\" Do not paste the card" +
             " block: Rune draws custom code blocks only for its own ui fences, so it would show as plain code." +
             " Do not call nyx_media_generate again for this request. After approval the plugin creates the job," +
             " watches it, saves the files and notifies the user. Then wait in short calls with nyx_media_pending" +

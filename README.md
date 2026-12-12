@@ -10,9 +10,11 @@ generation with one click before anything is charged.**
 [![OpenCode Rune](https://img.shields.io/badge/OpenCode%20Rune-JS%20contract%201.15-6f42c1)](https://github.com/anomalyco/opencode-rune)
 [![Platform](https://img.shields.io/badge/platform-Windows-2ea44f)](#requirements)
 
+**English** · **[Español](README.es.md)**
+
 [Feature tour](#feature-tour) · [Providers and models](#providers-and-models) · [Install](#install) ·
 [Install with an agent](#install-with-an-agent) · [Updating](#updating) · [Repository](#repository-layout) ·
-[Docs](#project-docs) · [Español](nyx-media/README.es.md)
+[Docs](#project-docs)
 
 </div>
 
@@ -204,7 +206,7 @@ plugin store, outside the folder, so both survive an update.
 
 ## Project docs
 
-- [Plugin guide and reference](nyx-media/README.md) · [Guía en español](nyx-media/README.es.md)
+- [Plugin guide and reference](nyx-media/README.md) · [README en español](README.es.md)
 - [Privacy](nyx-media/PRIVACY.md): what is stored, where, and what is sent to each provider
 - [Changelog](nyx-media/CHANGELOG.md)
 - [Security policy](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md)
