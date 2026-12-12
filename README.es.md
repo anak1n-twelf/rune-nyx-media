@@ -114,6 +114,7 @@ Modelos que el plugin conoce hoy, por proveedor y tipo:
 | reAPI | Imagen | `midjourney` | Versiones 8.2, 8.1, 7, 6.1, 6, 5.2, 5.1 · Niji · relax / fast / turbo · relación de aspecto, stylize, chaos, weird, seed, prompt negativo, raw, HD, draft, tile, imágenes de referencia · 4 variantes por trabajo |
 | reAPI | Imagen | `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst` y el resto de la familia GPT Image | Tamaño, calidad, complejidad, fondo, formato de salida, imágenes de referencia y máscaras |
 | reAPI | Imagen | `nano-banana-2.1` | Relación de aspecto, resolución 1K / 2K / 4K, nivel de razonamiento, búsqueda, imágenes de referencia |
+| reAPI | Imagen | `nano-banana-3` (o `gemini-nano-banana-3`), `nano-banana-3-official` | Generar, reescalar o separar en capas SVG · 15 relaciones de aspecto · de 1K a 8K · fondo transparente · hasta 14 imágenes y 10 vídeos de referencia · máscara · búsqueda · nivel de razonamiento |
 | reAPI | Vídeo | `doubao-seedance-2.5-face` | Tamaño, 480p–1080p, 4–30 s, audio, formato de salida, imágenes de referencia |
 | reAPI | Vídeo | `veo3.1-fast`, `veo3.1-fast-official`, `veo3.1-quality-official` | Relación de aspecto, resolución hasta 4K, audio en las variantes oficiales |
 | reAPI | Vídeo | `kling-3-0` | Relación de aspecto, 3–15 s, standard / pro / 4K, sonido |
@@ -121,6 +122,7 @@ Modelos que el plugin conoce hoy, por proveedor y tipo:
 | reAPI | Música | `suno-sounds` | Efectos de sonido y loops: tonalidad, tempo, loop |
 | CometAPI | Imagen | `seedream-*` (por ejemplo `seedream-5-0-pro-260628`) | Tamaño, formato de salida, marca de agua |
 | CometAPI | Imagen | `flux-*` | Solo prompt |
+| CometAPI | Imagen | `gemini-nano-banana-3` | Construcción de la petición: relación de aspecto, resolución, imágenes de referencia, fondo, formato de salida |
 | CometAPI | Vídeo | `seedance-2-5` | Duración y tamaño |
 | CometAPI | Vídeo | `veo3.1`, `veo3.1-fast` | Duración y tamaño |
 | CometAPI | Vídeo | `minimax-h3`, `minimax-h3-max` | Duración y tamaño |
@@ -132,7 +134,7 @@ Modelos que el plugin conoce hoy, por proveedor y tipo:
 
 Las opciones se comprueban contra cada modelo antes de enviar nada: una opción que el modelo no admite, o un valor
 fuera de su rango, se rechaza con la lista de valores válidos, así que una errata nunca cuesta créditos. Los
-modelos que responden en la misma petición (OpenAI y la familia GPT Image de CometAPI) no tienen un trabajo que
+modelos que responden en la misma petición (OpenAI, y la familia GPT Image y Nano Banana 3 de CometAPI) no tienen un trabajo que
 seguir, así que la herramienta de generar los rechaza; sus peticiones se pueden construir e inspeccionar igualmente.
 
 ## Instalación

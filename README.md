@@ -110,6 +110,7 @@ Models the plugin knows today, by provider and kind:
 | reAPI | Image | `midjourney` | Versions 8.2, 8.1, 7, 6.1, 6, 5.2, 5.1 · Niji · relax / fast / turbo · aspect ratio, stylize, chaos, weird, seed, negative prompt, raw, HD, draft, tile, image prompts · 4 variants per job |
 | reAPI | Image | `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst` and the rest of the GPT Image family | Size, quality, complexity, background, output format, reference images and masks |
 | reAPI | Image | `nano-banana-2.1` | Aspect ratio, resolution 1K / 2K / 4K, thinking level, search grounding, reference images |
+| reAPI | Image | `nano-banana-3` (or `gemini-nano-banana-3`), `nano-banana-3-official` | Generate, upscale or SVG layering · 15 aspect ratios · 1K to 8K · transparent background · up to 14 reference images and 10 reference videos · mask · search grounding · thinking level |
 | reAPI | Video | `doubao-seedance-2.5-face` | Size, 480p–1080p, 4–30 s, audio, output format, reference images |
 | reAPI | Video | `veo3.1-fast`, `veo3.1-fast-official`, `veo3.1-quality-official` | Aspect ratio, resolution up to 4K, audio on the official variants |
 | reAPI | Video | `kling-3-0` | Aspect ratio, 3–15 s, standard / pro / 4K, sound |
@@ -117,6 +118,7 @@ Models the plugin knows today, by provider and kind:
 | reAPI | Music | `suno-sounds` | Sound effects and loops: key, tempo, loop |
 | CometAPI | Image | `seedream-*` (for example `seedream-5-0-pro-260628`) | Size, output format, watermark |
 | CometAPI | Image | `flux-*` | Prompt only |
+| CometAPI | Image | `gemini-nano-banana-3` | Request building: aspect ratio, resolution, reference images, background, output format |
 | CometAPI | Video | `seedance-2-5` | Duration and size |
 | CometAPI | Video | `veo3.1`, `veo3.1-fast` | Duration and size |
 | CometAPI | Video | `minimax-h3`, `minimax-h3-max` | Duration and size |
@@ -128,7 +130,7 @@ Models the plugin knows today, by provider and kind:
 
 Options are checked against each model before anything is sent: an option the model does not take, or a value
 outside its range, is refused with the list of valid values, so a typo never costs credits. Models that answer
-in the same request (OpenAI, CometAPI's GPT Image family) have no job to follow, so the generate tool refuses
+in the same request (OpenAI, CometAPI's GPT Image family and Nano Banana 3) have no job to follow, so the generate tool refuses
 them; their requests can still be built and inspected.
 
 ## Install

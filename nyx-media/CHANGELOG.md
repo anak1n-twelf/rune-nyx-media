@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Nano Banana 3 on both providers:** `gemini-nano-banana-3` now builds on reAPI (wire ids
+  `nano-banana-3` and the token-billed `nano-banana-3-official`, with task, aspect ratio, 1k-8k resolution,
+  background, output format, mask/video/search options) and on CometAPI (aspect ratio and resolution
+  passthrough). Built from the providers' docs; fields marked UNVERIFIED in `lib/providers.js` where the
+  docs list no values. Not yet run against the live API.
+
 ## 0.9.1
 
 - **English approval line:** the note `nyx_media_generate` returns for a draft now asks the agent for one fixed

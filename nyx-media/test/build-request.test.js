@@ -119,6 +119,55 @@ test("reapi nano-banana-2.1: aspect_ratio and resolution, not size", () => {
   assert.throws(() => build("reapi", "image", "nano-banana-2.1", "x", { image_urls: ["data:image/png;base64,AA"] }), /HTTPS/);
 });
 
+test("reapi nano-banana-3: wire id, tiers and options, not size", () => {
+  const r = build("reapi", "image", "nano-banana-3", "a glass tower", {
+    aspect_ratio: "4:3",
+    resolution: "8k",
+    task: "generate",
+    background: "transparent",
+    output_format: "png",
+    thinking_level: "high",
+    google_image_search: true,
+  });
+  assert.strictEqual(r.body.model, "nano-banana-3");
+  assert.strictEqual(r.body.aspect_ratio, "4:3");
+  assert.strictEqual(r.body.resolution, "8k");
+  assert.strictEqual(r.body.task, "generate");
+  assert.strictEqual(r.body.background, "transparent");
+  assert.strictEqual(r.body.output_format, "png");
+  assert.strictEqual(r.body.thinking_level, "high");
+  assert.strictEqual(r.body.google_image_search, true);
+  assert.strictEqual(r.body.size, undefined);
+  assert.deepStrictEqual(r.poll, { method: "GET", url: "https://reapi.ai/api/v1/tasks/{id}" });
+  const alias = build("reapi", "image", "gemini-nano-banana-3", "x");
+  assert.strictEqual(alias.body.model, "nano-banana-3");
+  const official = build("reapi", "image", "nano-banana-3-official", "x");
+  assert.strictEqual(official.body.model, "nano-banana-3-official");
+  assert.throws(() => build("reapi", "image", "nano-banana-3", "x", { size: "1024x1024" }), /unknown option "size"/);
+  assert.throws(() => build("reapi", "image", "nano-banana-3", "x", { resolution: "16k" }), /resolution/);
+  assert.throws(() => build("reapi", "image", "nano-banana-3", "x", { aspect_ratio: "7:5" }), /aspect_ratio/);
+  assert.throws(() => build("reapi", "image", "nano-banana-3", "x", { image_urls: ["data:image/png;base64,AA"] }), /HTTPS/);
+});
+
+test("cometapi nano banana 3: aspect_ratio and resolution passthrough, no poll", () => {
+  const r = build("cometapi", "image", "gemini-nano-banana-3", "a glass tower", {
+    aspect_ratio: "16:9",
+    resolution: "2K",
+    output_format: "png",
+  });
+  assert.deepStrictEqual(r.body, {
+    model: "gemini-nano-banana-3",
+    prompt: "a glass tower",
+    aspect_ratio: "16:9",
+    resolution: "2K",
+    output_format: "png",
+  });
+  assert.strictEqual(r.poll, null);
+  const alias = build("cometapi", "image", "nano-banana-3", "x");
+  assert.strictEqual(alias.body.model, "gemini-nano-banana-3");
+  assert.throws(() => build("cometapi", "image", "gemini-nano-banana-3", "x", { quality: "high" }), /unknown option "quality"/);
+});
+
 test("reapi video: seedance fields", () => {
   const r = build("reapi", "video", "doubao-seedance-2.5-face", "waves at night", {
     size: "16:9",

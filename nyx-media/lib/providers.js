@@ -236,8 +236,64 @@ function reapiNanoBanana(prompt, options) {
   return body;
 }
 
+// Nano Banana 3 (reAPI /models/nano-banana-3/llms.txt): wire ids nano-banana-3 (standard, per-image)
+// and nano-banana-3-official (token billed). Same generations endpoint and task poll as the other reAPI images.
+function reapiNanoBanana3(prompt, options, wireModel) {
+  const where = "reapi " + wireModel;
+  allow(options, [
+    "task", "aspect_ratio", "resolution", "image_urls", "background", "output_format",
+    "mask_url", "video_urls", "google_search", "google_image_search", "thinking_level",
+  ], where);
+  const body = { model: wireModel, prompt };
+  if (options.task !== undefined) {
+    oneOf("task", options.task, ["generate", "upscale", "svg_layering"], where);
+    body.task = options.task;
+  }
+  if (options.aspect_ratio !== undefined) {
+    oneOf("aspect_ratio", options.aspect_ratio, [
+      "auto", "1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5",
+      "5:4", "8:1", "9:16", "16:9", "21:9",
+    ], where);
+    body.aspect_ratio = options.aspect_ratio;
+  }
+  if (options.resolution !== undefined) {
+    oneOf("resolution", options.resolution, ["1k", "2k", "4k", "8k"], where);
+    body.resolution = options.resolution;
+  }
+  if (options.image_urls !== undefined) {
+    urls("image_urls", options.image_urls, 14, where);
+    body.image_urls = options.image_urls;
+  }
+  if (options.background !== undefined) {
+    oneOf("background", options.background, ["auto", "opaque", "transparent"], where);
+    body.background = options.background;
+  }
+  if (options.output_format !== undefined) {
+    oneOf("output_format", options.output_format, ["png", "jpeg"], where);
+    body.output_format = options.output_format;
+  }
+  if (options.mask_url !== undefined) {
+    urls("mask_url", [options.mask_url], 1, where);
+    body.mask_url = options.mask_url;
+  }
+  if (options.video_urls !== undefined) {
+    urls("video_urls", options.video_urls, 10, where);
+    body.video_urls = options.video_urls;
+  }
+  for (const name of ["google_search", "google_image_search"]) {
+    if (options[name] !== undefined) {
+      bool(name, options[name], where);
+      body[name] = options[name];
+    }
+  }
+  if (options.thinking_level !== undefined) {
+    oneOf("thinking_level", options.thinking_level, ["minimal", "medium", "high"], where);
+    body.thinking_level = options.thinking_level;
+  }
+  return body;
+}
 // The image family reAPI answers for this milestone: the gpt-image line (gpt-image-2.4, gpt-image-2.6-flare,
-// gpt-image-2.6-fast, ...). midjourney and nano-banana-2.1 have their own builders and never reach this one.
+// gpt-image-2.6-fast, ...). midjourney and the nano-banana builders never reach this one.
 const REAPI_IMAGE_MODEL = /^gpt-image-\d+(\.\d+)*(-[a-z0-9]+)*$/i;
 
 function reapiImageBody(model, prompt, options) {
@@ -245,7 +301,7 @@ function reapiImageBody(model, prompt, options) {
   if (!REAPI_IMAGE_MODEL.test(model)) {
     fail(
       `unsupported reapi image model ${JSON.stringify(model)}; known: the gpt-image family ` +
-        "(such as gpt-image-2.4, gpt-image-2.6-flare), midjourney, nano-banana-2.1",
+        "(such as gpt-image-2.4, gpt-image-2.6-flare), midjourney, nano-banana-2.1, nano-banana-3",
     );
   }
   allow(options, ["size", "quality", "complexity", "background", "output_format", "image_urls", "mask_url"], where);
@@ -586,6 +642,35 @@ function cometImageBody(model, prompt, options) {
   return body;
 }
 
+function cometNanoBananaBody(model, prompt, options) {
+  const where = "cometapi image " + model;
+  allow(options, ["aspect_ratio", "resolution", "image_urls", "background", "output_format"], where);
+  const body = { model, prompt };
+  if (options.aspect_ratio !== undefined) {
+    // UNVERIFIED: CometAPI documents aspect ratio for this model without listing every value.
+    str("aspect_ratio", options.aspect_ratio, where);
+    body.aspect_ratio = options.aspect_ratio;
+  }
+  if (options.resolution !== undefined) {
+    // UNVERIFIED: the 1K/2K/4K/8K tiers are documented without a value list, so any string passes through.
+    str("resolution", options.resolution, where);
+    body.resolution = options.resolution;
+  }
+  if (options.image_urls !== undefined) {
+    urls("image_urls", options.image_urls, 14, where);
+    body.image_urls = options.image_urls;
+  }
+  if (options.background !== undefined) {
+    oneOf("background", options.background, ["auto", "opaque", "transparent"], where);
+    body.background = options.background;
+  }
+  if (options.output_format !== undefined) {
+    oneOf("output_format", options.output_format, ["png", "jpeg", "webp"], where);
+    body.output_format = options.output_format;
+  }
+  return body;
+}
+
 function cometSeedreamBody(model, prompt, options) {
   const where = "cometapi seedream " + model;
   if (options.image_urls !== undefined) {
@@ -812,6 +897,11 @@ function buildRequest(input) {
         body = reapiMidjourney(prompt, options);
       } else if (model === "nano-banana-2.1") {
         body = reapiNanoBanana(prompt, options);
+      } else if (model === "gemini-nano-banana-3") {
+        // The cross-provider name; the reAPI wire id drops the gemini- prefix.
+        body = reapiNanoBanana3(prompt, options, "nano-banana-3");
+      } else if (model === "nano-banana-3" || model === "nano-banana-3-official") {
+        body = reapiNanoBanana3(prompt, options, model);
       } else {
         body = reapiImageBody(model, prompt, options);
       }
@@ -842,6 +932,9 @@ function buildRequest(input) {
         // Flux lives off the /v1 root (reference §3.2).
         url = COMET + "/flux/v1/" + model;
         body = cometFluxBody(model, prompt, options);
+      } else if (model === "gemini-nano-banana-3" || model === "nano-banana-3") {
+        // CometAPI lists this model as gemini-nano-banana-3; accept the short name too.
+        body = cometNanoBananaBody("gemini-nano-banana-3", prompt, options);
       } else {
         // The openai-image family answers in the POST: no poll.
         body = cometImageBody(model, prompt, options);

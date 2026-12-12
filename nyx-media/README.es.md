@@ -83,10 +83,10 @@ verifican. Es opcional.
 
 | Proveedor | Tipo | Modelos |
 | --- | --- | --- |
-| reAPI | Imagen | `midjourney` (8.2 a 5.1, Niji, relax/fast/turbo, 4 variantes), familia GPT Image (`gpt-image-2.6-flare`, `gpt-image-2.6-sunburst`…), `nano-banana-2.1` |
+| reAPI | Imagen | `midjourney` (8.2 a 5.1, Niji, relax/fast/turbo, 4 variantes), familia GPT Image (`gpt-image-2.6-flare`, `gpt-image-2.6-sunburst`…), `nano-banana-2.1`, `nano-banana-3`, `nano-banana-3-official` |
 | reAPI | Vídeo | `doubao-seedance-2.5-face`, `veo3.1-fast`, `veo3.1-fast-official`, `veo3.1-quality-official`, `kling-3-0` |
 | reAPI | Música | `suno-music` (V6, V6 Mini, V6 Wild), `suno-sounds` |
-| CometAPI | Imagen | `seedream-*`, `flux-*` |
+| CometAPI | Imagen | `seedream-*`, `flux-*`, `gemini-nano-banana-3` (solo construcción de la petición) |
 | CometAPI | Vídeo | `seedance-2-5`, `veo3.1`, `veo3.1-fast`, `minimax-h3`, `minimax-h3-max`, `kling-*` |
 | OpenAI | Imagen | `gpt-image-2` y posteriores (construcción de peticiones y comprobación de clave) |
 
