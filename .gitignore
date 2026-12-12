@@ -1,0 +1,6 @@
+*.log
+Thumbs.db
+.DS_Store
+nyx-media-*.zip
+target/
+*.part

@@ -1,0 +1,226 @@
+<div align="center">
+
+# Nyx Media for OpenCode Rune
+
+**Generate images, video and music from your OpenCode chat, with reAPI, CometAPI and OpenAI, and approve every
+generation with one click before anything is charged.**
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/anak1n-twelf/rune-nyx-media?label=release)](https://github.com/anak1n-twelf/rune-nyx-media/releases/latest)
+[![OpenCode Rune](https://img.shields.io/badge/OpenCode%20Rune-JS%20contract%201.15-6f42c1)](https://github.com/anomalyco/opencode-rune)
+[![Platform](https://img.shields.io/badge/platform-Windows-2ea44f)](#requirements)
+
+[Feature tour](#feature-tour) · [Providers and models](#providers-and-models) · [Install](#install) ·
+[Install with an agent](#install-with-an-agent) · [Updating](#updating) · [Repository](#repository-layout) ·
+[Docs](#project-docs) · [Español](nyx-media/README.es.md)
+
+</div>
+
+![Nyx Media: four Midjourney variants in the chat and the job panel beside it](nyx-media/docs/images/hero.jpg)
+
+Nyx Media gives the agent in OpenCode Rune a set of `nyx_media_*` tools for paid media APIs. Ask for a poster, a
+clip or a song in plain words; the agent picks the model and the options, and the plugin does the rest: it holds
+the request until you approve it, sends it, follows the job in the background, saves the files to a folder you
+choose and shows the result in the chat and in its own side panel.
+
+- **Nothing is spent without you.** Every generation waits on an approval card with **Generate** and **Cancel**.
+- **Keys never touch the chat.** They are pasted once in Settings and kept in the OS keyring.
+- **Jobs survive the chat.** The plugin watches each job on its own, saves the files and notifies you, even if
+  the agent's turn has ended.
+- **One panel for everything you made**, across sessions, with cards, grid and list views.
+
+## Feature tour
+
+### Approve before anything is charged
+
+![The approval card in the Nyx Media panel](nyx-media/docs/images/approval.png)
+
+When the agent asks for a generation, nothing is sent yet. The plugin validates the request (model, prompt,
+options, a stored key), keeps it as a draft and brings the **Nyx Media** panel to the front with an approval
+card: the model, the prompt, the chosen options and **Nothing is charged until you press Generate.** A toast and
+a Windows notification tell you it is waiting.
+
+**Generate** sends the one request; the card turns into a live skeleton and then into the result. **Cancel**
+drops it and nothing is charged:
+
+![A cancelled draft](nyx-media/docs/images/cancelled.png)
+
+Approval is on by default. You can turn it off in **Settings › Nyx Media › Generation**; the agent then has to
+pass an explicit `confirmSpend: true`, and a call without it is refused before any request leaves your machine.
+
+### The result in the chat
+
+![Midjourney variants shown in the chat](nyx-media/docs/images/chat-gallery.jpg)
+
+When the job finishes, the agent reads the saved files and Rune shows them right in the conversation. A Midjourney
+job brings its four variants; image, video and music files all land in your generations folder.
+
+### A panel for every generation
+
+![The job panel in cards view](nyx-media/docs/images/panel-cards.jpg)
+
+The **Nyx Media** side panel keeps every job: the images (up to a 2×2 gallery per job), the model, the prompt,
+the provider, the run time and what it cost, in dollars and in credits. Running jobs show an animated skeleton.
+Hover a card to show the file in its folder, copy the job id, move the files to the Recycle Bin or remove the
+card.
+
+Switch between **This session** and **All sessions**, and filter by **Images**, **Video** or **Music**. Three
+views, remembered between restarts:
+
+| Grid | List |
+| --- | --- |
+| ![Grid view](nyx-media/docs/images/panel-grid.jpg) | ![List view](nyx-media/docs/images/panel-list.jpg) |
+
+### Music with Suno
+
+![A Suno song in the panel](nyx-media/docs/images/music.png)
+
+Songs and sound effects come from Suno through reAPI. A song brings its tracks with a waveform, play and
+show-in-folder buttons; custom lyrics, styles, instrumental mode, vocal gender and sound loops with key and tempo are supported.
+
+### Settings › Nyx Media
+
+![Settings › Nyx Media](nyx-media/docs/images/settings.png)
+
+- **Where generations are saved**: the folder every finished job is downloaded to, with **Open folder**.
+- **Generation**: the **Approve each generation** switch.
+- **One section per provider**: paste a key once (it goes to the OS keyring and the field is cleared), **Check**
+  it with one free read-only request, **Delete** it, and see the account balance where the provider reports one.
+
+### Downloads that get through
+
+Some networks block reAPI's file server by name. Nyx Media ships **nyx-fetch**, a small Rust downloader that uses
+Encrypted Client Hello, so the name is not visible on the wire; certificates are always verified. It is optional
+and only needed on networks that block that server. See [nyx-fetch](nyx-media/README.md#ech-downloader-nyx-fetch-030).
+
+## Providers and models
+
+| Provider | What Nyx Media uses it for |
+| --- | --- |
+| [reAPI](https://reapi.ai) | Images, video and music (Suno). Balance shown in Settings. |
+| [CometAPI](https://www.cometapi.com) | Images and video. Balance shown in Settings with a usage token. |
+| [OpenAI](https://platform.openai.com) | Key storage, key check and image request building. |
+
+Models the plugin knows today, by provider and kind:
+
+| Provider | Kind | Models | Highlights |
+| --- | --- | --- | --- |
+| reAPI | Image | `midjourney` | Versions 8.2, 8.1, 7, 6.1, 6, 5.2, 5.1 · Niji · relax / fast / turbo · aspect ratio, stylize, chaos, weird, seed, negative prompt, raw, HD, draft, tile, image prompts · 4 variants per job |
+| reAPI | Image | `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst` and the rest of the GPT Image family | Size, quality, complexity, background, output format, reference images and masks |
+| reAPI | Image | `nano-banana-2.1` | Aspect ratio, resolution 1K / 2K / 4K, thinking level, search grounding, reference images |
+| reAPI | Video | `doubao-seedance-2.5-face` | Size, 480p–1080p, 4–30 s, audio, output format, reference images |
+| reAPI | Video | `veo3.1-fast`, `veo3.1-fast-official`, `veo3.1-quality-official` | Aspect ratio, resolution up to 4K, audio on the official variants |
+| reAPI | Video | `kling-3-0` | Aspect ratio, 3–15 s, standard / pro / 4K, sound |
+| reAPI | Music | `suno-music` | Songs: V6, V6 Mini, V6 Wild · custom lyrics, style, title, instrumental, vocal gender |
+| reAPI | Music | `suno-sounds` | Sound effects and loops: key, tempo, loop |
+| CometAPI | Image | `seedream-*` (for example `seedream-5-0-pro-260628`) | Size, output format, watermark |
+| CometAPI | Image | `flux-*` | Prompt only |
+| CometAPI | Video | `seedance-2-5` | Duration and size |
+| CometAPI | Video | `veo3.1`, `veo3.1-fast` | Duration and size |
+| CometAPI | Video | `minimax-h3`, `minimax-h3-max` | Duration and size |
+| CometAPI | Video | `kling-*` | Aspect ratio, duration, standard / pro, sound |
+| OpenAI | Image | `gpt-image-2` and newer | Request building and key check |
+
+**This list keeps growing.** New models and providers are added as they launch; watch the
+[releases](https://github.com/anak1n-twelf/rune-nyx-media/releases) or open an issue to ask for one.
+
+Options are checked against each model before anything is sent: an option the model does not take, or a value
+outside its range, is refused with the list of valid values, so a typo never costs credits. Models that answer
+in the same request (OpenAI, CometAPI's GPT Image family) have no job to follow, so the generate tool refuses
+them; their requests can still be built and inspected.
+
+## Install
+
+### Requirements
+
+- **Windows 10 or 11.** Downloads use `curl.exe` (built into Windows) and deleting uses the Recycle Bin.
+- **OpenCode Rune** with JavaScript plugins (contract 1.15 or later).
+- An API key for at least one provider.
+
+### Steps
+
+1. Download `nyx-media-*.zip` from the [latest release](https://github.com/anak1n-twelf/rune-nyx-media/releases/latest)
+   and extract the `nyx-media` folder to `%APPDATA%\rune-opencode\plugins\nyx-media`.
+2. In Rune, open **Settings › Extensions › Plugins**, press **Reload** and accept the one-time **Enable plugin**
+   prompt.
+3. Open **Settings › Nyx Media**, choose where generations are saved and paste your keys.
+4. Optional, only if your network blocks reAPI's file server: put `nyx-fetch.exe` from the release in
+   `%LOCALAPPDATA%\Programs\nyx-media\`, or build it yourself with `nyx-media\tools\install.ps1`.
+
+Then ask the agent for something, for example: *"Generate a watercolor poster of a fox astronaut with Midjourney
+on reAPI, 16:9."*
+
+The full guide, every tool and every option are in [`nyx-media/README.md`](nyx-media/README.md).
+
+## Install with an agent
+
+Copy this prompt into OpenCode (or any agent with shell access) on the Windows machine. GitHub adds a copy button
+to the block.
+
+```text
+Install the Nyx Media plugin for OpenCode Rune on this Windows machine.
+
+Source: https://github.com/anak1n-twelf/rune-nyx-media (latest release)
+Target: %APPDATA%\rune-opencode\plugins\nyx-media
+
+1. Read the latest release with the GitHub API. Download the asset named nyx-media-*.zip to a temp folder.
+2. Check that the zip contains nyx-media/plugin.toml and nyx-media/init.js, and read the version from plugin.toml.
+3. If the target exists and is a junction or reparse point, stop and tell me: that is a development checkout and
+   I should update it with git pull instead. Do not replace it.
+4. If the target exists as a normal folder, copy it to %APPDATA%\rune-opencode\plugin-backups\nyx-media-<timestamp>
+   first.
+5. Replace the target with the nyx-media/ folder from the zip.
+6. If the release also has nyx-fetch.exe, put it in %LOCALAPPDATA%\Programs\nyx-media\ (create the folder).
+7. Do not start, restart or reconfigure Rune, and never ask me for an API key.
+8. Report the installed version and tell me to reload: Settings > Extensions > Plugins > Nyx Media > Reload, then
+   to paste my keys in Settings > Nyx Media.
+
+If anything fails, stop and show me the error. Do not delete anything outside the target and the backup folder.
+```
+
+The agent needs PowerShell and network access; no admin rights. Your keys stay in the keyring and your job history
+stays in Rune's own store, so neither is touched.
+
+## Updating
+
+Rune updates the app, not its plugins. Install a new release by replacing the `nyx-media` folder and reloading
+(**Settings › Extensions › Plugins › Nyx Media › Reload**). Keys live in the OS keyring and the job list in Rune's
+plugin store, outside the folder, so both survive an update.
+
+## Repository layout
+
+| Path | What it is |
+| --- | --- |
+| `nyx-media/` | The plugin: `plugin.toml`, `init.js`, modules, locales, tests, screenshots, README (EN/ES), PRIVACY, CHANGELOG |
+| `nyx-media/init.js` | Tools, approval drafts, Settings and panel wiring, downloads and balance |
+| `nyx-media/lib/providers.js` | Pure request builders and option checks for every provider and model |
+| `nyx-media/lib/generate.js` | Creating a job and reading its status, with the spend guard |
+| `nyx-media/lib/watch.js` | Background watcher: drafts, approval, polling, retries and saving |
+| `nyx-media/lib/download.js` | Downloads to the generations folder with `curl.exe` or `nyx-fetch` |
+| `nyx-media/lib/panel.js` | The side panel: cards, grid, list, filters and the approval card |
+| `nyx-media/lib/settings.js` | Settings › Nyx Media |
+| `nyx-media/tools/nyx-fetch/` | The optional Rust ECH downloader and its installer |
+| `nyx-media/test/` | Node tests for every module (`node test/<name>.test.js`) |
+
+## Project docs
+
+- [Plugin guide and reference](nyx-media/README.md) · [Guía en español](nyx-media/README.es.md)
+- [Privacy](nyx-media/PRIVACY.md): what is stored, where, and what is sent to each provider
+- [Changelog](nyx-media/CHANGELOG.md)
+- [Security policy](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md)
+
+## Development
+
+No build step and no npm install. Run the tests with Node 18 or later:
+
+```powershell
+Get-ChildItem nyx-media\test\*.test.js | ForEach-Object { node $_.FullName }
+```
+
+To try a change in Rune, junction the `nyx-media` folder into `%APPDATA%\rune-opencode\plugins\` and press
+**Reload** in Settings › Extensions › Plugins.
+
+## License
+
+[MIT](LICENSE). Nyx Media is an independent plugin and is not affiliated with reAPI, CometAPI, OpenAI,
+Midjourney, Suno or the OpenCode project. Each provider's own terms and prices apply to what you generate.

@@ -1,0 +1,1318 @@
+// nyx-media, milestone 6: the API keys, the request builders, a free key check over the network, a Settings
+// page where each key is pasted once, and the generation path.
+//
+// Generation is the only billable surface: nyx_media_generate sends ONE POST. With "Approve each generation"
+// on (the default, the "approval" store) it sends nothing first: it stores a draft and returns an approval card,
+// and the POST happens only when the user presses Generate on that card (lib/panel.js calls back into the
+// approve dep below). With approval off, the old guard applies: the POST is sent only when confirmSpend is the
+// boolean true. nyx_media_job_status reads a job with ONE GET and never waits. Neither downloads a file.
+// The tool call budget of the host (30 to 45 s) is why a create returns immediately.
+//
+// Settings › Nyx Media (lib/settings.js): one section per provider with a secure field, Save, the stored
+// status, Delete and Check. It writes through the same Secrets calls, names and value rule as the tools
+// below, and the value is never displayed.
+//
+// Tools on the app's client MCP server:
+// - nyx_media_key_status / nyx_media_delete_key: the OS keyring through Rune's Secrets service, namespaced per
+//   plugin. A value is checked and deleted, never returned. A key is only entered in Settings › Nyx Media, never
+//   through a tool, so it never passes through the chat.
+// - nyx_media_build_request: the pure builders in lib/providers.js, which need no key.
+// - nyx_media_check_key: one free validation GET per provider, through lib/check.js and lib/http.js.
+// - nyx_media_generate / nyx_media_job_status: the spend guard, one create POST and one status GET, through
+//   lib/generate.js and lib/http.js. The POST is never retried.
+//
+// The network surface is the host's Http service (ctx.GetService("Http")), because Rune plugins have no
+// global fetch; lib/http.js keeps its fetch path as a fallback. UNVERIFIED: that the host Http service answers
+// the Check GET in a real Rune run (the shape is the one go-usage uses), and what a provider answers a valid
+// key. Only the unauthenticated answer of each endpoint was checked, without a key.
+// UNVERIFIED (milestone 3): that the Settings page appears under Nyx Media and that ui.field, ui.button and
+// the redraw after Save, Delete or Check render in Rune. Rune is not started for this milestone; the page tree
+// and the keyring calls are covered by test/settings.test.js instead.
+// UNVERIFIED (milestone 6): the live reAPI and CometAPI create and poll answers, the job id field of each
+// provider (reAPI task_id, CometAPI id), and that the host Http service sends a POST body. Only the local mock
+// was used, through the fetch path in lib/http.js; Rune was not started.
+
+// Milestone 9: downloads and balance. A completed job's files are saved to the download folder by
+// nyx_media_job_status itself (lib/download.js, curl through the Process service, an optional egress proxy for the
+// artifact CDN only), nyx_media_download retries or fetches any artifact URL, and Settings shows each provider's
+// balance and refreshes it when a job completes.
+// 0.3.0: downloads go first through nyx-fetch (tools/nyx-fetch), which hides the CDN's name with Encrypted Client
+// Hello, so a network that filters that name no longer needs a proxy. curl and the proxy stay as the fallback.
+
+const plugin = require("@opencode/plugin");
+const providers = require("./lib/providers");
+const check = require("./lib/check");
+const generate = require("./lib/generate");
+const download = require("./lib/download");
+const balance = require("./lib/balance");
+const settingsPage = require("./lib/settings");
+const watch = require("./lib/watch");
+const panel = require("./lib/panel");
+const ui = require("@opencode/ui");
+
+// The tool-call budget the host allows is 30 to 45 s (measured); everything in one call stays under this.
+const CALL_BUDGET_MS = 25000;
+const PROXY_SECRET = "nyx.download.proxy";
+const COMETAPI_USAGE_SECRET = "nyx.cometapi.usageToken";
+
+const PROVIDER_LIST = providers.PROVIDERS;
+// The host's secret-key grammar, and its value cap.
+const KEY_PATTERN = /^[A-Za-z0-9._-]+$/;
+const KEY_MAX_BYTES = 128;
+const VALUE_MAX_BYTES = 2560;
+
+// UTF-8 length without TextEncoder or Buffer, which the plugin runtime need not provide.
+function utf8Length(text) {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+// The value rule of the Settings page's key field: trimmed, 1 to VALUE_MAX_BYTES bytes.
+function checkValue(text) {
+  const value = typeof text === "string" ? text.trim() : "";
+  const bytes = utf8Length(value);
+  if (bytes < 1 || bytes > VALUE_MAX_BYTES) {
+    throw new Error(`apiKey must be 1 to ${VALUE_MAX_BYTES} bytes after trimming; got ${bytes}`);
+  }
+  return value;
+}
+
+function providerOf(value) {
+  if (typeof value !== "string" || !PROVIDER_LIST.includes(value)) {
+    throw new Error(`provider must be one of ${PROVIDER_LIST.join(", ")}; got ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
+function secretName(provider) {
+  const name = "nyx." + provider + ".apiKey";
+  const bytes = utf8Length(name);
+  if (!KEY_PATTERN.test(name) || bytes < 1 || bytes > KEY_MAX_BYTES) {
+    throw new Error(
+      `secret name ${JSON.stringify(name)} must match [A-Za-z0-9._-] and be 1 to ${KEY_MAX_BYTES} bytes`,
+    );
+  }
+  return name;
+}
+
+const PROVIDER_SCHEMA = {
+  type: "string",
+  enum: PROVIDER_LIST,
+  description: "reapi, cometapi or openai.",
+};
+
+module.exports = plugin.defineWindow((ctx) => {
+  // Resolved once, at plugin start: the host's Http service is the only HTTP surface a Rune plugin has.
+  // Guarded, so a host without it keeps the global-fetch fallback instead of failing the plugin load.
+  // UNVERIFIED: that this service answers the Check GET in a real Rune run.
+  let hostHttp = null;
+  try {
+    hostHttp = ctx.GetService("Http");
+  } catch (e) {
+    hostHttp = null;
+  }
+
+  // Resolved on first use: a missing service must fail the call, not the plugin load. Returns null where
+  // the host has no keyring, which the Settings page shows as one line instead of key fields.
+  function secretsOrNull() {
+    let service = null;
+    try {
+      service = ctx.GetService("Secrets");
+    } catch (err) {
+      service = null;
+    }
+    if (!service && ctx.Secrets) {
+      service = ctx.Secrets;
+    }
+    return service || null;
+  }
+
+  function secrets() {
+    const service = secretsOrNull();
+    if (!service) {
+      throw new Error("the Secrets service is unavailable, so no key can be stored or read");
+    }
+    return service;
+  }
+
+  function serviceOrNull(name) {
+    try {
+      return ctx.GetService(name) || null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------------------
+  // Download settings: the folder is a plain store value; the proxy lives in the keyring (it may hold a password).
+  const processService = serviceOrNull("Process");
+  const storeService = serviceOrNull("Store");
+  const appService = serviceOrNull("App");
+  const systemService = serviceOrNull("System");
+
+  function downloadsDir() {
+    try {
+      const dir = appService && typeof appService.DownloadsDir === "function" ? appService.DownloadsDir() : null;
+      return typeof dir === "string" ? dir : "";
+    } catch (err) {
+      return "";
+    }
+  }
+
+  function defaultFolder() {
+    const base = downloadsDir();
+    if (base === "") {
+      return "";
+    }
+    return base.replace(/[\\/]+$/, "") + (base.includes("/") && !base.includes("\\") ? "/" : "\\") + "nyx-media";
+  }
+
+  let folderValue = null;
+  let folderMemory = "";
+  try {
+    folderValue = storeService ? storeService.Value("downloadFolder", "") : null;
+  } catch (err) {
+    folderValue = null;
+  }
+
+  const downloads = {
+    folder() {
+      const saved = folderValue ? folderValue.Get() : folderMemory;
+      return typeof saved === "string" && saved !== "" ? saved : defaultFolder();
+    },
+    setFolder(text) {
+      const folder = download.checkFolder(text);
+      if (folderValue) {
+        folderValue.Set(folder);
+      } else {
+        folderMemory = folder;
+      }
+      return folder;
+    },
+    async proxy() {
+      const service = secretsOrNull();
+      if (!service) {
+        return "";
+      }
+      const value = await service.GetAsync(PROXY_SECRET);
+      return typeof value === "string" ? value : "";
+    },
+    async setProxy(text) {
+      const proxy = download.checkProxy(text);
+      if (proxy === "") {
+        throw new Error("the download proxy is empty; use Delete to remove it");
+      }
+      const stored = await secrets().SetAsync(PROXY_SECRET, proxy);
+      if (stored !== true) {
+        throw new Error("the keyring refused the write; nothing was saved");
+      }
+    },
+    async deleteProxy() {
+      await secrets().DeleteAsync(PROXY_SECRET);
+    },
+    reveal(path) {
+      if (systemService && typeof systemService.Reveal === "function" && path) {
+        systemService.Reveal(path);
+      }
+    },
+  };
+
+  // Saves the given URLs into the download folder within the remaining call budget. One download per prefix at a
+  // time: the background watcher and a nyx_media_job_status call can both save the same finished job, and two
+  // writers of the same files used to lose some of them. A second caller shares the first one's result, or, when
+  // its own budget runs out first, answers that the files are still being saved.
+  const savesInFlight = new Map();
+  async function saveArtifacts(urls, prefix, budgetMs) {
+    const key = String(prefix);
+    const running = savesInFlight.get(key);
+    if (running) {
+      const folder = downloads.folder();
+      const busy = {
+        folder: folder,
+        files: [],
+        pending: urls.slice(),
+        note: "these files are already being saved in the background; read them with nyx_media_pending",
+      };
+      let timer = null;
+      const waited = new Promise((resolve) => {
+        timer = setTimeout(() => resolve(busy), Math.max(0, budgetMs - 1000));
+      });
+      try {
+        return await Promise.race([running.catch(() => busy), waited]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    const job = saveArtifactsNow(urls, prefix, budgetMs);
+    savesInFlight.set(key, job);
+    try {
+      return await job;
+    } finally {
+      savesInFlight.delete(key);
+    }
+  }
+
+  async function saveArtifactsNow(urls, prefix, budgetMs) {
+    return download.downloadAll(
+      {
+        urls: urls,
+        folder: downloads.folder(),
+        proxy: await downloads.proxy(),
+        prefix: prefix,
+        budgetSec: Math.floor(budgetMs / 1000),
+        echPrograms: download.echPrograms(downloadsDir()),
+      },
+      { process: processService },
+    );
+  }
+
+  // The Settings page is created below, after the tools; the tools reach it through this reference.
+  let page = null;
+  function refreshBalanceLater(provider) {
+    if (page && typeof page.refreshBalance === "function") {
+      page.refreshBalance(provider).catch(() => {});
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------------------
+  // Background watch of generation jobs (lib/watch.js). A job nyx_media_generate creates is polled by a task of the
+  // host until it finishes; then its files are saved, the balance is refreshed and a notification is shown.
+  // Without the host's `task` (the Node test harness, or a host that lacks it) there is no watcher at all.
+  const taskApi =
+    typeof task !== "undefined" && task && typeof task.spawn === "function" && typeof task.wait === "function"
+      ? task
+      : null;
+  const notificationsService = serviceOrNull("Notifications");
+  const toastService = serviceOrNull("Toast");
+  // The list is kept as one JSON string: the store takes plain data only, and a string cannot be misread.
+  let jobsValue = null;
+  let jobsMemory = "[]";
+  try {
+    jobsValue = storeService ? storeService.Value("jobs", "[]") : null;
+  } catch (err) {
+    jobsValue = null;
+  }
+
+  // The panel's own preferences (view, kind filter, session scope), kept the same way: one JSON string.
+  let panelPrefsValue = null;
+  let panelPrefsMemory = "{}";
+  try {
+    panelPrefsValue = storeService ? storeService.Value("panelPrefs", "{}") : null;
+  } catch (err) {
+    panelPrefsValue = null;
+  }
+
+  const panelPrefs = {
+    get() {
+      try {
+        const value = JSON.parse(panelPrefsValue ? panelPrefsValue.Get() : panelPrefsMemory);
+        return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+      } catch (err) {
+        return {};
+      }
+    },
+    set(value) {
+      const text = JSON.stringify(value && typeof value === "object" ? value : {});
+      if (panelPrefsValue) {
+        panelPrefsValue.Set(text);
+      } else {
+        panelPrefsMemory = text;
+      }
+    },
+  };
+
+  // Generation approval: "on" (the default) or "off", one plain store value. Anything that is not "off" reads
+  // as on, so a missing value keeps the approval card. The Settings switch (lib/settings.js) writes through here.
+  let approvalValue = null;
+  let approvalMemory = "on";
+  try {
+    approvalValue = storeService ? storeService.Value("approval", "on") : null;
+  } catch (err) {
+    approvalValue = null;
+  }
+
+  function approvalMode() {
+    let value = approvalMemory;
+    try {
+      value = approvalValue ? approvalValue.Get() : approvalMemory;
+    } catch (err) {
+      value = approvalMemory;
+    }
+    return value === "off" ? "off" : "on";
+  }
+
+  function approvalOn() {
+    return approvalMode() === "on";
+  }
+
+  function setApprovalMode(value) {
+    const next = value === "off" || value === false ? "off" : "on";
+    approvalMemory = next;
+    if (approvalValue) {
+      approvalValue.Set(next);
+    }
+    return next;
+  }
+
+  function say(key, args, fallback) {
+    if (page && typeof page.t === "function") {
+      const text = page.t(key, args);
+      if (typeof text === "string" && text !== key) {
+        return text;
+      }
+    }
+    return fallback;
+  }
+
+  function announce(job) {
+    const name = job.model || job.jobId;
+    let title;
+    let body;
+    if (job.state === "completed") {
+      const count = Array.isArray(job.files) ? job.files.length : 0;
+      title = say("watch.done", { model: name }, `Nyx Media: ${name} is ready`);
+      if (count > 0) {
+        body = say("watch.files", { count: count, folder: job.folder || "" }, `${count} file(s) saved in ${job.folder}`);
+      } else if (job.downloadError) {
+        body = say("watch.noFiles", { error: job.downloadError }, `The files were not saved: ${job.downloadError}`);
+      } else {
+        body = say("watch.linksOnly", {}, "Finished. Read the result with nyx_media_pending.");
+      }
+    } else if (job.state === "failed") {
+      title = say("watch.failed", { model: name }, `Nyx Media: ${name} failed`);
+      body = job.error || "";
+    } else {
+      title = say("watch.stopped", { model: name }, `Nyx Media: stopped watching ${name}`);
+      body = job.error || "";
+    }
+    if (notificationsService && typeof notificationsService.Notify === "function") {
+      notificationsService.Notify({ title: title, body: body, sound: true });
+    }
+    if (toastService) {
+      if (job.state === "completed" && typeof toastService.Success === "function") {
+        toastService.Success(title, body);
+      } else if (job.state !== "completed" && typeof toastService.Error === "function") {
+        toastService.Error(title, body);
+      }
+    }
+  }
+
+  const watcher = taskApi
+    ? watch.create({
+        store: {
+          get: () => {
+            try {
+              return JSON.parse(jobsValue ? jobsValue.Get() : jobsMemory);
+            } catch (err) {
+              return [];
+            }
+          },
+          set: (list) => {
+            const text = JSON.stringify(list);
+            if (jobsValue) {
+              jobsValue.Set(text);
+            } else {
+              jobsMemory = text;
+            }
+          },
+        },
+        sleep: (seconds) => taskApi.wait(seconds),
+        spawn: (fn) => taskApi.spawn(fn),
+        now: () => Date.now(),
+        poll: async (job) => {
+          const value = await secrets().GetAsync(secretName(job.provider));
+          if (typeof value !== "string" || value.length === 0) {
+            throw new Error(`no ${job.provider} key is stored`);
+          }
+          return generate.jobStatus(
+            { provider: job.provider, jobId: job.jobId, model: job.model, kind: job.kind },
+            value,
+            { http: hostHttp },
+          );
+        },
+        finish: async (job, outcome) => {
+          refreshBalanceLater(job.provider);
+          if (!Array.isArray(outcome.artifacts) || outcome.artifacts.length === 0) {
+            return {};
+          }
+          // Not inside a tool call, so the 25 s budget does not apply; a minute and a half is plenty for a few files.
+          const saved = await saveArtifacts(outcome.artifacts, job.provider + "-" + job.jobId, 90000);
+          const failed = saved.files.find((file) => !file.ok);
+          return {
+            folder: saved.folder,
+            files: saved.files.filter((file) => file.ok).map((file) => file.path),
+            error: failed ? failed.error : undefined,
+          };
+        },
+        notify: announce,
+      })
+    : null;
+  if (watcher) {
+    watcher.resume();
+  }
+
+  // ---------------------------------------------------------------------------------------------------------
+  // The side panel (lib/panel.js): a card per job, a skeleton while it runs, the result when it lands.
+  const layoutService = serviceOrNull("Layout");
+  const changedSignal = typeof ctx.CreateSignal === "function" ? ctx.CreateSignal() : null;
+  const clockSignal = typeof ctx.CreateSignal === "function" ? ctx.CreateSignal() : null;
+  let disposed = false;
+  if (ctx.Disposing && typeof ctx.Disposing.Connect === "function") {
+    ctx.Disposing.Connect(() => {
+      disposed = true;
+      if (watcher) {
+        watcher.dispose();
+      }
+    });
+  }
+  if (watcher && changedSignal) {
+    watcher.onChange(() => changedSignal.Fire());
+  }
+
+  function panelVisible() {
+    try {
+      return layoutService ? layoutService.PanelState(panel.PANEL_ID) === "visible" : false;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  // Moves the skeletons ten times a second, only while a job runs and the panel is on screen.
+  let ticking = false;
+  // When a chat code block last drew a card (ms); while it is recent the clock keeps ticking.
+  let lastCodeRender = 0;
+  function ensureTicker() {
+    if (ticking || disposed || !taskApi || !clockSignal || !watcher) {
+      return;
+    }
+    ticking = true;
+    taskApi.spawn(async () => {
+      try {
+        while (
+          !disposed &&
+          watcher.watchingCount() > 0 &&
+          (panelVisible() || Date.now() - lastCodeRender < 2000)
+        ) {
+          await taskApi.wait(0.1);
+          clockSignal.Fire();
+        }
+      } finally {
+        ticking = false;
+      }
+    });
+  }
+
+  // A new job brings the panel up: behind the tab the user is on when the side region is already open. A draft
+  // waiting for approval (front = true) always comes to the front, since nothing happens until the user acts.
+  function showPanel(front) {
+    if (!layoutService || (panelVisible() && !front)) {
+      return;
+    }
+    try {
+      if (front) {
+        layoutService.OpenPanel(panel.PANEL_ID);
+      } else if (typeof layoutService.RegionOpen === "function" && layoutService.RegionOpen()) {
+        layoutService.OpenPanel(panel.PANEL_ID, { background: true });
+      } else {
+        layoutService.OpenPanel(panel.PANEL_ID);
+      }
+    } catch (err) {
+      // No panel to show is not a reason to fail the create call.
+    }
+  }
+
+  // Reads a saved image as a data: URL, for a host that refuses Images.LoadLocal on a file the user did not pick.
+  // The path goes in an environment variable, never into the command text. Images above 12 MB are not read.
+  const IMAGE_MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif" };
+  function requestImage(path, done) {
+    const ext = String(path).split(".").pop().toLowerCase();
+    const mime = IMAGE_MIME[ext];
+    if (!taskApi || !processService || typeof processService.RunAsync !== "function" || !mime) {
+      done(null);
+      return;
+    }
+    taskApi.spawn(async () => {
+      let result = null;
+      try {
+        const output = await processService.RunAsync({
+          program: "powershell.exe",
+          args: [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$f = Get-Item -LiteralPath $env:NYX_IMAGE; if ($f.Length -le 12MB) { [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName)) }",
+          ],
+          env: { NYX_IMAGE: String(path) },
+          timeout: 30,
+        });
+        // Base64 only, and its length is always a multiple of 4: any other output is a truncated image.
+        const text = String((output && output.stdout) || "").replace(/\s+/g, "");
+        if (/^[A-Za-z0-9+/]+=*$/.test(text) && text.length > 16 && text.length % 4 === 0) {
+          result = "data:" + mime + ";base64," + text;
+        }
+      } catch (err) {
+        result = null;
+      }
+      done(result);
+    });
+  }
+
+  // Deletes a job's saved files by moving them to the Recycle Bin, never erasing them. Each path must sit inside
+  // the download folder: one path outside it refuses the whole request. The paths travel in an environment
+  // variable as JSON, never in the command text.
+  const RECYCLE_SCRIPT =
+    "Add-Type -AssemblyName Microsoft.VisualBasic; " +
+    // Piped through ForEach-Object: Windows PowerShell 5.1 returns a JSON array as one object, so without it a
+    // list of two or more paths was handled as a single path and nothing was moved.
+    "$paths = @($env:NYX_DELETE_PATHS | ConvertFrom-Json | ForEach-Object { $_ }); " +
+    "$failed = @(); " +
+    "foreach ($p in $paths) { if (-not [System.IO.File]::Exists($p)) { continue }; " +
+    "try { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p, 'OnlyErrorDialogs', 'SendToRecycleBin') } " +
+    "catch { $failed += $p } }; " +
+    "if ($failed.Count -gt 0) { [Console]::Error.WriteLine('not moved: ' + ($failed -join ', ')); exit 1 }";
+
+  function plainPath(text) {
+    return String(text || "").replace(/\\/g, "/").replace(/\/+$/, "");
+  }
+
+  // True only for a file inside `folder`: a ".." segment, a sibling that merely shares the prefix, or an empty
+  // folder is refused.
+  function insideFolder(path, folder) {
+    const base = plainPath(folder);
+    const full = plainPath(path);
+    if (base === "" || full === "") {
+      return false;
+    }
+    if (full.split("/").some((part) => part === ".." || part === ".")) {
+      return false;
+    }
+    return full.length > base.length + 1 && full.toLowerCase().startsWith(base.toLowerCase() + "/");
+  }
+
+  function deleteFiles(paths, done) {
+    const list = Array.isArray(paths) ? paths.filter((path) => typeof path === "string" && path !== "") : [];
+    const folder = downloads.folder();
+    const answer = (ok) => {
+      try {
+        done(ok === true);
+      } catch (err) {
+        // A broken callback must not fail the panel.
+      }
+    };
+    // Nothing to delete, a missing Process service, or one path outside the download folder: nothing is deleted.
+    if (list.length === 0 || list.some((path) => !insideFolder(path, folder))) {
+      answer(false);
+      return;
+    }
+    if (!taskApi || !processService || typeof processService.RunAsync !== "function") {
+      answer(false);
+      return;
+    }
+    taskApi.spawn(async () => {
+      let ok = false;
+      try {
+        const output = await processService.RunAsync({
+          program: "powershell.exe",
+          args: ["-NoProfile", "-NonInteractive", "-Command", RECYCLE_SCRIPT],
+          env: { NYX_DELETE_PATHS: JSON.stringify(list) },
+          timeout: 30,
+        });
+        ok = Boolean(output && (output.ok === true || output.code === 0));
+      } catch (err) {
+        ok = false;
+      }
+      answer(ok);
+    });
+  }
+
+  // The newest finished image can be shown in the chat itself: the host takes an McpImage { text, image, mimeType }.
+  // Only a .png, .jpg, .jpeg or .webp file of at most 4 MB is read, as base64, with the path in an environment
+  // variable; anything else leaves the call's JSON answer as it is.
+  const INLINE_MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp" };
+
+  function inlinePath(job) {
+    const files = Array.isArray(job && job.files) ? job.files : [];
+    for (const path of files) {
+      const mime = typeof path === "string" ? INLINE_MIME[path.split(".").pop().toLowerCase()] : "";
+      if (mime) {
+        return { path: path, mime: mime };
+      }
+    }
+    return null;
+  }
+
+  async function inlineImage(job) {
+    if (!job || panel.kindOf(job) !== "image") {
+      return null;
+    }
+    const chosen = inlinePath(job);
+    if (!chosen || !processService || typeof processService.RunAsync !== "function") {
+      return null;
+    }
+    try {
+      const output = await processService.RunAsync({
+        program: "powershell.exe",
+        args: [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          "$f = Get-Item -LiteralPath $env:NYX_IMAGE; if ($f.Length -le 4MB) { [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName)) }",
+        ],
+        env: { NYX_IMAGE: chosen.path },
+        timeout: 20,
+      });
+      // Base64 only, and its length is always a multiple of 4: any other output is not an image.
+      const text = String((output && output.stdout) || "").replace(/\s+/g, "");
+      if (/^[A-Za-z0-9+/]+=*$/.test(text) && text.length > 16 && text.length % 4 === 0) {
+        return { image: text, mimeType: chosen.mime };
+      }
+    } catch (err) {
+      return null;
+    }
+    return null;
+  }
+
+  // The approval card's buttons (lib/panel.js), fire-and-forget: Generate launches one background task that
+  // approves the draft through the watcher; the send reads the key at that moment and spends with the same
+  // createJob the tool path uses. The store changes fire changedSignal through watcher.onChange, so the card
+  // redraws from approval to sending to the live job on its own. Without taskApi (or a watcher) nothing happens.
+  function approveDraft(job) {
+    if (!taskApi || !watcher || typeof watcher.approve !== "function" || !job || typeof job !== "object") {
+      return;
+    }
+    if (typeof job.provider !== "string" || job.provider === "" || typeof job.jobId !== "string" || job.jobId === "") {
+      return;
+    }
+    taskApi.spawn(async () => {
+      try {
+        await watcher.approve(job.provider, job.jobId, async (request) => {
+          const value = await secrets().GetAsync(secretName(job.provider));
+          if (typeof value !== "string" || value.length === 0) {
+            throw new Error(`no ${job.provider} key is stored; add it in Settings › Nyx Media first`);
+          }
+          const wanted = request && typeof request === "object" ? request : {};
+          return generate.createJob(
+            {
+              provider: job.provider,
+              kind: wanted.kind,
+              model: wanted.model,
+              prompt: wanted.prompt,
+              options: wanted.options,
+              confirmSpend: true,
+            },
+            value,
+            { http: hostHttp },
+          );
+        });
+      } catch (err) {
+        // watcher.approve records a failed send on the draft itself and does not rethrow; nothing else to do.
+      } finally {
+        refreshBalanceLater(job.provider);
+      }
+    });
+  }
+
+  function cancelDraft(job) {
+    if (!watcher || typeof watcher.cancel !== "function" || !job || typeof job !== "object") {
+      return;
+    }
+    if (typeof job.provider !== "string" || job.provider === "" || typeof job.jobId !== "string" || job.jobId === "") {
+      return;
+    }
+    watcher.cancel(job.provider, job.jobId);
+  }
+
+  const panelView = panel.create({
+    requestImage: requestImage,
+    deleteFiles: deleteFiles,
+    approve: approveDraft,
+    cancel: cancelDraft,
+    refresh: () => {
+      if (changedSignal) {
+        changedSignal.Fire();
+      }
+    },
+    ui: ui,
+    images: serviceOrNull("Images"),
+    theme: serviceOrNull("Theme"),
+    system: systemService,
+    toast: toastService,
+    t: (key, args, fallback) => say(key, args, fallback),
+    watcher: watcher,
+    prefs: panelPrefs,
+    changed: changedSignal,
+    clock: clockSignal,
+    now: () => Date.now(),
+    ensureTicker: ensureTicker,
+  });
+
+  function watchSummary(job) {
+    const out = {
+      provider: job.provider,
+      jobId: job.jobId,
+      model: job.model,
+      kind: job.kind,
+      state: job.state,
+    };
+    if (job.draftId) {
+      out.draftId = job.draftId;
+    }
+    if (job.state === "watching") {
+      out.elapsedSeconds = Math.round((Date.now() - job.createdAt) / 1000);
+      if (job.lastError) {
+        out.lastError = job.lastError;
+      }
+    }
+    for (const field of ["folder", "files", "artifacts", "credits", "error", "downloadError"]) {
+      if (job[field] !== undefined) {
+        out[field] = job[field];
+      }
+    }
+    return out;
+  }
+
+  // Adds the "watching" fields to a freshly created job. Never fails the create call: the job already exists and
+  // may have spent credits, so a watcher problem is reported as a field instead.
+  function withWatch(created, args, sessionId) {
+    if (!watcher) {
+      return created;
+    }
+    try {
+      watcher.track({
+        provider: created.provider,
+        jobId: created.jobId,
+        model: created.model,
+        kind: args.kind,
+        prompt: args.prompt,
+        aspect: watch.aspectOf(args.options),
+        sessionId: sessionId,
+      });
+      showPanel();
+      created.watching = true;
+      created.card = panel.cardBlock(created.provider, created.jobId);
+      created.note =
+        String(created.note || "") +
+        " The plugin now watches this job in the background: it saves the files, refreshes the balance and shows a" +
+        " notification when the job finishes. Read the result with nyx_media_pending (waitSeconds up to 20)." +
+        " Include this exact fenced block in your reply so the user sees the live card in the chat: " +
+        created.card;
+    } catch (err) {
+      created.watching = false;
+      created.watchError = err && err.message ? err.message : String(err);
+    }
+    return created;
+  }
+
+  // A tool call carries the chat session it came from. A job stored before 0.7.0 has no sessionId, so the panel's
+  // "This session" scope cannot see it; the session that just asked about it is adopted once. A job that already
+  // has a session is never changed.
+  function adoptFromContext(provider, jobId, context) {
+    if (!watcher || !context || typeof context !== "object") {
+      return false;
+    }
+    const sessionId = context.sessionId;
+    if (typeof sessionId !== "string" || sessionId === "" || typeof jobId !== "string" || jobId === "") {
+      return false;
+    }
+    try {
+      return watcher.adoptSession(provider, jobId, sessionId) === true;
+    } catch (err) {
+      // A store that refuses the write must not fail a tool call the provider already answered.
+      return false;
+    }
+  }
+
+  ctx.AddMcpTool({
+    name: "nyx_media_key_status",
+    description:
+      "Say whether a media provider's API key is stored. Returns { provider, configured }. The value is never returned.",
+    inputSchema: {
+      type: "object",
+      properties: { provider: PROVIDER_SCHEMA },
+      required: ["provider"],
+      additionalProperties: false,
+    },
+    call: async (args) => {
+      const provider = providerOf(args.provider);
+      const value = await secrets().GetAsync(secretName(provider));
+      return { provider: provider, configured: typeof value === "string" && value.length > 0 };
+    },
+  });
+
+  ctx.AddMcpTool({
+    name: "nyx_media_delete_key",
+    description:
+      "Delete a media provider's stored API key. Returns { provider, key, deleted }. Deleting a missing key is not an error.",
+    inputSchema: {
+      type: "object",
+      properties: { provider: PROVIDER_SCHEMA },
+      required: ["provider"],
+      additionalProperties: false,
+    },
+    call: async (args) => {
+      const provider = providerOf(args.provider);
+      const key = secretName(provider);
+      const deleted = await secrets().DeleteAsync(key);
+      return { provider: provider, key: key, deleted: deleted === true };
+    },
+  });
+
+  ctx.AddMcpTool({
+    name: "nyx_media_check_key",
+    description:
+      "Validate a media provider's stored API key with one free, read-only GET (reapi balance, cometapi token usage," +
+      " openai models). No generation, no POST, nothing billed. Returns { provider, configured, status, ok, note };" +
+      " with no key stored it returns { provider, configured: false } and sends nothing. The key is never returned.",
+    inputSchema: {
+      type: "object",
+      properties: { provider: PROVIDER_SCHEMA },
+      required: ["provider"],
+      additionalProperties: false,
+    },
+    call: async (args) => {
+      const provider = providerOf(args.provider);
+      const value = await secrets().GetAsync(secretName(provider));
+      if (typeof value !== "string" || value.length === 0) {
+        return { provider: provider, configured: false };
+      }
+      return check.checkKey(provider, value, { http: hostHttp });
+    },
+  });
+
+  ctx.AddMcpTool({
+    name: "nyx_media_generate",
+    description:
+      "Create ONE billable media job at the provider and return at once, without waiting for it." +
+      " With 'Approve each generation' on (the default in Settings › Nyx Media), nothing is sent or charged yet:" +
+      " this call validates the request, stores a draft and returns { provider, model, kind, draftId, status:" +
+      " 'awaiting_approval', card, note }, and the user sends it by pressing Generate on the card; do not call" +
+      " this tool again for the same request. With approval off (or no background watcher), confirmSpend must be" +
+      " the boolean true: without it the call is refused before any request is sent, and there is no default;" +
+      " then it returns { provider, model, jobId, status, note } and the plugin watches the job. The body of the" +
+      " answer and the headers are never returned. The POST is never retried. provider is reapi or cometapi: a" +
+      " model that answers in the POST (openai, the CometAPI openai-image family) has no job to check and is" +
+      " refused. Check the job with nyx_media_pending in short calls. The approval card and the live job card are" +
+      " in the Nyx Media side panel; do not paste the returned card block in the chat.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        provider: PROVIDER_SCHEMA,
+        kind: { type: "string", enum: providers.KINDS, description: "image, video or music." },
+        model: { type: "string", description: "The provider's model id, as in nyx_media_build_request." },
+        prompt: { type: "string", description: "The prompt. Required and non-empty." },
+        options: {
+          type: "object",
+          description: "Provider fields for this model. Unknown fields are refused rather than sent.",
+        },
+        confirmSpend: {
+          type: "boolean",
+          description:
+            "Optional while 'Approve each generation' is on: the call then only creates an approval draft and" +
+            " sends nothing, whatever this holds. With approval off it must be exactly true: it is the spend" +
+            " guard, so a missing or non-true value sends nothing.",
+        },
+      },
+      required: ["provider", "kind", "model", "prompt"],
+      additionalProperties: false,
+    },
+    call: async (args, context) => {
+      const provider = providerOf(args.provider);
+      // The builder decides every model: an unknown provider, kind, model or option (or an empty prompt) throws
+      // here, before a draft exists or anything is sent. A model that answers in the POST has no job to check.
+      const request = providers.buildRequest({
+        provider: provider,
+        kind: args.kind,
+        model: args.model,
+        prompt: args.prompt,
+        options: args.options,
+      });
+      if (!request.poll) {
+        throw new Error(
+          `model ${request.model} answers in the POST with no job to check, so it is not in the generation path;` +
+            " nothing was sent",
+        );
+      }
+      const value = await secrets().GetAsync(secretName(provider));
+      if (typeof value !== "string" || value.length === 0) {
+        throw new Error(`no ${provider} key is stored; add it in Settings › Nyx Media first. Nothing was sent.`);
+      }
+      // Approval on: store the draft and let the user spend from the card. Passing confirmSpend does not skip
+      // the card; only the Generate button on it does, and it posts exactly once in the background.
+      if (approvalOn() && watcher && typeof watcher.draft === "function") {
+        const draft = watcher.draft({
+          provider: provider,
+          kind: args.kind,
+          model: args.model,
+          prompt: args.prompt,
+          options: args.options,
+          sessionId: context && context.sessionId,
+        });
+        showPanel(true);
+        // In the app a toast; outside it (another window in front) a system notification, so the card is seen.
+        const askTitle = say("approval.toast", {}, "Nyx Media: approve the generation");
+        const askBody = say("approval.toastBody", {}, "Press Generate on the card to send it. Nothing is charged until then.");
+        if (toastService && typeof toastService.Success === "function") {
+          toastService.Success(askTitle, askBody);
+        }
+        if (notificationsService && typeof notificationsService.Notify === "function") {
+          try {
+            notificationsService.Notify({ title: askTitle, body: askBody, sound: true });
+          } catch (err) {
+            // A missing notification is not a reason to lose the draft.
+          }
+        }
+        const card = panel.cardBlock(provider, draft.jobId);
+        return {
+          provider: provider,
+          model: args.model,
+          kind: args.kind,
+          draftId: draft.jobId,
+          status: "awaiting_approval",
+          card: card,
+          note:
+            "Nothing was sent or charged yet. The approval card is open in the Nyx Media side panel, in front;" +
+            " the user presses Generate or Cancel there. Tell the user that in one line. Do not paste the card" +
+            " block: Rune draws custom code blocks only for its own ui fences, so it would show as plain code." +
+            " Do not call nyx_media_generate again for this request. After approval the plugin creates the job," +
+            " watches it, saves the files and notifies the user. Then wait in short calls with nyx_media_pending" +
+            " (waitSeconds 20) until this draftId is completed or cancelled; when completed, read its files (they" +
+            " are listed in nyx_media_pending) so the chat shows the images.",
+        };
+      }
+      // Approval off (or no watcher): the spend guard alone stands between the agent and the POST.
+      if (args.confirmSpend !== true) {
+        throw new Error(
+          "confirmSpend must be the boolean true: nyx_media_generate creates a billable job at the provider." +
+            " Nothing was sent.",
+        );
+      }
+      const created = await generate.createJob(args, value, { http: hostHttp });
+      adoptFromContext(created.provider, created.jobId, context);
+      return withWatch(created, args, context && context.sessionId);
+    },
+  });
+
+  ctx.AddMcpTool({
+    name: "nyx_media_pending",
+    description:
+      "List the generation jobs the plugin is watching in the background, and the ones that finished, newest first." +
+      " Free: it reads the plugin's own list and calls no provider. A job is created by nyx_media_generate and" +
+      " watched until it is completed, failed or times out; its files are saved and a notification is shown with" +
+      " nobody asking. Pass waitSeconds (0 to 20) to wait for a watching job to finish before answering; call it" +
+      " again if it is still watching. A generation waiting for the user stands at state approval (sending while" +
+      " its POST is in flight, cancelled if the user pressed Cancel on the card; nothing was charged for a" +
+      " cancelled draft). Returns { watching, jobs[] } with state approval, sending, cancelled, watching," +
+      " completed, failed, timeout or error, and for a completed job its folder, files, credits and artifact" +
+      " URLs. When the newest" +
+      " job is a finished image saved as a PNG, JPEG or WebP of at most 4 MB, the answer also carries that image" +
+      " inline, so it can be shown without opening the folder.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        waitSeconds: {
+          type: "number",
+          description: "Seconds to wait for a watching job to finish, 0 to 20. Default 0: answer at once.",
+        },
+        onlyWatching: { type: "boolean", description: "List only the jobs still being watched." },
+      },
+      additionalProperties: false,
+    },
+    call: async (args) => {
+      if (!watcher) {
+        throw new Error("background watching is not available in this host; check a job with nyx_media_job_status");
+      }
+      const seconds = Math.min(20, Math.max(0, Math.floor(Number(args.waitSeconds) || 0)));
+      const before = watcher.watchingCount();
+      for (let i = 0; i < seconds && before > 0 && watcher.watchingCount() >= before; i++) {
+        await taskApi.wait(1);
+      }
+      let jobs = watcher.list().slice().reverse();
+      if (args.onlyWatching === true) {
+        jobs = jobs.filter((job) => job.state === "watching");
+      }
+      // No session is adopted here: this list spans every session, so claiming its jobs for the caller would be wrong.
+      const payload = { watching: watcher.watchingCount(), jobs: jobs.slice(0, 20).map(watchSummary) };
+      const newest = payload.jobs.length > 0 ? payload.jobs[0] : null;
+      const inline = newest && newest.state === "completed" ? await inlineImage(newest) : null;
+      if (inline) {
+        // An McpImage: the same JSON as the text part, plus the picture itself.
+        return { text: JSON.stringify(payload), image: inline.image, mimeType: inline.mimeType };
+      }
+      return payload;
+    },
+  });
+
+  ctx.AddMcpTool({
+    name: "nyx_media_watch",
+    description:
+      "Start watching a job that already exists, such as one created before this plugin version or by another tool." +
+      " Free: it only reads the job's status and, when it is completed, saves the files. The plugin then shows a" +
+      " notification, as for jobs nyx_media_generate creates. model is required for cometapi. Read the result with" +
+      " nyx_media_pending.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        provider: PROVIDER_SCHEMA,
+        jobId: { type: "string", description: "The job id to watch." },
+        model: { type: "string", description: "The create call's model; required for cometapi." },
+        kind: { type: "string", enum: providers.KINDS, description: "image, video or music; sets how long to wait." },
+      },
+      required: ["provider", "jobId"],
+      additionalProperties: false,
+    },
+    call: async (args, context) => {
+      if (!watcher) {
+        throw new Error("background watching is not available in this host; check a job with nyx_media_job_status");
+      }
+      const provider = providerOf(args.provider);
+      if (provider === "cometapi" && (typeof args.model !== "string" || args.model.trim() === "")) {
+        throw new Error("model is required to watch a cometapi job: its poll URL is per model family");
+      }
+      const job = watcher.track({
+        provider: provider,
+        jobId: args.jobId,
+        model: args.model,
+        kind: args.kind,
+        sessionId: context && context.sessionId,
+      });
+      // A job that already existed was not given the session by track: adopt it for the chat that asks.
+      adoptFromContext(provider, job.jobId, context);
+      showPanel();
+      const card = panel.cardBlock(job.provider, job.jobId);
+      return Object.assign(watchSummary(job), {
+        note:
+          "watching; the plugin saves the files and shows a notification when the job finishes. The live card is" +
+          " in the Nyx Media side panel; do not paste the card block in the chat.",
+        card: card,
+      });
+    },
+  });
+
+  ctx.AddMcpTool({
+    name: "nyx_media_job_status",
+    description:
+      "Check a generated job with ONE GET: no loop, no wait. Maps the provider's status to completed, failed," +
+      " processing, queued, modal or other. A completed job returns { provider, jobId, status, artifacts," +
+      " credits?, downloads, note }: the artifact URLs, usage.credits when reported, and the files saved to the" +
+      " download folder (set download=false to skip saving). A completed job also refreshes the balance shown in" +
+      " Settings › Nyx Media. model is required for cometapi. jobId must match [A-Za-z0-9._-].",
+    inputSchema: {
+      type: "object",
+      properties: {
+        provider: PROVIDER_SCHEMA,
+        jobId: { type: "string", description: "The jobId nyx_media_generate returned." },
+        model: {
+          type: "string",
+          description: "The create call's model. Required for cometapi; ignored for reapi.",
+        },
+        kind: {
+          type: "string",
+          enum: providers.KINDS,
+          description: "Optional; for cometapi it is inferred from the model when omitted.",
+        },
+        download: {
+          type: "boolean",
+          description: "Save a completed job's files to the download folder. Default true.",
+        },
+      },
+      required: ["provider", "jobId"],
+      additionalProperties: false,
+    },
+    call: async (args, context) => {
+      const started = Date.now();
+      const provider = providerOf(args.provider);
+      if (typeof args.jobId !== "string" || args.jobId.trim() === "") {
+        throw new Error("jobId must be a non-empty string");
+      }
+      adoptFromContext(provider, args.jobId.trim(), context);
+      const value = await secrets().GetAsync(secretName(provider));
+      if (typeof value !== "string" || value.length === 0) {
+        throw new Error(`no ${provider} key is stored; add it in Settings › Nyx Media first. Nothing was sent.`);
+      }
+      const out = await generate.jobStatus(args, value, { http: hostHttp });
+      if (out.status !== "completed") {
+        return out;
+      }
+      // Completed: the balance changed, and the files are saved now, before their links expire.
+      refreshBalanceLater(provider);
+      if (args.download === false || !Array.isArray(out.artifacts) || out.artifacts.length === 0) {
+        return out;
+      }
+      try {
+        out.downloads = await saveArtifacts(
+          out.artifacts,
+          provider + "-" + out.jobId,
+          CALL_BUDGET_MS - (Date.now() - started),
+        );
+        out.note = "completed: " + out.downloads.note;
+      } catch (err) {
+        out.downloadError = err && err.message ? err.message : String(err);
+      }
+      return out;
+    },
+  });
+
+  ctx.AddMcpTool({
+    name: "nyx_media_download",
+    description:
+      "Save generated files to the download folder set in Settings › Nyx Media (default: Downloads\\nyx-media)." +
+      " Give either urls (artifact URLs from nyx_media_job_status) or provider + jobId (+ model for cometapi) to" +
+      " look the job up first. Free: it only downloads, and never sends an API key to a file server. reAPI's" +
+      " artifact host goes through the download proxy when one is set. Returns { folder, saved, files, pending? }.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        urls: { type: "array", items: { type: "string" }, description: "https artifact URLs to save." },
+        provider: PROVIDER_SCHEMA,
+        jobId: { type: "string", description: "A job to look up and save, instead of urls." },
+        model: { type: "string", description: "The create call's model; required for cometapi jobs." },
+        name: { type: "string", description: "Optional file name prefix; [A-Za-z0-9._-] only." },
+      },
+      additionalProperties: false,
+    },
+    call: async (args, context) => {
+      const started = Date.now();
+      let urls = Array.isArray(args.urls) ? args.urls : [];
+      let prefix = typeof args.name === "string" ? args.name : "";
+      if (urls.length === 0) {
+        if (typeof args.jobId !== "string" || args.jobId.trim() === "") {
+          throw new Error("give urls, or provider and jobId");
+        }
+        const provider = providerOf(args.provider);
+        adoptFromContext(provider, args.jobId.trim(), context);
+        const value = await secrets().GetAsync(secretName(provider));
+        if (typeof value !== "string" || value.length === 0) {
+          throw new Error(`no ${provider} key is stored; add it in Settings › Nyx Media first`);
+        }
+        const job = await generate.jobStatus(args, value, { http: hostHttp });
+        if (job.status !== "completed") {
+          return { jobId: job.jobId, status: job.status, note: "the job is not completed yet; nothing was saved" };
+        }
+        urls = job.artifacts || [];
+        prefix = prefix || provider + "-" + job.jobId;
+      }
+      if (urls.length === 0) {
+        throw new Error("no artifact URL to save");
+      }
+      return saveArtifacts(urls, prefix, CALL_BUDGET_MS - (Date.now() - started));
+    },
+  });
+
+  ctx.AddMcpTool({
+    name: "nyx_media_build_request",
+    description:
+      "Build the HTTP request a media provider expects, without sending it and without needing a key." +
+      " Returns { method, url, headers, body, poll }; Authorization is always 'Bearer <redacted>' and poll is the" +
+      " GET URL for an asynchronous job, or null when the POST answers with the result. kind is image, video or" +
+      " music;" +
+      " options are the provider's own fields (size, quality, seconds, duration, mode, sound, aspect_ratio...)." +
+      " An unknown provider, kind, model or option is an error that names what is allowed.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        provider: PROVIDER_SCHEMA,
+        kind: { type: "string", enum: providers.KINDS, description: "image, video or music." },
+        model: {
+          type: "string",
+          description:
+            "The provider's model id, such as gpt-image-2, seedream-5-0-pro-260628, midjourney," +
+            " doubao-seedance-2.5-face.",
+        },
+        prompt: { type: "string", description: "The prompt. Required and non-empty." },
+        options: {
+          type: "object",
+          description: "Provider fields for this model. Unknown fields are refused rather than sent.",
+        },
+      },
+      required: ["provider", "kind", "model", "prompt"],
+      additionalProperties: false,
+    },
+    call: (args) => {
+      return providers.buildRequest({
+        provider: args.provider,
+        kind: args.kind,
+        model: args.model,
+        prompt: args.prompt,
+        options: args.options,
+      });
+    },
+  });
+
+  // -----------------------------------------------------------------------------------------------------------
+  // Settings › Nyx Media (milestone 3): the same keys, pasted once in a secure field. The page is registered even
+  // without the keyring, because it then says so in one line instead of showing key fields.
+  page = settingsPage.create(ctx, {
+    providers: providers,
+    check: check,
+    balance: balance,
+    http: hostHttp,
+    secrets: secretsOrNull,
+    secretName: secretName,
+    checkValue: checkValue,
+    downloads: downloads,
+    approval: { get: approvalMode, set: setApprovalMode },
+    // CometAPI's balance needs a personal access token (Usage → View), stored apart from its API key.
+    usageSecretName: COMETAPI_USAGE_SECRET,
+  });
+  if (typeof ctx.AddPanel === "function") ctx.AddPanel({
+    id: panel.PANEL_ID,
+    order: 40,
+    title: page.t("panel.title"),
+    description: page.t("panel.description"),
+    icon: "window-analytics",
+    width: 380,
+    mobile: { title: page.t("panel.title"), order: 50, kind: "drawer", icon: "window-analytics" },
+    render: (view, props) => panelView.render(view, props),
+    onFocus: () => ensureTicker(),
+  });
+
+  // A fenced "nyx-media" block in a reply is drawn as that job's live card, right inside the message.
+  if (typeof ctx.AddCodeBlock === "function") {
+    ctx.AddCodeBlock({
+      id: "job",
+      languages: ["nyx-media"],
+      render: (view, props) => {
+        // A card drawn in the chat keeps the skeleton moving even with the side panel closed.
+        lastCodeRender = Date.now();
+        ensureTicker();
+        return panelView.renderCodeBlock(view, props);
+      },
+    });
+  }
+
+  if (typeof ctx.AddCommand === "function") {
+    ctx.AddCommand({
+      id: "open-panel",
+      title: page.t("panel.open"),
+      keywords: "nyx media images video music generations imagenes video musica generaciones",
+      section: "general",
+      run: () => {
+        if (layoutService) {
+          layoutService.OpenPanel(panel.PANEL_ID);
+        }
+      },
+    });
+  }
+
+  ctx.AddSettingsPage({
+    id: "nyx-media",
+    title: page.t("page.title"),
+    description: page.t("page.description"),
+    icon: "lock",
+    entries: page.entries,
+    render: page.render,
+  });
+});

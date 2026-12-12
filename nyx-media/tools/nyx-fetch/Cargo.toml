@@ -1,0 +1,19 @@
+[package]
+name = "nyx-fetch"
+version = "0.1.0"
+edition = "2021"
+description = "Downloads one https URL to a file, hiding the server name with TLS Encrypted Client Hello when the site publishes an ECH config."
+publish = false
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8"
+serde_json = "1"
+base64 = "0.22"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

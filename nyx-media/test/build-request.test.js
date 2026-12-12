@@ -1,0 +1,280 @@
+"use strict";
+
+// Node-only checks for lib/providers.js: no npm install, no network, no real key.
+// Run with: node test/build-request.test.js
+
+const assert = require("assert");
+const { buildRequest } = require("../lib/providers");
+
+let passed = 0;
+let failed = 0;
+
+function test(name, fn) {
+  try {
+    fn();
+    passed += 1;
+    console.log("ok   " + name);
+  } catch (error) {
+    failed += 1;
+    console.log("FAIL " + name + "\n     " + (error && error.message ? error.message : String(error)));
+  }
+}
+
+function build(provider, kind, model, prompt, options) {
+  return buildRequest({ provider, kind, model, prompt, options });
+}
+
+console.log("build-request: lib/providers.js\n");
+
+test("reapi image: gpt-image shape with n:1 and the task poll", () => {
+  const r = build("reapi", "image", "gpt-image-2.4", "a lighthouse at dusk", {
+    size: "1536x1024",
+    quality: "high",
+    output_format: "png",
+  });
+  assert.strictEqual(r.method, "POST");
+  assert.strictEqual(r.url, "https://reapi.ai/api/v1/images/generations");
+  assert.strictEqual(r.headers.Authorization, "Bearer <redacted>");
+  assert.deepStrictEqual(r.body, {
+    model: "gpt-image-2.4",
+    prompt: "a lighthouse at dusk",
+    size: "1536x1024",
+    quality: "high",
+    output_format: "png",
+    n: 1,
+  });
+  assert.deepStrictEqual(r.poll, { method: "GET", url: "https://reapi.ai/api/v1/tasks/{id}" });
+});
+
+test("reapi image: the catalog prefix is dropped and the vendor name is what body.model carries", () => {
+  const prefixed = build("reapi", "image", "reapi-gpt-image-2.6-flare", "a comet over a bay", { quality: "high" });
+  assert.strictEqual(prefixed.body.model, "gpt-image-2.6-flare");
+  assert.strictEqual(prefixed.model, "gpt-image-2.6-flare");
+  // The bare vendor name is accepted unchanged, and the two bodies are the same request.
+  const bare = build("reapi", "image", "gpt-image-2.6-flare", "a comet over a bay", { quality: "high" });
+  assert.strictEqual(bare.body.model, "gpt-image-2.6-flare");
+  assert.deepStrictEqual(prefixed.body, bare.body);
+  assert.strictEqual(prefixed.url, bare.url);
+  // Editing: reference images and a mask travel as public HTTPS URLs on the same generations endpoint.
+  const edit = build("reapi", "image", "gpt-image-2.6-flare", "make the apple blue", {
+    image_urls: ["https://file.deepytb.com/media/a.png"],
+    mask_url: "https://file.deepytb.com/media/mask.png",
+  });
+  assert.deepStrictEqual(edit.body.image_urls, ["https://file.deepytb.com/media/a.png"]);
+  assert.strictEqual(edit.body.mask_url, "https://file.deepytb.com/media/mask.png");
+  assert.strictEqual(edit.url, bare.url);
+  assert.throws(() => build("reapi", "image", "gpt-image-2.6-flare", "x", { mask_url: "https://a.com/m.png" }), /needs image_urls/);
+  assert.throws(() => build("reapi", "image", "gpt-image-2.6-flare", "x", { image_urls: ["data:image/png;base64,AAAA"] }), /only public HTTPS/);
+  assert.throws(
+    () => build("reapi", "image", "gpt-image-2.6-flare", "x", { image_urls: Array(17).fill("https://a.com/x.png") }),
+    /1 to 16/,
+  );
+  // The prefix on its own is no model, and an unknown one is still refused before a request exists.
+  assert.throws(() => build("reapi", "image", "reapi-unknown", "x"), /unsupported reapi image model/);
+  assert.throws(() => build("reapi", "image", "reapi-", "x"), /non-empty string/);
+  // The prefixed form of a video and a music model resolves to the same vendor name.
+  assert.strictEqual(
+    build("reapi", "video", "reapi-kling-3-0", "a lantern").body.model,
+    "kling-3-0",
+  );
+  assert.strictEqual(build("reapi", "music", "reapi-suno-sounds", "rain", { version: "V6" }).body.model, "suno-sounds");
+});
+
+test("reapi midjourney: aspect_ratio travels as size", () => {
+  const r = build("reapi", "image", "midjourney", "a paper boat on a lake", {
+    aspect_ratio: "16:9",
+    version: "7",
+    speed: "relax",
+    stylize: 250,
+  });
+  assert.strictEqual(r.body.size, "16:9");
+  assert.strictEqual(r.body.aspect_ratio, undefined);
+  assert.strictEqual(r.body.version, "7");
+  assert.strictEqual(r.body.speed, "relax");
+  assert.strictEqual(r.body.stylize, 250);
+});
+
+test("reapi midjourney: niji needs version 6, 6.1 or 7", () => {
+  const r = build("reapi", "image", "midjourney", "a fox in snow", { version: "7", niji: true });
+  assert.strictEqual(r.body.niji, true);
+  assert.throws(() => build("reapi", "image", "midjourney", "a fox in snow", { version: "8.1", niji: true }), /niji/);
+  assert.throws(() => build("reapi", "image", "midjourney", "a fox in snow", { niji: true }), /explicit version/);
+});
+
+test("reapi midjourney: hd needs version 8.1 or 8.2", () => {
+  assert.throws(() => build("reapi", "image", "midjourney", "a bridge", { version: "7", hd: true }), /hd/);
+  const r = build("reapi", "image", "midjourney", "a bridge", { version: "8.1", hd: true });
+  assert.strictEqual(r.body.hd, true);
+});
+
+test("reapi nano-banana-2.1: aspect_ratio and resolution, not size", () => {
+  const r = build("reapi", "image", "nano-banana-2.1", "a glass tower", {
+    aspect_ratio: "9:16",
+    resolution: "2k",
+  });
+  assert.strictEqual(r.body.aspect_ratio, "9:16");
+  assert.strictEqual(r.body.resolution, "2k");
+  assert.strictEqual(r.body.size, undefined);
+  assert.throws(() => build("reapi", "image", "nano-banana-2.1", "x", { size: "1024x1024" }), /unknown option "size"/);
+  assert.throws(() => build("reapi", "image", "nano-banana-2.1", "x", { image_urls: ["data:image/png;base64,AA"] }), /HTTPS/);
+});
+
+test("reapi video: seedance fields", () => {
+  const r = build("reapi", "video", "doubao-seedance-2.5-face", "waves at night", {
+    size: "16:9",
+    resolution: "720p",
+    duration: 5,
+    generate_audio: false,
+    output_format: "mp4",
+  });
+  assert.strictEqual(r.url, "https://reapi.ai/api/v1/videos/generations");
+  assert.deepStrictEqual(r.body, {
+    model: "doubao-seedance-2.5-face",
+    prompt: "waves at night",
+    size: "16:9",
+    resolution: "720p",
+    duration: 5,
+    generate_audio: false,
+    output_format: "mp4",
+  });
+  assert.deepStrictEqual(r.poll, { method: "GET", url: "https://reapi.ai/api/v1/tasks/{id}" });
+});
+
+test("reapi video: veo3.1-fast is silent, audio only on the -official channels", () => {
+  assert.throws(() => build("reapi", "video", "veo3.1-fast", "a kite", { generate_audio: true }), /silent/);
+  const r = build("reapi", "video", "veo3.1-fast-official", "a kite", { aspect_ratio: "9:16", generate_audio: false });
+  assert.strictEqual(r.body.generate_audio, false);
+  assert.strictEqual(r.body.aspect_ratio, "9:16");
+});
+
+test("cometapi image: gpt-image-2 shape, no n and no response_format", () => {
+  const r = build("cometapi", "image", "gpt-image-2", "a red kite", {
+    size: "1024x1536",
+    quality: "medium",
+    background: "auto",
+  });
+  assert.strictEqual(r.url, "https://api.cometapi.com/v1/images/generations");
+  assert.deepStrictEqual(r.body, {
+    model: "gpt-image-2",
+    prompt: "a red kite",
+    size: "1024x1536",
+    quality: "medium",
+    background: "auto",
+  });
+  assert.strictEqual(r.poll, null);
+});
+
+test("cometapi image: gpt-image-2.6 refuses size", () => {
+  assert.throws(() => build("cometapi", "image", "gpt-image-2.6-fast", "x", { size: "1024x1024" }), /takes no size/);
+  const r = build("cometapi", "image", "gpt-image-2.6-fast", "x", { quality: "high" });
+  assert.strictEqual(r.body.size, undefined);
+});
+
+test("cometapi image: seedream is async with its own poll", () => {
+  const r = build("cometapi", "image", "seedream-5-0-pro-260628", "a fern", {
+    size: "2K",
+    output_format: "png",
+    watermark: false,
+  });
+  assert.deepStrictEqual(r.body, {
+    model: "seedream-5-0-pro-260628",
+    prompt: "a fern",
+    async: true,
+    response_format: "url",
+    size: "2K",
+    output_format: "png",
+    watermark: false,
+  });
+  assert.deepStrictEqual(r.poll, { method: "GET", url: "https://api.cometapi.com/v1/images/generations/{id}" });
+});
+
+test("cometapi image: flux lives off the /v1 root", () => {
+  const r = build("cometapi", "image", "flux-1.1-pro", "a fern");
+  assert.strictEqual(r.url, "https://api.cometapi.com/flux/v1/flux-1.1-pro");
+  assert.deepStrictEqual(r.poll, { method: "GET", url: "https://api.cometapi.com/flux/v1/get_result?id={id}" });
+});
+
+test("cometapi video: seedance-2-5 is multipart with pixels", () => {
+  const r = build("cometapi", "video", "seedance-2-5", "a train in rain", { seconds: 5, size: "1280x720" });
+  assert.strictEqual(r.url, "https://api.cometapi.com/v1/videos");
+  assert.strictEqual(r.headers["Content-Type"], "multipart/form-data; boundary=nyx-media-preview-boundary");
+  assert.strictEqual(typeof r.body, "string");
+  assert.ok(r.body.includes('name="model"'));
+  assert.ok(r.body.includes("\r\n\r\nseedance-2-5\r\n"));
+  assert.ok(r.body.includes('name="seconds"\r\n\r\n5\r\n'));
+  assert.deepStrictEqual(r.poll, { method: "GET", url: "https://api.cometapi.com/v1/videos/{id}" });
+});
+
+test("cometapi video: veo size is an aspect ratio, seconds are 4, 6 or 8", () => {
+  const r = build("cometapi", "video", "veo3.1-fast", "a canal", { seconds: 6, size: "16:9" });
+  assert.ok(r.body.includes('name="size"\r\n\r\n16:9\r\n'));
+  assert.throws(() => build("cometapi", "video", "veo3.1-fast", "x", { seconds: 5 }), /one of 4, 6, 8/);
+  assert.throws(() => build("cometapi", "video", "veo3.1-fast", "x", { size: "1280x720" }), /one of 16:9, 9:16/);
+});
+
+test("cometapi video: audio cannot be switched off", () => {
+  assert.throws(() => build("cometapi", "video", "seedance-2-5", "x", { audio: false }), /audio cannot be switched off/);
+});
+
+test("cometapi video kling: duration and sound are text", () => {
+  const r = build("cometapi", "video", "kling-v3", "a lantern", {
+    aspect_ratio: "16:9",
+    duration: 5,
+    mode: "std",
+    sound: false,
+  });
+  assert.strictEqual(r.url, "https://api.cometapi.com/kling/v1/videos/text2video");
+  assert.deepStrictEqual(r.body, {
+    model_name: "kling-v3",
+    prompt: "a lantern",
+    aspect_ratio: "16:9",
+    duration: "5",
+    mode: "std",
+    sound: "off",
+  });
+  assert.deepStrictEqual(r.poll, {
+    method: "GET",
+    url: "https://api.cometapi.com/kling/v1/videos/text2video/{id}",
+  });
+});
+
+test("openai image: b64_json family, no response_format, no poll", () => {
+  const r = build("openai", "image", "gpt-image-2", "a quiet street", { size: "1024x1024", quality: "medium" });
+  assert.strictEqual(r.url, "https://api.openai.com/v1/images/generations");
+  assert.deepStrictEqual(r.body, {
+    model: "gpt-image-2",
+    prompt: "a quiet street",
+    size: "1024x1024",
+    quality: "medium",
+  });
+  assert.strictEqual(r.body.response_format, undefined);
+  assert.strictEqual(r.poll, null);
+  assert.throws(() => build("openai", "image", "gpt-image-1", "x"), /closed/);
+});
+
+test("errors: unknown provider, kind, model, option and a missing prompt", () => {
+  assert.throws(() => build("dalle", "image", "x", "x"), /unknown provider/);
+  assert.throws(() => build("reapi", "audio", "x", "x"), /unknown kind/);
+  assert.throws(() => build("reapi", "video", "sora-9", "x"), /unsupported reapi video model/);
+  assert.throws(() => build("cometapi", "video", "kling-v9", "x", { image: "https://example.com/a.png" }), /image2video/);
+  assert.throws(() => build("reapi", "image", "gpt-image-2.4", "x", { n: 4 }), /unknown option "n"/);
+  assert.throws(() => build("reapi", "image", "gpt-image-2.4", "   "), /prompt/);
+  assert.throws(() => build("openai", "video", "sora", "x"), /images only/);
+});
+
+test("redaction: no builder result carries a key, only the placeholder", () => {
+  const results = [
+    build("reapi", "image", "nano-banana-2.1", "x"),
+    build("cometapi", "image", "seedream-5-0-pro-260628", "x"),
+    build("openai", "image", "gpt-image-2", "x"),
+  ];
+  for (const r of results) {
+    assert.strictEqual(r.headers.Authorization, "Bearer <redacted>");
+    assert.ok(!JSON.stringify(r).includes("TEST-SECRET-123"));
+  }
+});
+
+console.log(`\n${passed} passed, ${failed} failed`);
+if (failed > 0) {
+  process.exitCode = 1;
+}

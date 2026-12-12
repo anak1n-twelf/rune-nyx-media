@@ -1,0 +1,885 @@
+"use strict";
+
+// Pure request builders for nyx-media: no network, no clock, no randomness, no key material.
+// Source: the reAPI and CometAPI API references, checked against their documentation.
+// A claim the reference does not settle is marked UNVERIFIED, and no value is guessed for it.
+
+const PROVIDERS = ["reapi", "cometapi", "openai"];
+const KINDS = ["image", "video", "music"];
+// What every builder shows in place of the key: a builder never sees or returns one.
+const REDACTED = "Bearer <redacted>";
+
+// Both reAPI hosts answer; this is the one in production use.
+const DEFAULTS = {
+  reapi: "https://reapi.ai/api/v1",
+  cometapi: "https://api.cometapi.com",
+  openai: "https://api.openai.com/v1",
+};
+
+// Test-only overrides: NYX_BASE_REAPI, NYX_BASE_COMETAPI, NYX_BASE_OPENAI point a check run at a local mock
+// (http://127.0.0.1, localhost or [::1] only; any other value is ignored).
+// A real run has none set and uses DEFAULTS. UNVERIFIED: whether the Rune runtime exposes `process`; when it
+// does not, the defaults are simply used.
+function baseUrl(name) {
+  const fallback = DEFAULTS[name];
+  let value = "";
+  try {
+    if (typeof process !== "undefined" && process.env) {
+      value = process.env["NYX_BASE_" + name.toUpperCase()] || "";
+    }
+  } catch (err) {
+    value = "";
+  }
+  // Only a local mock on this machine is accepted, so an environment variable can never send a key elsewhere.
+  if (typeof value !== "string" || !/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d{1,5})?(\/[^\s]*)?$/i.test(value.trim())) {
+    return fallback;
+  }
+  return value.trim().replace(/\/+$/, "");
+}
+
+// The bases in use: the real URLs unless a test overrode them.
+const BASE_URLS = { reapi: baseUrl("reapi"), cometapi: baseUrl("cometapi"), openai: baseUrl("openai") };
+const REAPI = BASE_URLS.reapi;
+const COMET = BASE_URLS.cometapi;
+const OPENAI = BASE_URLS.openai;
+// Fixed so a preview body is reproducible; a real send should use a fresh boundary.
+const BOUNDARY = "nyx-media-preview-boundary";
+
+// ---------------------------------------------------------------------------- validation
+
+function fail(message) {
+  throw new Error(message);
+}
+
+function promptOf(prompt) {
+  if (typeof prompt !== "string" || prompt.trim() === "") {
+    fail("prompt must be a non-empty string");
+  }
+  return prompt.trim();
+}
+
+function optionsOf(options) {
+  if (options === undefined || options === null) {
+    return {};
+  }
+  if (typeof options !== "object" || Array.isArray(options)) {
+    fail("options must be an object");
+  }
+  return options;
+}
+
+function allow(options, names, where) {
+  for (const name of Object.keys(options)) {
+    if (!names.includes(name)) {
+      fail(`unknown option "${name}" for ${where}; allowed: ${names.length > 0 ? names.join(", ") : "none"}`);
+    }
+  }
+}
+
+function oneOf(name, value, values, where) {
+  if (!values.includes(value)) {
+    fail(`option ${name} must be one of ${values.join(", ")} for ${where} (got ${JSON.stringify(value)})`);
+  }
+}
+
+function bool(name, value, where) {
+  if (typeof value !== "boolean") {
+    fail(`option ${name} must be a boolean for ${where} (got ${JSON.stringify(value)})`);
+  }
+}
+
+function int(name, value, min, max, where) {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+    fail(`option ${name} must be an integer from ${min} to ${max} for ${where} (got ${JSON.stringify(value)})`);
+  }
+}
+
+function str(name, value, where) {
+  if (typeof value !== "string" || value.trim() === "") {
+    fail(`option ${name} must be a non-empty string for ${where}`);
+  }
+}
+
+// reAPI accepts only public HTTPS URLs as references: no uploads, and data: URLs are refused.
+function urls(name, value, max, where) {
+  if (!Array.isArray(value) || value.length === 0 || value.length > max) {
+    fail(`option ${name} must be an array of 1 to ${max} public HTTPS URLs for ${where}`);
+  }
+  for (const url of value) {
+    if (typeof url !== "string" || !/^https:\/\//i.test(url)) {
+      fail(`option ${name} accepts only public HTTPS URLs for ${where}; data: URLs and local paths are refused`);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------- reAPI
+
+const MJ_VERSIONS = ["8.2", "8.1", "7", "6.1", "6", "5.2", "5.1"];
+const MJ_NIJI_VERSIONS = ["6", "6.1", "7"];
+
+function reapiMidjourney(prompt, options) {
+  const where = "reapi midjourney";
+  allow(
+    options,
+    ["version", "aspect_ratio", "size", "speed", "quality", "stylize", "chaos", "weird", "seed",
+      "negative_prompt", "style", "stop", "raw", "draft", "hd", "tile", "niji", "content_filter", "image_urls"],
+    where,
+  );
+  const body = { model: "midjourney", prompt };
+  if (options.version !== undefined) {
+    str("version", options.version, where);
+    oneOf("version", options.version, MJ_VERSIONS, where);
+    body.version = options.version;
+  }
+  // The reference says the default version is 8.1 and a v3 correction says 8.2: UNVERIFIED, so none is sent.
+  const ratio = options.aspect_ratio !== undefined ? options.aspect_ratio : options.size;
+  if (ratio !== undefined) {
+    str("aspect_ratio", ratio, where);
+    if (/^\d+x\d+$/i.test(ratio)) {
+      fail(`option aspect_ratio takes a ratio such as "16:9", not pixels, for ${where}`);
+    }
+    // `aspect_ratio` travels to Midjourney as `size`.
+    body.size = ratio;
+  }
+  if (options.speed !== undefined) {
+    oneOf("speed", options.speed, ["relax", "fast", "turbo"], where);
+    body.speed = options.speed;
+  }
+  if (options.quality !== undefined) {
+    oneOf("quality", options.quality, [0.25, 0.5, 1, 2], where);
+    body.quality = options.quality;
+  }
+  if (options.stylize !== undefined) {
+    int("stylize", options.stylize, 0, 1000, where);
+    body.stylize = options.stylize;
+  }
+  if (options.chaos !== undefined) {
+    int("chaos", options.chaos, 0, 100, where);
+    body.chaos = options.chaos;
+  }
+  if (options.weird !== undefined) {
+    int("weird", options.weird, 0, 3000, where);
+    body.weird = options.weird;
+  }
+  if (options.seed !== undefined) {
+    int("seed", options.seed, 0, 4294967295, where);
+    body.seed = options.seed;
+  }
+  if (options.stop !== undefined) {
+    int("stop", options.stop, 10, 100, where);
+    body.stop = options.stop;
+  }
+  if (options.negative_prompt !== undefined) {
+    str("negative_prompt", options.negative_prompt, where);
+    body.negative_prompt = options.negative_prompt;
+  }
+  if (options.style !== undefined) {
+    str("style", options.style, where);
+    body.style = options.style;
+  }
+  for (const flag of ["raw", "draft", "hd", "tile", "niji", "content_filter"]) {
+    if (options[flag] !== undefined) {
+      bool(flag, options[flag], where);
+      body[flag] = options[flag];
+    }
+  }
+  if (options.image_urls !== undefined) {
+    urls("image_urls", options.image_urls, 14, where);
+    body.image_urls = options.image_urls;
+  }
+  // Rules the reference checks before sending (§2.1). They need an explicit version: the default is not settled.
+  if (body.niji === true) {
+    if (body.version === undefined) {
+      fail(`option niji needs an explicit version for ${where}: one of ${MJ_NIJI_VERSIONS.join(", ")}`);
+    }
+    oneOf("version", body.version, MJ_NIJI_VERSIONS, where + " with niji");
+  }
+  if (body.hd === true) {
+    if (body.version === undefined) {
+      fail(`option hd needs an explicit version for ${where}: 8.1 or 8.2`);
+    }
+    oneOf("version", body.version, ["8.1", "8.2"], where + " with hd");
+  }
+  if (body.draft === true) {
+    if (body.version === undefined) {
+      fail(`option draft needs an explicit version for ${where}: 7 or later`);
+    }
+    oneOf("version", body.version, ["7", "8.1", "8.2"], where + " with draft");
+  }
+  return body;
+}
+
+function reapiNanoBanana(prompt, options) {
+  const where = "reapi nano-banana-2.1";
+  allow(options, ["aspect_ratio", "resolution", "thinking_level", "google_search", "image_urls"], where);
+  const body = { model: "nano-banana-2.1", prompt };
+  if (options.aspect_ratio !== undefined) {
+    str("aspect_ratio", options.aspect_ratio, where);
+    body.aspect_ratio = options.aspect_ratio;
+  }
+  if (options.resolution !== undefined) {
+    oneOf("resolution", options.resolution, ["1k", "2k", "4k"], where);
+    body.resolution = options.resolution;
+  }
+  if (options.thinking_level !== undefined) {
+    // UNVERIFIED: the reference names this field but not its values, so it passes through unchecked.
+    body.thinking_level = options.thinking_level;
+  }
+  if (options.google_search !== undefined) {
+    bool("google_search", options.google_search, where);
+    body.google_search = options.google_search;
+  }
+  if (options.image_urls !== undefined) {
+    urls("image_urls", options.image_urls, 14, where);
+    body.image_urls = options.image_urls;
+  }
+  return body;
+}
+
+// The image family reAPI answers for this milestone: the gpt-image line (gpt-image-2.4, gpt-image-2.6-flare,
+// gpt-image-2.6-fast, ...). midjourney and nano-banana-2.1 have their own builders and never reach this one.
+const REAPI_IMAGE_MODEL = /^gpt-image-\d+(\.\d+)*(-[a-z0-9]+)*$/i;
+
+function reapiImageBody(model, prompt, options) {
+  const where = "reapi image " + model;
+  if (!REAPI_IMAGE_MODEL.test(model)) {
+    fail(
+      `unsupported reapi image model ${JSON.stringify(model)}; known: the gpt-image family ` +
+        "(such as gpt-image-2.4, gpt-image-2.6-flare), midjourney, nano-banana-2.1",
+    );
+  }
+  allow(options, ["size", "quality", "complexity", "background", "output_format", "image_urls", "mask_url"], where);
+  const body = { model, prompt };
+  // Editing: the reference images are public HTTPS URLs (1 to 16). mask_url is a PNG URL whose alpha marks the area
+  // to repaint (reAPI GPT Image docs, /models/gpt-image-2-5/llms.txt). Both go to the same generations endpoint.
+  if (options.image_urls !== undefined) {
+    urls("image_urls", options.image_urls, 16, where);
+    body.image_urls = options.image_urls;
+  }
+  if (options.mask_url !== undefined) {
+    if (options.image_urls === undefined) {
+      fail(`option mask_url needs image_urls for ${where}: a mask repaints one of the reference images`);
+    }
+    urls("mask_url", [options.mask_url], 1, where);
+    body.mask_url = options.mask_url;
+  }
+  if (options.size !== undefined) {
+    if (typeof options.size !== "string" || !/^(auto|\d+x\d+)$/i.test(options.size)) {
+      fail(`option size must be "auto" or WIDTHxHEIGHT for ${where}`);
+    }
+    body.size = options.size;
+  }
+  // The reference names these fields for this family without listing every value, so they pass through.
+  for (const name of ["quality", "complexity"]) {
+    if (options[name] !== undefined) {
+      body[name] = options[name];
+    }
+  }
+  if (options.background !== undefined) {
+    oneOf("background", options.background, ["auto", "opaque", "transparent"], where);
+    body.background = options.background;
+  }
+  if (options.output_format !== undefined) {
+    // Values taken from the CometAPI gpt-image-2 section: UNVERIFIED for reAPI.
+    oneOf("output_format", options.output_format, ["png", "jpeg", "webp"], where);
+    body.output_format = options.output_format;
+  }
+  // The reference sends n:1 for this family.
+  body.n = 1;
+  return body;
+}
+
+function reapiVideoBody(model, prompt, options) {
+  const where = "reapi video " + model;
+
+  if (model === "doubao-seedance-2.5-face") {
+    allow(options, ["size", "resolution", "duration", "generate_audio", "output_format", "image_urls"], where);
+    const body = { model, prompt };
+    if (options.size !== undefined) {
+      oneOf("size", options.size, ["adaptive", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9"], where);
+      body.size = options.size;
+    }
+    if (options.resolution !== undefined) {
+      oneOf("resolution", options.resolution, ["480p", "720p", "1080p"], where);
+      body.resolution = options.resolution;
+    }
+    if (options.duration !== undefined) {
+      if (options.duration !== -1) {
+        int("duration", options.duration, 4, 30, where);
+      }
+      body.duration = options.duration;
+    }
+    if (options.generate_audio !== undefined) {
+      bool("generate_audio", options.generate_audio, where);
+      body.generate_audio = options.generate_audio;
+    }
+    if (options.output_format !== undefined) {
+      oneOf("output_format", options.output_format, ["mp4", "mov"], where);
+      body.output_format = options.output_format;
+    }
+    if (options.image_urls !== undefined) {
+      urls("image_urls", options.image_urls, 1, where);
+      body.image_urls = options.image_urls;
+    }
+    return body;
+  }
+
+  if (/^veo3\.1/.test(model)) {
+    const official = /-official$/.test(model);
+    // v3: veo3.1-fast is silent; audio exists only on the -official channels, where generate_audio defaults to false.
+    if (!official && options.generate_audio !== undefined) {
+      fail(`model ${model} is silent for ${where}; use veo3.1-fast-official or veo3.1-quality-official for audio`);
+    }
+    allow(options, official ? ["aspect_ratio", "resolution", "generate_audio"] : ["aspect_ratio", "resolution"], where);
+    const body = { model, prompt };
+    if (options.aspect_ratio !== undefined) {
+      oneOf("aspect_ratio", options.aspect_ratio, ["16:9", "9:16"], where);
+      body.aspect_ratio = options.aspect_ratio;
+    }
+    if (options.resolution !== undefined) {
+      oneOf("resolution", options.resolution, ["720p", "1080p", "4k"], where);
+      body.resolution = options.resolution;
+    }
+    if (options.generate_audio !== undefined) {
+      bool("generate_audio", options.generate_audio, where);
+      body.generate_audio = options.generate_audio;
+    }
+    return body;
+  }
+
+  if (model === "kling-3-0") {
+    allow(options, ["aspect_ratio", "duration", "mode", "sound"], where);
+    const body = { model, prompt };
+    if (options.aspect_ratio !== undefined) {
+      oneOf("aspect_ratio", options.aspect_ratio, ["16:9", "9:16", "1:1"], where);
+      body.aspect_ratio = options.aspect_ratio;
+    }
+    if (options.duration !== undefined) {
+      int("duration", options.duration, 3, 15, where);
+      body.duration = options.duration;
+    }
+    if (options.mode !== undefined) {
+      oneOf("mode", options.mode, ["std", "pro", "4k"], where);
+      body.mode = options.mode;
+    }
+    if (options.sound !== undefined) {
+      bool("sound", options.sound, where);
+      body.sound = options.sound;
+    }
+    return body;
+  }
+
+  fail(
+    `unsupported reapi video model ${JSON.stringify(model)}; known: doubao-seedance-2.5-face, ` +
+      "veo3.1-fast, veo3.1-fast-official, veo3.1-quality-official, kling-3-0",
+  );
+}
+
+// ---------------------------------------------------------------------------- reAPI music (Suno)
+
+// Builders only: no POST, no poll, no generation happens in this module.
+//
+// Result shape, documented here and never fetched: output.audio_urls[] is index-aligned with
+// output.tracks[] (id, url, title, duration, tags, lyrics), and a finished Suno job always returns two
+// tracks. Post-processing must pair them by index, not by position in a sorted list.
+//
+// UNVERIFIED: every character limit below (3000, 5000, 1000, 80, 256, 500) comes from an earlier production
+// adapter, not from re-running them against the live API. The same is true of sound_key:
+// the reference only says "from Cm to B", so major and minor spellings are both accepted here.
+const SUNO_VERSIONS = ["V6", "V6_MINI", "V6_WILD"];
+// Upstream fails for these, so they are refused before the request exists.
+const SUNO_RETIRED = ["V4", "V5"];
+const SOUND_NOTES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+const SOUND_KEYS = ["Any"].concat(SOUND_NOTES, SOUND_NOTES.map((note) => note + "m"));
+const SUNO_SONG_BUDGET_S = 1800;
+const SUNO_SOUNDS_BUDGET_S = 900;
+
+function sunoVersion(value, where) {
+  if (typeof value !== "string" || value.trim() === "") {
+    fail(`option version must be a non-empty string for ${where}`);
+  }
+  if (SUNO_RETIRED.includes(value)) {
+    fail(
+      `version ${value} is refused for ${where}: Suno fails on V4 and V5; use one of ${SUNO_VERSIONS.join(", ")}`,
+    );
+  }
+  oneOf("version", value, SUNO_VERSIONS, where);
+  return value;
+}
+
+function required(name, where) {
+  fail(`option ${name} is required for ${where}`);
+}
+
+// A trimmed, non-empty string capped at `max` characters.
+function capped(name, value, max, where) {
+  if (typeof value !== "string" || value.trim() === "") {
+    fail(`option ${name} must be a non-empty string for ${where}`);
+  }
+  const text = value.trim();
+  if (text.length > max) {
+    fail(`option ${name} must be at most ${max} characters for ${where} (got ${text.length})`);
+  }
+  return text;
+}
+
+// A number from 0 to 1 with at most two decimals.
+function unit(name, value, where) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
+    fail(`option ${name} must be a number from 0 to 1 for ${where} (got ${JSON.stringify(value)})`);
+  }
+  if (Math.abs(value * 100 - Math.round(value * 100)) > 1e-9) {
+    fail(`option ${name} takes at most 2 decimals for ${where} (got ${JSON.stringify(value)})`);
+  }
+  return value;
+}
+
+function sunoSongBody(prompt, options) {
+  const where = "reapi music suno-music";
+  allow(
+    options,
+    ["version", "custom_mode", "instrumental", "style", "title", "negative_tags", "vocal_gender",
+      "style_weight", "weirdness_constraint", "audio_weight", "persona_id", "persona_model", "duration"],
+    where,
+  );
+  // model, version, custom_mode and instrumental are required, so none of them is defaulted here.
+  if (options.version === undefined) {
+    required("version", where + ": one of " + SUNO_VERSIONS.join(", "));
+  }
+  if (options.custom_mode === undefined) {
+    required("custom_mode", where);
+  }
+  bool("custom_mode", options.custom_mode, where);
+  if (options.instrumental === undefined) {
+    required("instrumental", where);
+  }
+  bool("instrumental", options.instrumental, where);
+  const custom = options.custom_mode;
+  const instrumental = options.instrumental;
+
+  const body = {
+    model: "suno-music",
+    version: sunoVersion(options.version, where),
+    custom_mode: custom,
+    instrumental: instrumental,
+  };
+
+  // In custom mode the prompt is the lyrics; in inspiration mode it is only an idea.
+  const promptMax = custom ? 5000 : 3000;
+  const promptNeeded = !custom || !instrumental;
+  if (prompt === undefined || prompt === null || (typeof prompt === "string" && prompt.trim() === "")) {
+    if (promptNeeded) {
+      fail(
+        custom
+          ? `prompt is required for ${where} in custom mode unless instrumental is true`
+          : `prompt is required for ${where} in inspiration mode`,
+      );
+    }
+  } else {
+    body.prompt = capped("prompt", prompt, promptMax, where);
+  }
+
+  if (custom) {
+    // Both are required in custom mode; in inspiration mode they are ignored, so they are simply not sent.
+    body.style = capped("style", options.style, 1000, where);
+    body.title = capped("title", options.title, 80, where);
+  }
+
+  if (options.negative_tags !== undefined) {
+    body.negative_tags = capped("negative_tags", options.negative_tags, 1000, where);
+  }
+  if (options.vocal_gender !== undefined) {
+    if (!custom) {
+      fail(`option vocal_gender is custom mode only for ${where}`);
+    }
+    oneOf("vocal_gender", options.vocal_gender, ["m", "f"], where);
+    body.vocal_gender = options.vocal_gender;
+  }
+  for (const name of ["style_weight", "weirdness_constraint", "audio_weight"]) {
+    if (options[name] !== undefined) {
+      body[name] = unit(name, options[name], where);
+    }
+  }
+  if (options.persona_id !== undefined || options.persona_model !== undefined) {
+    if (options.persona_id === undefined || options.persona_model === undefined) {
+      fail(`options persona_id and persona_model must be given together for ${where}`);
+    }
+    body.persona_id = capped("persona_id", options.persona_id, 256, where);
+    oneOf("persona_model", options.persona_model, ["style_persona", "voice_persona"], where);
+    body.persona_model = options.persona_model;
+  }
+  if (options.duration !== undefined) {
+    if (!custom) {
+      fail(`option duration is custom mode only for ${where}; omit it to let Suno choose`);
+    }
+    int("duration", options.duration, 10, 360, where);
+    body.duration = options.duration;
+  }
+  return body;
+}
+
+function sunoSoundsBody(prompt, options) {
+  const where = "reapi music suno-sounds";
+  allow(options, ["version", "sound_loop", "sound_tempo", "sound_key", "grab_lyrics"], where);
+  if (options.version === undefined) {
+    required("version", where + ": one of " + SUNO_VERSIONS.join(", "));
+  }
+  if (prompt === undefined || prompt === null || (typeof prompt === "string" && prompt.trim() === "")) {
+    required("prompt", where + ", the sound to generate");
+  }
+  const body = {
+    model: "suno-sounds",
+    version: sunoVersion(options.version, where),
+    prompt: capped("prompt", prompt, 500, where),
+  };
+  if (options.sound_loop !== undefined) {
+    bool("sound_loop", options.sound_loop, where);
+    body.sound_loop = options.sound_loop;
+  }
+  if (options.sound_tempo !== undefined) {
+    int("sound_tempo", options.sound_tempo, 1, 300, where);
+    body.sound_tempo = options.sound_tempo;
+  }
+  if (options.sound_key !== undefined) {
+    // UNVERIFIED: see the note above; "Any" and the major/minor spellings are the whole accepted set here.
+    oneOf("sound_key", options.sound_key, SOUND_KEYS, where);
+    body.sound_key = options.sound_key;
+  }
+  if (options.grab_lyrics !== undefined) {
+    bool("grab_lyrics", options.grab_lyrics, where);
+    body.grab_lyrics = options.grab_lyrics;
+  }
+  return body;
+}
+
+// ---------------------------------------------------------------------------- CometAPI
+
+const GPT_IMAGE_SIZES = [
+  "auto", "1024x1024", "1536x1024", "1024x1536", "2048x2048", "2048x1152", "3840x2160", "2160x3840",
+];
+
+function cometImageBody(model, prompt, options) {
+  const where = "cometapi image " + model;
+  // The gpt-image-2.6 family returns a fixed square and refuses `size` (reference §3.1).
+  if (/^gpt-image-2\.6/i.test(model) && options.size !== undefined) {
+    fail(`model ${model} takes no size for ${where}: it returns a fixed square`);
+  }
+  allow(options, ["size", "quality", "output_format", "background"], where);
+  const body = { model, prompt };
+  if (options.size !== undefined) {
+    oneOf("size", options.size, GPT_IMAGE_SIZES, where);
+    body.size = options.size;
+  }
+  if (options.quality !== undefined) {
+    oneOf("quality", options.quality, ["auto", "low", "medium", "high"], where);
+    body.quality = options.quality;
+  }
+  if (options.output_format !== undefined) {
+    oneOf("output_format", options.output_format, ["png", "jpeg", "webp"], where);
+    body.output_format = options.output_format;
+  }
+  if (options.background !== undefined) {
+    oneOf("background", options.background, ["auto", "opaque", "transparent"], where);
+    body.background = options.background;
+  }
+  // No `n` and no `response_format`: the reference says neither is sent for this family.
+  return body;
+}
+
+function cometSeedreamBody(model, prompt, options) {
+  const where = "cometapi seedream " + model;
+  if (options.image_urls !== undefined) {
+    fail(`seedream references are not implemented by CometAPI, so image_urls is refused for ${where}`);
+  }
+  allow(options, ["size", "output_format", "watermark"], where);
+  const body = { model, prompt, async: true, response_format: "url" };
+  if (options.size !== undefined) {
+    // UNVERIFIED: the reference shows "2K" once and lists no set of values, so any string passes through.
+    str("size", options.size, where);
+    body.size = options.size;
+  }
+  if (options.output_format !== undefined) {
+    oneOf("output_format", options.output_format, ["png", "jpeg", "webp"], where);
+    body.output_format = options.output_format;
+  }
+  if (options.watermark !== undefined) {
+    bool("watermark", options.watermark, where);
+    body.watermark = options.watermark;
+  }
+  return body;
+}
+
+function cometFluxBody(model, prompt, options) {
+  const where = "cometapi flux " + model;
+  allow(options, [], where);
+  // UNVERIFIED: only the URL and the poll come from the reference; its body fields are not documented.
+  return { model, prompt };
+}
+
+function cometKlingBody(model, prompt, options) {
+  const where = "cometapi kling " + model;
+  if (options.image !== undefined) {
+    fail(`image-to-video is the separate Kling endpoint /kling/v1/videos/image2video, not supported yet, for ${where}`);
+  }
+  allow(options, ["aspect_ratio", "duration", "mode", "sound"], where);
+  const body = { model_name: model, prompt };
+  if (options.aspect_ratio !== undefined) {
+    str("aspect_ratio", options.aspect_ratio, where);
+    body.aspect_ratio = options.aspect_ratio;
+  }
+  if (options.duration !== undefined) {
+    // Kling takes duration as text (reference §3.6). UNVERIFIED: the reference gives no allowed set.
+    const seconds = String(options.duration);
+    if (!/^\d+$/.test(seconds)) {
+      fail(`option duration must be a whole number of seconds for ${where}`);
+    }
+    body.duration = seconds;
+  }
+  if (options.mode !== undefined) {
+    oneOf("mode", options.mode, ["std", "pro"], where);
+    body.mode = options.mode;
+  }
+  if (options.sound !== undefined) {
+    // Kling takes sound as text, not a boolean.
+    if (typeof options.sound === "boolean") {
+      body.sound = options.sound ? "on" : "off";
+    } else {
+      oneOf("sound", options.sound, ["on", "off"], where);
+      body.sound = options.sound;
+    }
+  }
+  return body;
+}
+
+function multipart(fields) {
+  const lines = [];
+  for (const [name, value] of Object.entries(fields)) {
+    lines.push("--" + BOUNDARY);
+    lines.push(`Content-Disposition: form-data; name="${name}"`);
+    lines.push("");
+    lines.push(String(value));
+  }
+  lines.push("--" + BOUNDARY + "--");
+  lines.push("");
+  return lines.join("\r\n");
+}
+
+function cometVideoForm(model, prompt, options) {
+  const where = "cometapi video " + model;
+  if (options.audio !== undefined) {
+    fail(`audio cannot be switched off for ${where}: these models always produce sound`);
+  }
+  if (options.image_url !== undefined || options.input_reference !== undefined) {
+    fail(`a first frame needs a multipart file part, which is not supported yet, for ${where}`);
+  }
+  const veo = /^veo3\.1/.test(model);
+  const minimax = /^minimax-h3/.test(model);
+  allow(options, ["seconds", "size"], where);
+  const fields = { model, prompt };
+  if (options.seconds !== undefined) {
+    if (veo) {
+      oneOf("seconds", options.seconds, [4, 6, 8], where);
+    } else if (minimax) {
+      oneOf("seconds", options.seconds, [5, 10, 15], where);
+    } else {
+      int("seconds", options.seconds, 4, 30, where);
+    }
+    fields.seconds = options.seconds;
+  }
+  if (options.size !== undefined) {
+    if (veo) {
+      // For veo, `size` is the aspect ratio, not pixels (reference §3.5).
+      // UNVERIFIED: a v3 correction says the public docs list pixels; the live catalog wins until checked.
+      oneOf("size", options.size, ["16:9", "9:16"], where);
+    } else if (typeof options.size !== "string" || !/^\d+x\d+$/.test(options.size)) {
+      fail(`option size must be pixels such as 1280x720 for ${where}`);
+    }
+    fields.size = options.size;
+  }
+  return multipart(fields);
+}
+
+// ---------------------------------------------------------------------------- OpenAI
+
+function openaiImageBody(model, prompt, options) {
+  const where = "openai image " + model;
+  if (model === "gpt-image-1") {
+    fail(`model gpt-image-1 closed on 2026-10-23; use gpt-image-2 for ${where}`);
+  }
+  allow(options, ["size", "quality", "output_format"], where);
+  const body = { model, prompt };
+  if (options.size !== undefined) {
+    oneOf("size", options.size, GPT_IMAGE_SIZES, where);
+    body.size = options.size;
+  }
+  if (options.quality !== undefined) {
+    oneOf("quality", options.quality, ["auto", "low", "medium", "high"], where);
+    body.quality = options.quality;
+  }
+  if (options.output_format !== undefined) {
+    oneOf("output_format", options.output_format, ["png", "jpeg", "webp"], where);
+    body.output_format = options.output_format;
+  }
+  // `response_format` is never sent: GPT Image models return b64_json and do not accept it.
+  // UNVERIFIED: the reference documents this shape through CometAPI, not api.openai.com itself.
+  return body;
+}
+
+// ---------------------------------------------------------------------------- entry point
+
+// The poll URL a job is checked with, without needing a body or a key. buildRequest uses it, and
+// nyx_media_job_status asks for it by provider, kind and model, so there is one source of truth.
+// UNVERIFIED: the CometAPI poll URL of each model family (the reference gives them, the live API was not called).
+function pollUrlFor(provider, kind, model) {
+  if (provider === "reapi") {
+    return { method: "GET", url: REAPI + "/tasks/{id}" };
+  }
+  if (provider === "cometapi") {
+    if (kind === "image") {
+      if (/^seedream/i.test(model)) {
+        return { method: "GET", url: COMET + "/v1/images/generations/{id}" };
+      }
+      if (/^flux/i.test(model)) {
+        return { method: "GET", url: COMET + "/flux/v1/get_result?id={id}" };
+      }
+      // The openai-image family answers in the POST: no poll.
+      return null;
+    }
+    if (/^kling/i.test(model)) {
+      return { method: "GET", url: COMET + "/kling/v1/videos/text2video/{id}" };
+    }
+    if (/^(seedance|minimax-h3|veo3\.1)/.test(model)) {
+      return { method: "GET", url: COMET + "/v1/videos/{id}" };
+    }
+    return null;
+  }
+  // OpenAI answers in the POST.
+  return null;
+}
+
+function jsonHeaders() {
+  return { Authorization: REDACTED, "Content-Type": "application/json" };
+}
+
+function multipartHeaders() {
+  return { Authorization: REDACTED, "Content-Type": `multipart/form-data; boundary=${BOUNDARY}` };
+}
+
+function buildRequest(input) {
+  if (!input || typeof input !== "object") {
+    fail("input must be an object with provider, kind, model and prompt");
+  }
+  const provider = input.provider;
+  if (!PROVIDERS.includes(provider)) {
+    fail(`unknown provider ${JSON.stringify(provider)}; use one of ${PROVIDERS.join(", ")}`);
+  }
+  const kind = input.kind;
+  if (!KINDS.includes(kind)) {
+    fail(`unknown kind ${JSON.stringify(kind)}; use image, video or music`);
+  }
+  let model = input.model;
+  if (typeof model !== "string" || model.trim() === "") {
+    fail("model must be a non-empty string");
+  }
+  // A reAPI catalog id carries the provider prefix (reapi-gpt-image-2.6-flare, reapi-suno-music), and the
+  // vendor name is what the body's `model` field takes, so the prefix is dropped here. A bare vendor name is
+  // accepted unchanged. Every model the builders know is still checked after the prefix is gone.
+  if (provider === "reapi" && model.slice(0, 6) === "reapi-") {
+    model = model.slice(6);
+    if (model.trim() === "") {
+      fail("model must be a non-empty string after the reapi- catalog prefix");
+    }
+  }
+  // Music is the one kind whose prompt may be absent: an instrumental custom song needs none.
+  const prompt = kind === "music" ? input.prompt : promptOf(input.prompt);
+  const options = optionsOf(input.options);
+  if (provider === "openai" && kind === "video") {
+    fail("openai supports images only in nyx-media");
+  }
+  if (kind === "music" && provider !== "reapi") {
+    fail(`${provider} has no music models in nyx-media: music is reapi Suno only (suno-music, suno-sounds)`);
+  }
+
+  let url;
+  let headers = jsonHeaders();
+  let body;
+  let budgetSeconds;
+
+  if (provider === "reapi") {
+    if (kind === "image") {
+      url = REAPI + "/images/generations";
+      if (model === "midjourney") {
+        body = reapiMidjourney(prompt, options);
+      } else if (model === "nano-banana-2.1") {
+        body = reapiNanoBanana(prompt, options);
+      } else {
+        body = reapiImageBody(model, prompt, options);
+      }
+    } else if (kind === "video") {
+      url = REAPI + "/videos/generations";
+      body = reapiVideoBody(model, prompt, options);
+    } else {
+      url = REAPI + "/audio/generations";
+      if (model === "suno-music") {
+        body = sunoSongBody(prompt, options);
+        budgetSeconds = SUNO_SONG_BUDGET_S;
+      } else if (model === "suno-sounds") {
+        body = sunoSoundsBody(prompt, options);
+        budgetSeconds = SUNO_SOUNDS_BUDGET_S;
+      } else {
+        fail(
+          `unsupported reapi music model ${JSON.stringify(model)}; known: suno-music (songs), ` +
+            "suno-sounds (sound effects)",
+        );
+      }
+    }
+  } else if (provider === "cometapi") {
+    if (kind === "image") {
+      url = COMET + "/v1/images/generations";
+      if (/^seedream/i.test(model)) {
+        body = cometSeedreamBody(model, prompt, options);
+      } else if (/^flux/i.test(model)) {
+        // Flux lives off the /v1 root (reference §3.2).
+        url = COMET + "/flux/v1/" + model;
+        body = cometFluxBody(model, prompt, options);
+      } else {
+        // The openai-image family answers in the POST: no poll.
+        body = cometImageBody(model, prompt, options);
+      }
+    } else if (/^kling/i.test(model)) {
+      url = COMET + "/kling/v1/videos/text2video";
+      body = cometKlingBody(model, prompt, options);
+    } else if (/^(seedance|minimax-h3|veo3\.1)/.test(model)) {
+      url = COMET + "/v1/videos";
+      body = cometVideoForm(model, prompt, options);
+      headers = multipartHeaders();
+    } else {
+      fail(
+        `unsupported cometapi video model ${JSON.stringify(model)}; known: seedance-2-5, minimax-h3, ` +
+          "minimax-h3-max, veo3.1, veo3.1-fast, kling-*",
+      );
+    }
+  } else {
+    url = OPENAI + "/images/generations";
+    body = openaiImageBody(model, prompt, options);
+  }
+
+  const poll = pollUrlFor(provider, kind, model);
+  const request = { provider, kind, model, method: "POST", url, headers, body, poll };
+  // Only music states its poll budget: 1800 s for a song, 900 s for a sound.
+  if (budgetSeconds !== undefined) {
+    request.budgetSeconds = budgetSeconds;
+  }
+  return request;
+}
+
+module.exports = {
+  buildRequest,
+  pollUrlFor,
+  PROVIDERS,
+  KINDS,
+  REDACTED,
+  BASE_URLS,
+  SUNO_VERSIONS,
+  SOUND_KEYS,
+};

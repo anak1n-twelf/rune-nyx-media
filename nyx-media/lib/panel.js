@@ -1,0 +1,1827 @@
+"use strict";
+
+// The Nyx Media side panel: one card per generation job, newest first.
+//
+// While a job runs its card is a skeleton the size of the result: a soft block with a light sweeping across it, a
+// progress ring and a shimmering line ("Creating your image…"); a song shows two track rows with a moving waveform.
+// When the job finishes the same card fills in: the saved image (from disk, so a filtered CDN does not matter), the
+// two tracks with a play button, or the video, plus the cost and buttons to reveal or open the files. A failed job
+// shows why, in a tinted box.
+//
+// Every function here is a render or a pure helper: nothing awaits. Host services come in through `deps`:
+//   ui          @opencode/ui
+//   images      Images service (LoadLocal, Load, State, FromSvg)        optional
+//   theme       Theme service (Resolve, IsDark, Current)                  optional
+//   system      System service (Reveal, OpenExternal, CopyText)          optional
+//   toast       Toast service (Success)                                   optional
+//   t(key, args, fallback)                                                the plugin's messages
+//   watcher     lib/watch.js instance, or null
+//   deleteFiles(paths, done)                                            moves saved files to the Recycle Bin  optional
+//   changed     a signal fired when the job list changes ({ Version() })
+//   clock       a signal fired while a job runs, to move the skeleton    ({ Version() })
+//   now()       wall clock in ms
+//   ensureTicker()                                                        starts the clock while a job runs
+//   approve(job)                                                          sends an approval draft (fire-and-forget) optional
+//   cancel(job)                                                           cancels an approval draft (fire-and-forget) optional
+
+const PANEL_ID = "jobs";
+
+// A typical run, by kind (seconds): the ring eases towards 95 % around this time and never claims to be done.
+const TYPICAL_S = { image: 45, video: 240, music: 150 };
+const DEFAULT_TYPICAL_S = 60;
+// reAPI: 1 credit = $0.001. Other providers report no credit price, so only credits are shown for them.
+const USD_PER_CREDIT = { reapi: 0.001 };
+const PROVIDER_NAME = { reapi: "reAPI", cometapi: "CometAPI", openai: "OpenAI" };
+
+const IMAGE_EXT = /\.(png|jpe?g|webp|gif|avif|bmp)$/i;
+const AUDIO_EXT = /\.(mp3|wav|m4a|ogg|flac|aac)$/i;
+const VIDEO_EXT = /\.(mp4|webm|mov|m4v)$/i;
+
+// The sweep's period across a skeleton, in ms.
+const SWEEP_MS = 1600;
+// One full drift of the glow behind a skeleton, in ms.
+const AURORA_MS = 9000;
+
+// The status line of a skeleton changes every PHRASE_MS, like the thinking steps of a chat image maker. The first
+// step is always the plain label ("Creating your image…"); the next ones walk a pool in an order that is the
+// job's own (seeded by its id), so two cards side by side do not say the same thing at the same time, and one card
+// does not reshuffle when it redraws. Every phrase is a plain status, never a claim about what the provider does.
+const PHRASE_MS = 3500;
+// The English pools are the fallback; locales/*.json carry panel.phrase.<kind>.<n> for the same indexes.
+const PHRASES = {
+  image: [
+    "Reading your prompt…", "Picking the composition…", "Choosing the lighting…", "Sketching the shapes…",
+    "Mixing the colors…", "Adding fine details…", "Shifting toward the style…", "Smoothing the edges…",
+    "Balancing the contrast…", "Polishing the textures…", "Checking the proportions…", "Verifying the final result…",
+  ],
+  video: [
+    "Reading your prompt…", "Planning the shots…", "Setting up the camera…", "Blocking the motion…",
+    "Lighting the scene…", "Rendering the frames…", "Smoothing the movement…", "Matching the colors…",
+    "Stitching the frames…", "Checking the timing…", "Polishing the motion…", "Verifying the final cut…",
+  ],
+  music: [
+    "Reading your prompt…", "Finding the tempo…", "Choosing the key…", "Laying the drums…",
+    "Tuning the melody…", "Shaping the chords…", "Adding the bass…", "Layering the harmonies…",
+    "Mixing the layers…", "Balancing the levels…", "Mastering the sound…", "Verifying the final mix…",
+  ],
+};
+// Strides that are coprime with 12, so a walk through the pool visits every phrase before it repeats one.
+const PHRASE_STRIDES = [1, 5, 7, 11];
+
+// The chat's code block gets no width prop: a card drawn in a reply is this wide and shrinks where props allow.
+// Wide enough for the completed-image gallery to show its 2-column grid without crushing the cells.
+const CODE_BLOCK_WIDTH = 520;
+
+// The request options an approval card names, in the order it names them: anything else stays in the draft.
+const APPROVAL_OPTION_KEYS = ["size", "aspect_ratio", "ratio", "duration", "seconds", "version", "speed"];
+
+// The host's official icons, by kind: a card draws these, never a glyph of its own.
+const KIND_ICON = { image: "outline-photo", music: "outline-audio", video: "outline-video" };
+
+// The panel's three views, each one a header toggle. The icons are the app's own, by their names in its catalog.
+const VIEWS = ["cards", "grid", "list"];
+const VIEW_ICON = { cards: "layout-bottom", grid: "playground-grid", list: "bullet-list" };
+const VIEW_NAME = { cards: "Cards", grid: "Grid", list: "List" };
+
+// The kind filter chips: All is always offered, the others only while they have items.
+const KIND_FILTERS = ["all", "image", "video", "music"];
+const KIND_FILTER_NAME = { all: "Everything", image: "Images", video: "Video", music: "Music" };
+
+// One tall image used to fill the whole 380 pt panel: a card caps its media, and a chat card may be a little taller.
+const CARD_MEDIA_MAX_H = 160;
+const CODE_MEDIA_MAX_H = 220;
+// From this width the grid fits a third column.
+const GRID_MIN_W = 520;
+// The prompt of a compact card: two lines of 12 pt text.
+const PROMPT_LINE_H = 18;
+const PROMPT_LINES = 2;
+// A compact card's padding, on every side.
+const CARD_PAD = 8;
+
+// The saved panel preferences: a view, a kind filter and a session scope. Anything else is the default.
+function prefsOf(value) {
+  const raw = value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  const view = VIEWS.includes(raw.view) ? raw.view : "cards";
+  const kind = KIND_FILTERS.includes(raw.kind) ? raw.kind : "all";
+  const scope = raw.scope === "session" || raw.scope === "all" ? raw.scope : "";
+  return { view: view, kind: kind, scope: scope };
+}
+
+// This session while one is known, which is the default; an explicitly picked All stays All.
+function scopeOf(prefs, sessionId) {
+  if (prefs.scope === "all") {
+    return "all";
+  }
+  return sessionId ? "session" : "all";
+}
+
+// A job belongs to the session its tool call came from: jobs saved before that field only show under All.
+function inScope(job, scope, sessionId) {
+  if (scope === "all") {
+    return true;
+  }
+  return Boolean(sessionId) && typeof job.sessionId === "string" && job.sessionId === sessionId;
+}
+
+// How many jobs of each kind the chips count; "all" is every job in scope.
+function kindCounts(list) {
+  const counts = { all: list.length, image: 0, video: 0, music: 0 };
+  for (const job of list) {
+    const kind = kindOf(job);
+    counts[kind] = (counts[kind] || 0) + 1;
+  }
+  return counts;
+}
+
+function formatDuration(ms) {
+  const total = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const ss = String(s).padStart(2, "0");
+  return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${ss}` : `${m}:${ss}`;
+}
+
+// A small stable hash of a string (FNV-1a), for the seeded order of a card's phrases.
+function hashOf(text) {
+  let h = 2166136261;
+  const str = String(text);
+  for (let i = 0; i < str.length; i += 1) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+
+// Which phrase a running job shows now: -1 for the first step (the plain label), then an index into the kind's
+// pool. It depends only on the job's id, its start and the clock, so a redraw never changes it by itself.
+function phraseIndexOf(job, nowMs) {
+  const pool = PHRASES[job.kind] || PHRASES.image;
+  const elapsed = Math.max(0, nowMs - (Number(job.createdAt) || nowMs));
+  const step = Math.floor(elapsed / PHRASE_MS);
+  if (step === 0) {
+    return -1;
+  }
+  const h = hashOf(job.jobId || "");
+  const stride = PHRASE_STRIDES[(h >>> 4) % PHRASE_STRIDES.length];
+  return ((h % pool.length) + step * stride) % pool.length;
+}
+
+// An honest estimate: eases towards 95 % around the kind's typical time, never 100 % before the provider says so.
+function progressOf(job, now) {
+  const typical = TYPICAL_S[job.kind] || DEFAULT_TYPICAL_S;
+  const elapsed = Math.max(0, (now - (Number(job.createdAt) || now)) / 1000);
+  return Math.max(3, Math.round(95 * (1 - Math.exp(-elapsed / typical))));
+}
+
+function costOf(job) {
+  if (typeof job.credits !== "number" || !Number.isFinite(job.credits)) {
+    return "";
+  }
+  const credits = Math.round(job.credits * 100) / 100;
+  const rate = USD_PER_CREDIT[job.provider];
+  if (typeof rate === "number") {
+    const usd = job.credits * rate;
+    return `$${usd < 0.1 ? usd.toFixed(3) : usd.toFixed(2)} · ${credits} cr`;
+  }
+  return `${credits} cr`;
+}
+
+// The media's height over width, kept within what looks good in a side panel.
+function clampAspect(value, fallback) {
+  const ratio = typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
+  return Math.min(1.5, Math.max(0.45, ratio));
+}
+
+function baseName(path) {
+  const text = String(path || "");
+  const parts = text.split(/[\\/]/);
+  const last = parts[parts.length - 1] || text;
+  return last.split("?")[0];
+}
+
+function kindOf(job) {
+  if (job.kind === "image" || job.kind === "video" || job.kind === "music") {
+    return job.kind;
+  }
+  const files = [].concat(job.files || [], job.artifacts || []);
+  if (files.some((f) => AUDIO_EXT.test(baseName(f)))) {
+    return "music";
+  }
+  if (files.some((f) => VIDEO_EXT.test(baseName(f)))) {
+    return "video";
+  }
+  return "image";
+}
+
+// A deterministic waveform: bar heights from a string seed, so a track keeps its shape across renders.
+function waveHeights(seed, count) {
+  let h = 2166136261;
+  const text = String(seed || "nyx");
+  for (let i = 0; i < text.length; i++) {
+    h = Math.imul(h ^ text.charCodeAt(i), 16777619) >>> 0;
+  }
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0;
+    const noise = (h % 1000) / 1000;
+    const envelope = 0.55 + 0.45 * Math.sin((i / Math.max(1, count - 1)) * Math.PI);
+    out.push(0.18 + 0.82 * envelope * (0.35 + 0.65 * noise));
+  }
+  return out;
+}
+
+function fileUrl(path) {
+  const text = String(path || "").replace(/\\/g, "/");
+  return "file:///" + text.replace(/^\/+/, "").split("/").map(encodeURIComponent).join("/").replace(/^([A-Za-z])%3A/, "$1:");
+}
+
+// A fenced "nyx-media" block holds {"provider","jobId"}: the chat draws that job's card in place of the code.
+function parseJobRef(code) {
+  if (typeof code !== "string") {
+    return null;
+  }
+  let value = null;
+  try {
+    value = JSON.parse(code);
+  } catch (err) {
+    return null;
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+  if (typeof value.provider !== "string" || value.provider === "" || typeof value.jobId !== "string" || value.jobId === "") {
+    return null;
+  }
+  return { provider: value.provider, jobId: value.jobId };
+}
+
+// The exact fenced block the agent pastes into its reply; the host hands its body back to renderCodeBlock.
+function cardBlock(provider, jobId) {
+  return "```nyx-media\n" + JSON.stringify({ provider: String(provider), jobId: String(jobId) }) + "\n```";
+}
+
+function create(deps) {
+  const ui = deps.ui;
+  const images = deps.images || null;
+  const theme = deps.theme || null;
+  const system = deps.system || null;
+  const T = (key, args, fallback) => deps.t(key, args || {}, fallback);
+  const now = () => (typeof deps.now === "function" ? deps.now() : Date.now());
+
+  // Jobs whose in-card delete confirmation is open, by "provider:jobId"; a redraw shows or hides the row.
+  const pendingDelete = new Map();
+
+  // Jobs whose chat card already handed their session over, by "provider:jobId": one write per job, never more.
+  const adoptedSessions = new Set();
+
+  // A card drawn in a chat knows the message's session; a job saved before 0.7.0 has none, so it is adopted here,
+  // outside the memoized build. A job that already has a session is never changed.
+  function adoptForCodeBlock(job, sessionId) {
+    if (!job || sessionId === "" || !deps.watcher || typeof deps.watcher.adoptSession !== "function") {
+      return;
+    }
+    if (typeof job.sessionId === "string" && job.sessionId !== "") {
+      return;
+    }
+    const key = jobKey(job);
+    if (adoptedSessions.has(key)) {
+      return;
+    }
+    adoptedSessions.add(key);
+    try {
+      deps.watcher.adoptSession(job.provider, job.jobId, sessionId);
+    } catch (err) {
+      // A store that refuses the write leaves the card as it is.
+    }
+  }
+
+  // The panel's own preferences, through deps.prefs: a plain store the host keeps between runs.
+  function readPrefs() {
+    let value = {};
+    try {
+      value = deps.prefs && typeof deps.prefs.get === "function" ? deps.prefs.get() : {};
+    } catch (err) {
+      value = {};
+    }
+    return prefsOf(value);
+  }
+
+  function writePrefs(patch) {
+    const next = Object.assign(readPrefs(), patch);
+    try {
+      if (deps.prefs && typeof deps.prefs.set === "function") {
+        deps.prefs.set(next);
+      }
+    } catch (err) {
+      // A store that refuses the write leaves the panel on its current choice.
+    }
+    refresh();
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // Images: local files by path, and the sweep as SVG in the theme's colors. Cached, released on replace.
+
+  const localImages = new Map();
+  function localImage(path) {
+    if (!images || typeof images.LoadLocal !== "function") {
+      return null;
+    }
+    if (!localImages.has(path)) {
+      let id = null;
+      try {
+        id = images.LoadLocal(path);
+      } catch (err) {
+        id = null;
+      }
+      localImages.set(path, id);
+    }
+    return localImages.get(path);
+  }
+  // The host may refuse LoadLocal for a file the user did not pick. Then the plugin reads the file itself
+  // (deps.requestImage, a task in init.js) and hands it over as a data: URL. path -> { status, id }.
+  const fallbacks = new Map();
+  function refresh() {
+    if (typeof deps.refresh === "function") {
+      deps.refresh();
+    }
+  }
+  // { id, state } to draw, { pending: true } while the fallback reads the file, or null when it cannot be shown.
+  function imageFor(path) {
+    const direct = localImage(path);
+    const directState = imageState(direct);
+    if (direct !== null && direct !== undefined && directState.status !== "failed") {
+      return { id: direct, state: directState };
+    }
+    if (typeof deps.requestImage !== "function" || !images || typeof images.Load !== "function") {
+      return null;
+    }
+    let entry = fallbacks.get(path);
+    if (!entry) {
+      entry = { status: "pending", id: null };
+      fallbacks.set(path, entry);
+      try {
+        deps.requestImage(path, (dataUrl) => {
+          if (typeof dataUrl === "string" && dataUrl.startsWith("data:")) {
+            try {
+              entry.id = images.Load(dataUrl);
+              entry.status = "done";
+            } catch (err) {
+              entry.status = "failed";
+            }
+          } else {
+            entry.status = "failed";
+          }
+          refresh();
+        });
+      } catch (err) {
+        entry.status = "failed";
+      }
+    }
+    if (entry.status === "pending") {
+      return { pending: true };
+    }
+    if (entry.status === "done") {
+      const state = imageState(entry.id);
+      return state.status === "failed" ? null : { id: entry.id, state: state };
+    }
+    return null;
+  }
+  function imageState(id) {
+    if (!images || id === null || id === undefined || typeof images.State !== "function") {
+      return { status: "failed" };
+    }
+    try {
+      return images.State(id) || { status: "loading" };
+    } catch (err) {
+      return { status: "failed" };
+    }
+  }
+
+  function isDark() {
+    try {
+      return theme && typeof theme.IsDark === "function" ? theme.IsDark() === true : true;
+    } catch (err) {
+      return true;
+    }
+  }
+
+  const svgCache = new Map();
+  function svgImage(key, svg) {
+    if (!images || typeof images.FromSvg !== "function") {
+      return null;
+    }
+    if (!svgCache.has(key)) {
+      let id = null;
+      try {
+        id = images.FromSvg(svg);
+      } catch (err) {
+        id = null;
+      }
+      svgCache.set(key, id);
+    }
+    return svgCache.get(key);
+  }
+
+  // The light that sweeps across a skeleton: a soft horizontal band, white at the middle.
+  function sweepImage() {
+    const peak = isDark() ? 0.07 : 0.55;
+    return svgImage(
+      `sweep:${peak}`,
+      `<svg xmlns="http://www.w3.org/2000/svg" width="240" height="8" viewBox="0 0 240 8" preserveAspectRatio="none">` +
+        `<defs><linearGradient id="s" x1="0" x2="1" y1="0" y2="0">` +
+        `<stop offset="0" stop-color="#ffffff" stop-opacity="0"/>` +
+        `<stop offset="0.5" stop-color="#ffffff" stop-opacity="${peak}"/>` +
+        `<stop offset="1" stop-color="#ffffff" stop-opacity="0"/>` +
+        `</linearGradient></defs><rect width="240" height="8" fill="url(#s)"/></svg>`,
+    );
+  }
+
+  // The slow colored glow behind the sweep: three soft radial blobs (violet, blue, pink) on a transparent square,
+  // drawn larger than the card and drifting on two slow sines, so the frame breathes. No filter is used, only
+  // radial gradients, which every SVG renderer draws.
+  function auroraImage() {
+    const dark = isDark();
+    const a = dark ? 0.34 : 0.42;
+    const blob = (id, color) =>
+      `<radialGradient id="${id}"><stop offset="0" stop-color="${color}" stop-opacity="${a}"/>` +
+      `<stop offset="1" stop-color="${color}" stop-opacity="0"/></radialGradient>`;
+    return svgImage(
+      `aurora:${a}`,
+      `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="320" viewBox="0 0 320 320">` +
+        `<defs>${blob("v", "#8b7cf6")}${blob("b", "#4fa3f7")}${blob("p", "#f7a8c4")}</defs>` +
+        `<circle cx="100" cy="110" r="130" fill="url(#v)"/>` +
+        `<circle cx="225" cy="150" r="120" fill="url(#b)"/>` +
+        `<circle cx="150" cy="240" r="115" fill="url(#p)"/></svg>`,
+    );
+  }
+
+  function aurora(w, h) {
+    const id = auroraImage();
+    if (id === null || id === undefined) {
+      return null;
+    }
+    const size = Math.round(Math.max(w, h) * 1.7);
+    const t = now();
+    const dx = Math.sin((t / AURORA_MS) * 2 * Math.PI) * 0.5;
+    const dy = Math.cos((t / (AURORA_MS * 1.37)) * 2 * Math.PI) * 0.5;
+    const left = Math.round((w - size) / 2 + dx * (size - w) * 0.8);
+    const top = Math.round((h - size) / 2 + dy * (size - h) * 0.8);
+    return ui.image({ image: id, pin: { left: left, top: top }, w: size, h: size, fit: "fill" });
+  }
+
+  function sweep(w, h) {
+    const id = sweepImage();
+    if (id === null || id === undefined) {
+      return null;
+    }
+    const band = Math.max(80, Math.round(w * 0.6));
+    const phase = (now() % SWEEP_MS) / SWEEP_MS;
+    const left = Math.round(-band + phase * (w + band));
+    return ui.image({ image: id, pin: { left: left, top: 0 }, w: band, h: h, fit: "fill" });
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // Small parts.
+
+  function stateWord(state) {
+    const fallback = {
+      watching: "Generating",
+      completed: "Ready",
+      failed: "Failed",
+      timeout: "Timed out",
+      error: "No answer",
+      approval: "Awaiting approval",
+      sending: "Sending…",
+      cancelled: "Cancelled",
+    };
+    return T("panel.state." + state, {}, fallback[state] || state);
+  }
+
+  function pill(fill, children) {
+    return ui.row({ h: 22, px: 8, gap: 5, radius: 11, align: "center", fill: fill }, children);
+  }
+
+  function statePill(job) {
+    const word = ui.text("{1}", { size: 11, weight: "medium", color: "text-base", noWrap: true }, stateWord(job.state));
+    if (job.state === "watching" || job.state === "sending") {
+      return pill("accent-subtle", [ui.loader({ size: 10 }), word]);
+    }
+    const tone = {
+      completed: ["status-success-bg", "status-success"],
+      failed: ["status-danger-bg", "status-danger"],
+      approval: ["status-warning-bg", "status-warning"],
+      cancelled: ["surface-2", "text-weaker"],
+    }[job.state] || ["status-warning-bg", "status-warning"];
+    return pill(tone[0], [ui.box({ w: 6, h: 6, radius: 3, fill: tone[1] }), word]);
+  }
+
+  function waveform(seed, count, opts) {
+    const heights = waveHeights(seed, count);
+    const t = opts.animated ? now() / 1000 : 0;
+    const bars = heights.map((value, i) => {
+      let level = value;
+      if (opts.animated) {
+        level = 0.2 + 0.8 * value * (0.55 + 0.45 * Math.abs(Math.sin(t * 3.1 + i * 0.55)));
+      }
+      const h = Math.max(3, Math.round(level * opts.height));
+      return ui.box({ w: 3, h: h, radius: 1.5, fill: opts.fill });
+    });
+    return ui.row({ h: opts.height, gap: 2, align: "center", clip: true }, bars);
+  }
+
+  function barCount(width) {
+    return Math.max(8, Math.min(48, Math.floor(width / 5)));
+  }
+
+  function reveal(path) {
+    if (system && typeof system.Reveal === "function" && path) {
+      try {
+        system.Reveal(path);
+      } catch (err) {
+        // Nothing to show the user beyond the file manager not opening.
+      }
+    }
+  }
+  function openFile(path) {
+    if (!path) {
+      return;
+    }
+    try {
+      if (system && typeof system.OpenExternal === "function") {
+        system.OpenExternal(fileUrl(path));
+        return;
+      }
+    } catch (err) {
+      // Fall back to showing it in the file manager.
+    }
+    reveal(path);
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // Media areas.
+
+  function skeletonLabel(kind, job) {
+    const fallback = { image: "Creating your image…", video: "Rendering your video…", music: "Composing your song…" };
+    const index = job ? phraseIndexOf(Object.assign({}, job, { kind: kind }), now()) : -1;
+    if (index >= 0) {
+      const pool = PHRASES[kind] || PHRASES.image;
+      return T("panel.phrase." + kind + "." + index, {}, pool[index]);
+    }
+    return T("panel.skeleton." + kind, {}, fallback[kind] || fallback.image);
+  }
+
+  function ring(job, size) {
+    return ui.progressCircle({
+      percentage: progressOf(job, now()),
+      appearance: "indicator",
+      size: size,
+      strokeWidth: 3,
+      progress: "accent",
+    });
+  }
+
+  // The media's height for a width: the job's own aspect, capped so one tall image cannot fill the panel.
+  function mediaHeight(aspect, w, fallback, maxH) {
+    const h = Math.round(w * clampAspect(aspect, fallback));
+    return Math.max(48, Math.min(h, Math.round(maxH || CARD_MEDIA_MAX_H)));
+  }
+
+  function visualSkeleton(job, kind, w, maxH) {
+    const h = mediaHeight(job.aspect, w, kind === "video" ? 9 / 16 : 1, maxH);
+    const children = [];
+    const glow = aurora(w, h);
+    if (glow) {
+      children.push(glow);
+    }
+    const light = sweep(w, h);
+    if (light) {
+      children.push(light);
+    }
+    children.push(
+      ui.col({ pin: { left: 0, top: 0 }, w: w, h: h, center: true, gap: 10 }, [
+        ui.box({ w: 48, h: 48, radius: 24, fill: "surface-1", center: true, shadow: "raised" }, [ring(job, 30)]),
+        ui.shimmer(skeletonLabel(kind, job), { size: 13, color: "text-weak" }),
+        ui.text("{1}", { size: 11, color: "text-weaker", tabular: true }, formatDuration(now() - job.createdAt)),
+      ]),
+    );
+    return ui.box({ w: w, h: h, radius: 12, fill: "surface-2", clip: true }, children);
+  }
+
+  // The relevant draft options as one line ("size 1024x1024 · version v6"), or "" when the draft carries none.
+  function approvalOptionsLine(job) {
+    const options =
+      job.request && job.request.options && typeof job.request.options === "object" && !Array.isArray(job.request.options)
+        ? job.request.options
+        : {};
+    const parts = [];
+    for (const key of APPROVAL_OPTION_KEYS) {
+      const value = options[key];
+      if (value !== undefined && value !== null && value !== "") {
+        parts.push(key + " " + String(value));
+      }
+    }
+    return parts.join(" · ");
+  }
+
+  // An approval draft's still picture: the job's shape and its kind's icon, with no animation at all.
+  function staticTile(job, kind, w, maxH) {
+    const h = mediaHeight(job.aspect, w, kind === "video" ? 9 / 16 : 1, maxH);
+    return ui.box({ w: w, h: h, radius: 12, fill: "surface-2", center: true, clip: true }, [
+      ui.icon(KIND_ICON[kind], { size: 28, color: "icon-weak" }),
+    ]);
+  }
+
+  // A draft whose POST is in flight: a small loader and the word for it, still without a skeleton's sweep.
+  function sendingTile(job, kind, w, maxH) {
+    const h = mediaHeight(job.aspect, w, kind === "video" ? 9 / 16 : 1, maxH);
+    return ui.box({ w: w, h: h, radius: 12, fill: "surface-2", center: true, clip: true }, [
+      ui.row({ gap: 8, align: "center" }, [
+        ui.loader({ size: 14 }),
+        ui.text("{1}", { size: 12, color: "text-weak", noWrap: true }, stateWord(job.state)),
+      ]),
+    ]);
+  }
+
+  function trackRow(w, opts) {
+    const waveW = Math.max(40, w - 36 - 12 - 24 - (opts.trailing ? 34 : 0));
+    const lines = [];
+    if (opts.title) {
+      lines.push(
+        ui.row({ w: "full", gap: 6, align: "center" }, [
+          ui.text("{1}", { size: 12, weight: "semibold", color: "text-strong", noWrap: true }, opts.title),
+          ui.box({ grow: 1, shrink: true, minW: 0, clip: true }, [
+            ui.text("{1}", { size: 11, color: "text-weaker", truncate: true }, opts.subtitle || ""),
+          ]),
+        ]),
+      );
+    } else {
+      lines.push(ui.box({ w: Math.round(waveW * 0.45), h: 8, radius: 4, fill: "surface-3" }));
+    }
+    lines.push(waveform(opts.seed, barCount(waveW), { height: 18, fill: opts.waveFill, animated: opts.animated }));
+    const tile = ui.box(
+      clean({
+        w: 36,
+        h: 36,
+        radius: 10,
+        center: true,
+        fill: opts.tileFill,
+        hover: opts.onPlay ? "accent-hover" : undefined,
+        role: opts.onPlay ? "button" : undefined,
+        label: opts.playLabel,
+        help: opts.playLabel,
+        onPress: opts.onPlay,
+      }),
+      [
+        opts.onPlay
+          ? ui.icon("media-play", { size: 16, color: "icon-on-accent" })
+          : ui.icon("outline-audio", { size: 18, color: "icon-weak" }),
+      ],
+    );
+    const cells = [tile, ui.col({ grow: 1, shrink: true, minW: 0, gap: 6 }, lines)];
+    if (opts.trailing) {
+      cells.push(opts.trailing);
+    }
+    const children = [];
+    if (opts.animated) {
+      const light = sweep(w, 56);
+      if (light) {
+        children.push(light);
+      }
+    }
+    children.push(ui.row({ w: "full", h: 56, px: 10, gap: 12, align: "center" }, cells));
+    return ui.box(clean({ w: w, h: 56, radius: 12, fill: "surface-2", clip: true, hover: opts.onPlay ? "surface-hover" : undefined }), children);
+  }
+
+  function musicSkeleton(job, w) {
+    return ui.col({ w: w, gap: 8 }, [
+      ui.row({ w: "full", h: 30, gap: 10, align: "center", px: 2 }, [
+        ring(job, 18),
+        ui.box({ grow: 1, shrink: true, minW: 0, clip: true }, [ui.shimmer(skeletonLabel("music", job), { size: 13, color: "text-weak" })]),
+        ui.text("{1}", { size: 11, color: "text-weaker", tabular: true }, formatDuration(now() - job.createdAt)),
+      ]),
+      trackRow(w, { seed: job.jobId + ":1", animated: true, waveFill: "surface-4", tileFill: "surface-3" }),
+      trackRow(w, { seed: job.jobId + ":2", animated: true, waveFill: "surface-4", tileFill: "surface-3" }),
+    ]);
+  }
+
+  function musicDone(job, w) {
+    const local = (job.files || []).filter((f) => AUDIO_EXT.test(baseName(f)));
+    const tracks = local.length > 0 ? local : (job.artifacts || []).filter((f) => AUDIO_EXT.test(baseName(f)));
+    if (tracks.length === 0) {
+      return missingTile(job, w);
+    }
+    return ui.col(
+      { w: w, gap: 8 },
+      tracks.map((path, i) => {
+        const isLocal = local.length > 0;
+        const title = T("panel.track", { n: i + 1 }, `Track ${i + 1}`);
+        return trackRow(w, {
+          seed: baseName(path),
+          title: title,
+          subtitle: baseName(path),
+          animated: false,
+          waveFill: "accent",
+          tileFill: "accent",
+          playLabel: T("panel.action.play", {}, "Play"),
+          onPlay: () => (isLocal ? openFile(path) : system && system.OpenExternal && system.OpenExternal(path)),
+          trailing: isLocal
+            ? ui.iconButton({
+                icon: "folder",
+                variant: "ghost",
+                size: "small",
+                label: T("panel.action.reveal", {}, "Show in folder"),
+                help: T("panel.action.reveal", {}, "Show in folder"),
+                onPress: () => reveal(path),
+              })
+            : undefined,
+        });
+      }),
+    );
+  }
+
+  // A gallery cell's height: the job's aspect over the cell width, never squashed under three quarters of the
+  // cell by the media cap (which is what would crush a wide chat grid), and never past that cap when it allows.
+  function galleryCellHeight(job, cell, maxH) {
+    const floor = Math.round(cell * 0.75);
+    const wanted = Math.round(cell * clampAspect(job.aspect, 1));
+    const cap = Math.max(floor, Math.round(maxH || CARD_MEDIA_MAX_H));
+    return Math.min(cap, Math.max(floor, wanted));
+  }
+
+  // One gallery cell by its own state: still being read keeps a sweeping surface-2 block, a readable file is the
+  // image itself, and one that cannot be shown says so with a small warning icon instead of vanishing.
+  function imageCell(got, cell, cellH, label) {
+    if (got && got.id) {
+      return ui.image({ image: got.id, w: cell, h: cellH, fit: "cover", radius: 10, placeholder: "surface-2", preview: true, label: label });
+    }
+    if (got && got.pending) {
+      const light = sweep(cell, cellH);
+      return ui.box({ w: cell, h: cellH, radius: 10, fill: "surface-2", clip: true }, light ? [light] : []);
+    }
+    return ui.box({ w: cell, h: cellH, radius: 10, fill: "surface-2", center: true, clip: true }, [
+      ui.icon("outline-hexagonal-warning", { size: 18, color: "status-warning" }),
+    ]);
+  }
+
+  function imageDone(job, w, maxH) {
+    const local = (job.files || []).filter((f) => IMAGE_EXT.test(baseName(f)));
+    if (local.length === 0) {
+      return missingTile(job, w, false);
+    }
+    const label = job.prompt || job.model || T("panel.title", {}, "Nyx Media");
+    if (local.length === 1) {
+      // One file is drawn as it always was: a large image, the sweeping block while it is read, or the unreadable note.
+      const got = imageFor(local[0]);
+      if (got && got.pending) {
+        const h = mediaHeight(job.aspect, w, 1, maxH);
+        const light = sweep(w, h);
+        return ui.box({ w: w, h: h, radius: 12, fill: "surface-2", clip: true }, light ? [light] : []);
+      }
+      if (!got) {
+        return missingTile(job, w, true);
+      }
+      const ratio =
+        got.state.status === "loaded" && got.state.width > 0 ? got.state.height / got.state.width : job.aspect || 1;
+      const h = mediaHeight(ratio, w, 1, maxH);
+      return ui.box({ w: w, h: h, radius: 12, clip: true, fill: "surface-2" }, [
+        ui.image({ image: got.id, w: w, h: h, fit: "cover", radius: 12, placeholder: "surface-2", preview: true, label: label }),
+      ]);
+    }
+    // Several files (a provider may return a contact sheet's worth): a 2-column grid, one cell per file in the
+    // job's own order, the first four of them, and a "+N" line for however many more there are. A cell still
+    // being read is drawn as such instead of being hidden until every file lands.
+    const cell = Math.floor((w - 8) / 2);
+    const cellH = galleryCellHeight(job, cell, maxH);
+    const paths = local.slice(0, 4);
+    const cells = paths.map((path) => imageCell(imageFor(path), cell, cellH, label));
+    const rows = [];
+    for (let i = 0; i < cells.length; i += 2) {
+      rows.push(ui.row({ w: w, gap: 8 }, cells.slice(i, i + 2)));
+    }
+    if (local.length > paths.length) {
+      rows.push(ui.text("{1}", { size: 11, color: "text-weaker", noWrap: true }, "+" + (local.length - paths.length)));
+    }
+    return ui.col({ w: w, gap: 8 }, rows);
+  }
+
+  function videoDone(job, w, maxH) {
+    const local = (job.files || []).filter((f) => VIDEO_EXT.test(baseName(f)));
+    if (local.length === 0) {
+      return missingTile(job, w);
+    }
+    const h = mediaHeight(job.aspect, w, 9 / 16, maxH);
+    const path = local[0];
+    return ui.box(
+      {
+        w: w,
+        h: h,
+        radius: 12,
+        fill: "surface-2",
+        hover: "surface-hover",
+        clip: true,
+        center: true,
+        role: "button",
+        label: T("panel.action.play", {}, "Play"),
+        help: baseName(path),
+        onPress: () => openFile(path),
+      },
+      [
+        ui.col({ center: true, gap: 8 }, [
+          ui.box({ w: 52, h: 52, radius: 26, fill: "accent", center: true, shadow: "raised" }, [
+            ui.icon("media-play", { size: 22, color: "icon-on-accent" }),
+          ]),
+          ui.text("{1}", { size: 11, color: "text-weak", truncate: true, maxW: w - 24 }, baseName(path)),
+        ]),
+      ],
+    );
+  }
+
+  function missingTile(job, w, savedButUnreadable) {
+    let text;
+    if (savedButUnreadable) {
+      text = T("panel.unreadable", {}, "Saved, but it cannot be previewed here. Open it from the folder.");
+    } else if (job.downloadError) {
+      text = T("panel.noFile", { error: job.downloadError }, `Not saved: ${job.downloadError}`);
+    } else {
+      text = T("panel.linksOnly", {}, "Finished, but no file was saved. The links are in nyx_media_pending.");
+    }
+    return ui.row({ w: w, pad: 12, gap: 10, radius: 12, fill: "surface-2", align: "center" }, [
+      ui.icon(KIND_ICON[kindOf(job)], { size: 20, color: "icon-weak" }),
+      ui.box({ grow: 1, shrink: true, minW: 0 }, [ui.text("{1}", { size: 12, color: "text-weak", wrap: true, w: "full" }, text)]),
+    ]);
+  }
+
+  function problemTile(job, w) {
+    const danger = job.state === "failed";
+    return ui.row({ w: w, pad: 12, gap: 10, radius: 12, fill: danger ? "status-danger-bg" : "status-warning-bg" }, [
+      ui.icon("outline-hexagonal-warning", { size: 20, color: danger ? "status-danger" : "status-warning" }),
+      ui.col({ grow: 1, shrink: true, minW: 0, gap: 3 }, [
+        ui.text("{1}", { size: 12, weight: "semibold", color: danger ? "status-danger-strong" : "text-strong" }, stateWord(job.state)),
+        ui.text("{1}", { size: 12, color: "text-base", wrap: true, w: "full" }, job.error || ""),
+      ]),
+    ]);
+  }
+
+  function media(job, w, maxH) {
+    const kind = kindOf(job);
+    if (job.state === "watching") {
+      return kind === "music" ? musicSkeleton(job, w) : visualSkeleton(job, kind, w, maxH);
+    }
+    if (job.state === "approval" || job.state === "cancelled") {
+      // Nothing is being made yet (or ever will be): a still picture, never the animated skeleton.
+      return staticTile(job, kind, w, maxH);
+    }
+    if (job.state === "sending") {
+      return sendingTile(job, kind, w, maxH);
+    }
+    if (job.state !== "completed") {
+      return problemTile(job, w);
+    }
+    if (kind === "music") {
+      return musicDone(job, w);
+    }
+    if (kind === "video") {
+      return videoDone(job, w, maxH);
+    }
+    return imageDone(job, w, maxH);
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // The card.
+
+  function jobKey(job) {
+    return job.provider + ":" + job.jobId;
+  }
+
+  function deletePaths(job) {
+    return (job.files || []).filter((path) => typeof path === "string" && path !== "");
+  }
+
+  function askDelete(job) {
+    pendingDelete.set(jobKey(job), true);
+    refresh();
+  }
+
+  function cancelDelete(job) {
+    pendingDelete.delete(jobKey(job));
+    refresh();
+  }
+
+  // Confirmed: deps.deleteFiles moves the files to the Recycle Bin, and the card leaves the list once it reports ok.
+  // A refused or failed deletion keeps the card, so files that are still there are never shown as gone.
+  function doDelete(job) {
+    const key = jobKey(job);
+    const paths = deletePaths(job);
+    pendingDelete.delete(key);
+    let answered = false;
+    const done = (ok) => {
+      if (answered) {
+        return;
+      }
+      answered = true;
+      if (ok === true && deps.watcher && typeof deps.watcher.remove === "function") {
+        try {
+          deps.watcher.remove(job.provider, job.jobId);
+        } catch (err) {
+          // The card stays: the deletion was not confirmed as done.
+        }
+      }
+      refresh();
+    };
+    if (paths.length === 0 || typeof deps.deleteFiles !== "function") {
+      done(false);
+      return;
+    }
+    try {
+      deps.deleteFiles(paths, done);
+    } catch (err) {
+      done(false);
+    }
+  }
+
+  function deleteRow(job) {
+    const count = deletePaths(job).length;
+    return ui.row({ w: "full", pad: 8, gap: 8, radius: 10, align: "center", fill: "status-danger-bg" }, [
+      ui.icon("outline-trash", { size: 14, color: "status-danger" }),
+      ui.box({ grow: 1, shrink: true, minW: 0 }, [
+        ui.text(
+          "{1}",
+          { size: 12, color: "text-base", wrap: true, w: "full" },
+          T("panel.delete.confirm", { count: count }, `Move ${count} file(s) to the Recycle Bin?`),
+        ),
+      ]),
+      ui.button({
+        text: T("panel.delete.yes", {}, "Move to Recycle Bin"),
+        variant: "danger",
+        size: "small",
+        onPress: () => doDelete(job),
+      }),
+      ui.button({
+        text: T("panel.delete.cancel", {}, "Cancel"),
+        variant: "ghost",
+        size: "small",
+        onPress: () => cancelDelete(job),
+      }),
+    ]);
+  }
+
+  function actions(job) {
+    const out = [];
+    const firstFile = Array.isArray(job.files) && job.files.length > 0 ? job.files[0] : "";
+    if (firstFile || job.folder) {
+      out.push(
+        ui.iconButton({
+          icon: "folder",
+          variant: "ghost",
+          size: "small",
+          label: T("panel.action.reveal", {}, "Show in folder"),
+          help: T("panel.action.reveal", {}, "Show in folder"),
+          onPress: () => reveal(firstFile || job.folder),
+        }),
+      );
+    }
+    out.push(
+      ui.iconButton({
+        icon: "outline-copy",
+        variant: "ghost",
+        size: "small",
+        label: T("panel.action.copyId", {}, "Copy job id"),
+        help: T("panel.action.copyId", {}, "Copy job id"),
+        onPress: () => {
+          if (system && typeof system.CopyText === "function") {
+            system.CopyText(job.jobId);
+          }
+          if (deps.toast && typeof deps.toast.Success === "function") {
+            deps.toast.Success(T("panel.copied", {}, "Job id copied"), job.jobId);
+          }
+        },
+      }),
+    );
+    // A job still being made, awaiting its approval click or sending its POST cannot be struck off the list yet;
+    // a cancelled draft can, and that action is how it leaves.
+    const inProgress = job.state === "watching" || job.state === "approval" || job.state === "sending";
+    if (!inProgress && deps.watcher && typeof deps.watcher.remove === "function") {
+      out.push(
+        ui.iconButton({
+          icon: "outline-xmark",
+          variant: "ghost",
+          size: "small",
+          label: T("panel.action.dismiss", {}, "Remove from the list"),
+          help: T("panel.action.dismiss", {}, "Remove from the list"),
+          onPress: () => deps.watcher.remove(job.provider, job.jobId),
+        }),
+      );
+    }
+    // Files that are saved can be deleted, and a delete asks inside the card first.
+    if (!inProgress && deletePaths(job).length > 0) {
+      out.push(
+        ui.iconButton({
+          icon: "outline-trash",
+          variant: "ghost",
+          size: "small",
+          label: T("panel.action.delete", {}, "Delete files"),
+          help: T("panel.action.delete", {}, "Delete files"),
+          onPress: () => askDelete(job),
+        }),
+      );
+    }
+    return ui.row({ gap: 2, align: "center", revealOnHover: true }, out);
+  }
+
+  function card(job, cardW, maxMediaH) {
+    const inner = cardW - CARD_PAD * 2;
+    const kind = kindOf(job);
+    const kindWord = T("panel.kind." + kind, {}, { image: "Image", video: "Video", music: "Song" }[kind]);
+    const title = job.model || kindWord;
+    const end = job.state === "watching" ? now() : Number(job.finishedAt) || now();
+    const metaParts = [PROVIDER_NAME[job.provider] || job.provider];
+    // A job watched only after it had finished has no real run time: a second or two is not worth showing.
+    const ran = end - job.createdAt;
+    if (job.state === "watching" || ran >= 3000) {
+      metaParts.push(formatDuration(ran));
+    }
+    const meta = metaParts.join(" · ");
+    const cost = costOf(job);
+    const info = [
+      ui.row({ w: "full", gap: 8, align: "center" }, [
+        ui.box({ w: 24, h: 24, radius: 7, fill: "surface-2", center: true }, [
+          ui.icon(KIND_ICON[kind], { size: 14, color: "icon-base" }),
+        ]),
+        ui.box({ grow: 1, shrink: true, minW: 0, clip: true, help: job.jobId }, [
+          ui.text("{1}", { size: 13, weight: "semibold", color: "text-strong", truncate: true }, title),
+        ]),
+        statePill(job),
+      ]),
+    ];
+    if (job.prompt) {
+      info.push(
+        ui.box({ w: "full", maxH: PROMPT_LINES * PROMPT_LINE_H, clip: true }, [
+          ui.text("{1}", { size: 12, lineHeight: PROMPT_LINE_H, color: "text-weak", wrap: true, w: "full" }, job.prompt),
+        ]),
+      );
+    }
+    if (job.state === "approval") {
+      const optionsLine = approvalOptionsLine(job);
+      if (optionsLine) {
+        info.push(ui.text("{1}", { size: 11, color: "text-weaker", wrap: true, w: "full", tabular: true }, optionsLine));
+      }
+      info.push(
+        ui.text(
+          "{1}",
+          { size: 12, color: "text-weak", wrap: true, w: "full" },
+          T("panel.approval.note", {}, "Nothing is charged until you press Generate."),
+        ),
+      );
+      info.push(
+        ui.row({ w: "full", gap: 8, align: "center" }, [
+          ui.spacer(),
+          ui.button({
+            text: T("panel.approval.cancel", {}, "Cancel"),
+            variant: "ghost",
+            size: "small",
+            onPress: () => {
+              if (typeof deps.cancel === "function") {
+                deps.cancel(job);
+              }
+            },
+          }),
+          ui.button({
+            text: T("panel.approval.generate", {}, "Generate"),
+            variant: "primary",
+            size: "small",
+            onPress: () => {
+              if (typeof deps.approve === "function") {
+                deps.approve(job);
+              }
+            },
+          }),
+        ]),
+      );
+    }
+    if (job.state === "cancelled") {
+      info.push(
+        ui.text(
+          "{1}",
+          { size: 12, color: "text-weak", wrap: true, w: "full" },
+          T("panel.cancelled.note", {}, "Cancelled. Nothing was charged."),
+        ),
+      );
+    }
+    if (pendingDelete.has(jobKey(job))) {
+      info.push(deleteRow(job));
+    }
+    const foot = [ui.text("{1}", { size: 11, color: "text-weaker", noWrap: true, tabular: true }, meta)];
+    if (cost) {
+      foot.push(
+        ui.row({ h: 20, px: 7, radius: 10, align: "center", fill: "surface-2", help: T("panel.cost", {}, "Cost reported by the provider") }, [
+          ui.text("{1}", { size: 11, weight: "medium", color: "text-base", noWrap: true, tabular: true }, cost),
+        ]),
+      );
+    }
+    foot.push(ui.spacer());
+    foot.push(actions(job));
+    info.push(ui.row({ w: "full", h: 24, gap: 8, align: "center" }, foot));
+    return ui.col(
+      {
+        key: "job:" + job.provider + ":" + job.jobId,
+        w: cardW,
+        pad: CARD_PAD,
+        gap: 8,
+        radius: 14,
+        fill: "surface-1",
+        border: job.state === "watching" || job.state === "approval" || job.state === "sending" ? "border-base" : "border-weak",
+        shadow: "raised",
+        hoverGroup: true,
+        clip: true,
+      },
+      [media(job, inner, maxMediaH), ui.col({ w: "full", gap: 5, px: 2 }, info)],
+    );
+  }
+
+  // This session has no job yet, but the store has jobs from other sessions (or ones older than sessionId): an
+  // invitation to show them, instead of the filter's "no match" line, which would read as a bug here.
+  function sessionEmpty(count) {
+    return ui.col({ w: "full", grow: 1, center: true, gap: 10, px: 28, py: 40 }, [
+      ui.box({ w: 56, h: 56, radius: 18, fill: "surface-2", center: true }, [
+        ui.icon("outline-photo", { size: 26, color: "icon-weak" }),
+      ]),
+      ui.text(
+        "{1}",
+        { size: 14, weight: "semibold", color: "text-strong", textAlign: "center", w: "full", wrap: true },
+        T("panel.empty.session.title", {}, "Nothing from this session yet"),
+      ),
+      ui.text(
+        "{1}",
+        { size: 12, color: "text-weak", wrap: true, textAlign: "center", w: "full" },
+        T("panel.empty.session.body", { count: count }, `${count} jobs from other sessions`),
+      ),
+      ui.button({
+        text: T("panel.empty.session.showAll", {}, "Show all sessions"),
+        variant: "contrast",
+        size: "small",
+        onPress: () => writePrefs({ scope: "all" }),
+      }),
+    ]);
+  }
+
+  function emptyState() {
+    return ui.col({ w: "full", grow: 1, center: true, gap: 10, px: 28, py: 40 }, [
+      ui.box({ w: 56, h: 56, radius: 18, fill: "surface-2", center: true }, [
+        ui.icon("outline-photo", { size: 26, color: "icon-weak" }),
+      ]),
+      ui.text("{1}", { size: 14, weight: "semibold", color: "text-strong" }, T("panel.empty.title", {}, "Nothing generated yet")),
+      ui.text(
+        "{1}",
+        { size: 12, color: "text-weak", wrap: true, textAlign: "center", w: "full" },
+        T("panel.empty.body", {}, "Ask the agent for an image, a video or a song: its card shows up here while it is made."),
+      ),
+    ]);
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // The header: the view toggles, the session scope and the kind chips.
+
+  // A chip is a pressable pill of text, filled while it is the current choice.
+  function chip(text, active, onPress) {
+    return ui.row(
+      clean({
+        h: 22,
+        px: 8,
+        radius: 11,
+        align: "center",
+        fill: active ? "accent-subtle" : "surface-1",
+        border: active ? undefined : "border-weak",
+        hover: active ? undefined : "surface-hover",
+        role: "button",
+        label: text,
+        cursor: "pointer",
+        onPress: onPress,
+      }),
+      [
+        ui.text(
+          "{1}",
+          { size: 11, weight: active ? "semibold" : "medium", color: active ? "text-strong" : "text-weak", noWrap: true },
+          text,
+        ),
+      ],
+    );
+  }
+
+  function viewToggle(name, choice) {
+    const word = T("panel.view." + name, {}, VIEW_NAME[name]);
+    return ui.iconButton({
+      key: "view:" + name,
+      icon: VIEW_ICON[name],
+      variant: "ghost",
+      size: "small",
+      pressed: choice.view === name,
+      label: word,
+      help: word,
+      onPress: () => writePrefs({ view: name }),
+    });
+  }
+
+  function header(list, choice, scope, counts, sessionId) {
+    // A draft awaiting its click and one whose POST is leaving both count as in progress, like a watched job.
+    const watching = list.filter((job) => job.state === "watching" || job.state === "approval" || job.state === "sending").length;
+    const done = list.length - watching;
+    const parts = [];
+    if (watching > 0) {
+      parts.push(T("panel.count.watching", { count: watching }, `${watching} in progress`));
+    }
+    if (done > 0) {
+      parts.push(T("panel.count.done", { count: done }, `${done} finished`));
+    }
+    const top = [
+      ui.col({ grow: 1, shrink: true, minW: 0, gap: 1 }, [
+        ui.text("{1}", { size: 14, weight: "semibold", color: "text-strong" }, T("panel.title", {}, "Nyx Media")),
+        ui.text("{1}", { size: 11, color: "text-weaker", truncate: true }, parts.length > 0 ? parts.join(" · ") : T("panel.subtitle", {}, "Images, video and music")),
+      ]),
+    ];
+    if (done > 0 && deps.watcher && typeof deps.watcher.clearFinished === "function") {
+      top.push(
+        ui.iconButton({
+          icon: "outline-xmark",
+          variant: "ghost",
+          size: "small",
+          label: T("panel.action.clear", {}, "Remove finished jobs"),
+          help: T("panel.action.clear", {}, "Remove finished jobs"),
+          onPress: () => deps.watcher.clearFinished(),
+        }),
+      );
+    }
+    const controls = [ui.row({ gap: 2, align: "center" }, VIEWS.map((name) => viewToggle(name, choice)))];
+    controls.push(ui.spacer());
+    // The scope needs a session to name: without one the panel shows everything, so the toggle is left out.
+    if (sessionId) {
+      controls.push(
+        chip(T("panel.scope.session", {}, "This session"), scope === "session", () => writePrefs({ scope: "session" })),
+        chip(T("panel.scope.all", {}, "All sessions"), scope === "all", () => writePrefs({ scope: "all" })),
+      );
+    }
+    const kinds = KIND_FILTERS.filter((kind) => kind === "all" || counts[kind] > 0).map((kind) =>
+      chip(
+        T("panel.filter." + kind, { count: counts[kind] }, `${KIND_FILTER_NAME[kind]} ${counts[kind]}`),
+        choice.kind === kind,
+        () => writePrefs({ kind: kind }),
+      ),
+    );
+    const children = [
+      ui.row({ w: "full", gap: 8, align: "center" }, top),
+      ui.row({ w: "full", gap: 6, align: "center" }, controls),
+    ];
+    // Nothing in scope means nothing to filter: the kind chips would only repeat "Everything 0".
+    if (list.length > 0) {
+      children.push(ui.row({ w: "full", gap: 6, align: "center", wrap: true }, kinds));
+    }
+    return ui.col({ w: "full", px: 12, pt: 12, pb: 8, gap: 8 }, children);
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // The grid and the list share these small parts with the cards.
+
+  function stateDot(state) {
+    if (state === "completed") {
+      return "status-success";
+    }
+    if (state === "failed") {
+      return "status-danger";
+    }
+    if (state === "watching" || state === "sending") {
+      return "accent";
+    }
+    if (state === "cancelled") {
+      return "text-weaker";
+    }
+    return "status-warning";
+  }
+
+  function firstFile(job, pattern) {
+    const files = Array.isArray(job.files) ? job.files : [];
+    return files.find((path) => typeof path === "string" && pattern.test(baseName(path))) || "";
+  }
+
+  // What a press on a tile or an image does: a local file opens in the player, a link in the browser.
+  function playAction(job) {
+    const kind = kindOf(job);
+    const local = kind === "music" ? firstFile(job, AUDIO_EXT) : kind === "video" ? firstFile(job, VIDEO_EXT) : "";
+    if (local) {
+      return () => openFile(local);
+    }
+    if (kind === "music" && system && typeof system.OpenExternal === "function") {
+      const remote = (job.artifacts || []).find((path) => AUDIO_EXT.test(baseName(path)));
+      if (remote) {
+        return () => system.OpenExternal(remote);
+      }
+    }
+    return null;
+  }
+
+  // A kind's icon on a tile, for music and video: with onPlay it is the play button of the grid and the list.
+  function kindTile(kind, size, onPlay, help) {
+    return ui.box(
+      clean({
+        w: size,
+        h: size,
+        radius: 10,
+        fill: "surface-3",
+        center: true,
+        role: onPlay ? "button" : undefined,
+        label: onPlay ? T("panel.action.play", {}, "Play") : undefined,
+        help: onPlay ? help : undefined,
+        hover: onPlay ? "surface-hover" : undefined,
+        onPress: onPlay,
+      }),
+      [ui.icon(KIND_ICON[kind], { size: Math.max(14, Math.round(size * 0.4)), color: "icon-weak" })],
+    );
+  }
+
+  // A square skeleton: the same sweep and ring as a card's, at the tile's size.
+  function skeletonTile(job, size) {
+    const glow = aurora(size, size);
+    const light = sweep(size, size);
+    const children = [];
+    if (glow) {
+      children.push(glow);
+    }
+    if (light) {
+      children.push(light);
+    }
+    children.push(
+      ui.col({ pin: { left: 0, top: 0 }, w: size, h: size, center: true, gap: 6 }, [
+        ring(job, Math.max(20, Math.min(30, Math.round(size * 0.3)))),
+        ui.text("{1}", { size: 10, color: "text-weaker", tabular: true }, formatDuration(now() - job.createdAt)),
+      ]),
+    );
+    return ui.box({ w: size, h: size, radius: 12, fill: "surface-2", clip: true }, children);
+  }
+
+  function gridProblem(job, size) {
+    const danger = job.state === "failed";
+    return ui.box(
+      { w: size, h: size, radius: 12, pad: 8, gap: 6, center: true, fill: danger ? "status-danger-bg" : "status-warning-bg" },
+      [
+        ui.icon("outline-hexagonal-warning", { size: 18, color: danger ? "status-danger" : "status-warning" }),
+        ui.text(
+          "{1}",
+          { size: 10, color: danger ? "status-danger-strong" : "text-strong", wrap: true, textAlign: "center", w: "full", maxH: 46 },
+          job.error || stateWord(job.state),
+        ),
+      ],
+    );
+  }
+
+  // The delete confirmation of a tile: a tinted overlay on it, since a tile has no room for a row under it.
+  function gridDeleteOverlay(job, size) {
+    const count = deletePaths(job).length;
+    return ui.col(
+      { pin: { left: 0, top: 0 }, w: size, h: size, radius: 12, fill: "surface-1", center: true, pad: 8, gap: 6 },
+      [
+        ui.text(
+          "{1}",
+          { size: 11, color: "text-base", wrap: true, textAlign: "center", w: "full" },
+          T("panel.delete.confirm", { count: count }, `Move ${count} file(s) to the Recycle Bin?`),
+        ),
+        ui.button({
+          text: T("panel.delete.yes", {}, "Move to Recycle Bin"),
+          variant: "danger",
+          size: "small",
+          onPress: () => doDelete(job),
+        }),
+        ui.button({
+          text: T("panel.delete.cancel", {}, "Cancel"),
+          variant: "ghost",
+          size: "small",
+          onPress: () => cancelDelete(job),
+        }),
+      ],
+    );
+  }
+
+  function gridTile(job, size) {
+    const kind = kindOf(job);
+    const label = job.prompt || job.model || T("panel.kind." + kind, {}, KIND_FILTER_NAME[kind]);
+    const play = playAction(job);
+    let thumb;
+    if (job.state === "watching") {
+      thumb = skeletonTile(job, size);
+    } else if (job.state === "approval" || job.state === "sending" || job.state === "cancelled") {
+      // A draft, a send in flight and a cancelled draft all keep the kind's tile, with their state dot over it.
+      thumb = kindTile(kind, size);
+    } else if (job.state !== "completed") {
+      thumb = gridProblem(job, size);
+    } else if (kind === "image") {
+      const path = firstFile(job, IMAGE_EXT);
+      const got = path ? imageFor(path) : null;
+      thumb =
+        got && got.id
+          ? ui.image({ image: got.id, w: size, h: size, fit: "cover", radius: 12, placeholder: "surface-2", preview: true, label: label })
+          : kindTile(kind, size);
+    } else {
+      thumb = kindTile(kind, size);
+    }
+    const overlays = [];
+    if (
+      job.state === "watching" ||
+      job.state === "completed" ||
+      job.state === "approval" ||
+      job.state === "sending" ||
+      job.state === "cancelled"
+    ) {
+      overlays.push(
+        ui.box({ pin: { left: 6, top: 6 }, w: 20, h: 20, radius: 7, fill: "surface-1", center: true }, [
+          ui.icon(KIND_ICON[kind], { size: 12, color: "icon-weak" }),
+        ]),
+      );
+      overlays.push(ui.box({ pin: { right: 6, top: 6 }, w: 8, h: 8, radius: 4, fill: stateDot(job.state) }));
+    }
+    overlays.push(
+      ui.box({ pin: { left: 0, right: 0, bottom: 0 }, h: 28, px: 4, py: 2, fill: "surface-1", revealOnHover: true }, [
+        actions(job),
+      ]),
+    );
+    const tile = ui.box(
+      clean({
+        key: "job:" + jobKey(job),
+        w: size,
+        h: size,
+        radius: 12,
+        fill: "surface-2",
+        clip: true,
+        border:
+          job.state === "watching" || job.state === "approval" || job.state === "sending" ? "border-base" : "border-weak",
+        hoverGroup: true,
+        hover: play && job.state === "completed" ? "surface-hover" : undefined,
+        role: play && job.state === "completed" ? "button" : undefined,
+        label: play && job.state === "completed" ? T("panel.action.play", {}, "Play") : undefined,
+        help: job.model || label,
+        onPress: play && job.state === "completed" ? play : undefined,
+      }),
+      [thumb].concat(overlays),
+    );
+    if (!pendingDelete.has(jobKey(job))) {
+      return tile;
+    }
+    return ui.box({ w: size, h: size, radius: 12, clip: true, key: "tile:" + jobKey(job) }, [
+      tile,
+      gridDeleteOverlay(job, size),
+    ]);
+  }
+
+  function listThumb(job, kind) {
+    if (job.state === "watching") {
+      // The ring keeps the progress moving in a dense row too.
+      return ui.box({ w: 48, h: 48, radius: 10, fill: "surface-2", center: true }, [ring(job, 26)]);
+    }
+    if (job.state === "completed" && kind === "image") {
+      const path = firstFile(job, IMAGE_EXT);
+      const got = path ? imageFor(path) : null;
+      if (got && got.id) {
+        return ui.image({
+          image: got.id,
+          w: 48,
+          h: 48,
+          fit: "cover",
+          radius: 10,
+          placeholder: "surface-2",
+          preview: true,
+          label: job.prompt || job.model || T("panel.title", {}, "Nyx Media"),
+        });
+      }
+    }
+    // A song or a video plays from its tile, as it does from its card.
+    return kindTile(kind, 48, playAction(job) || undefined, job.prompt || job.model);
+  }
+
+  function listRow(job) {
+    const kind = kindOf(job);
+    const word = T("panel.kind." + kind, {}, { image: "Image", video: "Video", music: "Song" }[kind]);
+    const title = job.model || word;
+    const end = job.state === "watching" ? now() : Number(job.finishedAt) || now();
+    const ran = end - (Number(job.createdAt) || end);
+    const cost = costOf(job);
+    const meta = [job.state === "watching" || ran >= 1000 ? formatDuration(ran) : "", cost].filter(Boolean).join(" · ");
+    const heading =
+      job.state === "watching"
+        ? ui.shimmer(title, { size: 12, color: "text-strong" })
+        : ui.text("{1}", { size: 12, weight: "semibold", color: "text-strong", truncate: true, w: "full" }, title);
+    return ui.row(
+      {
+        key: "job:" + jobKey(job),
+        w: "full",
+        h: 64,
+        px: 8,
+        gap: 10,
+        align: "center",
+        radius: 12,
+        fill: "surface-1",
+        border: "border-weak",
+        hover: "surface-hover",
+        hoverGroup: true,
+      },
+      [
+        listThumb(job, kind),
+        ui.col({ grow: 1, shrink: true, minW: 0, gap: 2 }, [
+          heading,
+          ui.text("{1}", { size: 11, color: "text-weak", truncate: true, w: "full" }, job.prompt || word),
+          // Time and cost sit under the prompt, so the model name keeps the row's width in a narrow panel.
+          ui.text(
+            "{1}",
+            clean({
+              size: 11,
+              color: "text-weaker",
+              tabular: true,
+              truncate: true,
+              w: "full",
+              help: cost ? T("panel.cost", {}, "Cost reported by the provider") : undefined,
+            }),
+            meta,
+          ),
+        ]),
+        statePill(job),
+        actions(job),
+      ],
+    );
+  }
+
+  function listItem(job) {
+    const row = listRow(job);
+    if (!pendingDelete.has(jobKey(job))) {
+      return row;
+    }
+    return ui.col({ w: "full", gap: 6, key: "list:" + jobKey(job) }, [row, deleteRow(job)]);
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // The three bodies. A view is rebuilt from the same jobs; only how they are laid out changes.
+
+  function cardsBody(jobs, width) {
+    const cardW = Math.max(220, width - 24);
+    return ui.col(
+      { w: "full", grow: 1, minH: 0, scrollY: true, px: 12, pb: 16, gap: 10, key: "cards" },
+      ui.each
+        ? ui.each(
+            jobs,
+            (job) => "job:" + job.provider + ":" + job.jobId,
+            (job) => cardVersion(job, width),
+            (job) => card(job, cardW, CARD_MEDIA_MAX_H),
+          )
+        : jobs.map((job) => card(job, cardW, CARD_MEDIA_MAX_H)),
+    );
+  }
+
+  function gridBody(jobs, width) {
+    const cols = width >= GRID_MIN_W ? 3 : 2;
+    const gap = 8;
+    const size = Math.max(96, Math.floor((Math.max(120, width - 24) - gap * (cols - 1)) / cols));
+    const rows = [];
+    for (let i = 0; i < jobs.length; i += cols) {
+      rows.push(
+        ui.row({ w: "full", gap: gap }, jobs.slice(i, i + cols).map((job) => gridTile(job, size))),
+      );
+    }
+    return ui.col({ w: "full", grow: 1, minH: 0, scrollY: true, px: 12, pb: 16, gap: gap, key: "grid" }, rows);
+  }
+
+  function listBody(jobs) {
+    return ui.col(
+      { w: "full", grow: 1, minH: 0, scrollY: true, px: 12, pb: 16, gap: 6, key: "list" },
+      jobs.map((job) => listItem(job)),
+    );
+  }
+
+  function filteredEmpty() {
+    return ui.col({ w: "full", grow: 1, center: true, gap: 8, px: 24, py: 32 }, [
+      ui.text(
+        "{1}",
+        { size: 12, color: "text-weak", wrap: true, textAlign: "center", w: "full" },
+        T("panel.empty.filter", {}, "No jobs match this view."),
+      ),
+    ]);
+  }
+
+  function build(list, width, sessionId, choice) {
+    const prefs = choice || readPrefs();
+    const scope = scopeOf(prefs, sessionId);
+    const scoped = list.filter((job) => inScope(job, scope, sessionId));
+    const counts = kindCounts(scoped);
+    const jobs = (prefs.kind === "all" ? scoped : scoped.filter((job) => kindOf(job) === prefs.kind)).slice().reverse();
+    let body;
+    if (list.length === 0) {
+      body = emptyState();
+    } else if (scoped.length === 0) {
+      body = sessionEmpty(list.length);
+    } else if (jobs.length === 0) {
+      body = filteredEmpty();
+    } else if (prefs.view === "grid") {
+      body = gridBody(jobs, width);
+    } else if (prefs.view === "list") {
+      body = listBody(jobs);
+    } else {
+      body = cardsBody(jobs, width);
+    }
+    return ui.col({ w: "full", h: "full", fill: "bg-base" }, [header(scoped, prefs, scope, counts, sessionId), body]);
+  }
+
+  function imageKey(job) {
+    if (job.state !== "completed" || kindOf(job) !== "image") {
+      return "";
+    }
+    return (job.files || [])
+      .filter((f) => IMAGE_EXT.test(baseName(f)))
+      .map((f) => {
+        const got = imageFor(f);
+        return got ? (got.pending ? "p" : got.state.status) : "x";
+      })
+      .join(",");
+  }
+
+  // A card is rebuilt when its job changes, its image lands, or (while it runs) the clock moves. The jobId is
+  // part of it: approving a draft keeps the entry but swaps the draft id for the provider's real one.
+  function cardVersion(job, width) {
+    return [
+      job.state,
+      job.jobId || "",
+      job.draftId || "",
+      job.finishedAt || 0,
+      (job.files || []).length,
+      job.credits === undefined ? "" : job.credits,
+      job.error || "",
+      job.downloadError || "",
+      job.state === "watching" ? Math.floor(now() / 50) : 0,
+      imageKey(job),
+      pendingDelete.has(jobKey(job)) ? "delete" : "",
+      width,
+    ].join("|");
+  }
+
+  function themeKey() {
+    try {
+      const current = theme && typeof theme.Current === "function" ? theme.Current() : null;
+      return `${current && current.id ? current.id : ""}:${isDark() ? "d" : "l"}`;
+    } catch (err) {
+      return "";
+    }
+  }
+
+  function render(view, props) {
+    const list = deps.watcher ? deps.watcher.list() : [];
+    const running = list.some((job) => job.state === "watching");
+    if (running && typeof deps.ensureTicker === "function") {
+      deps.ensureTicker();
+    }
+    const width = Math.floor((props && props.width) || 360);
+    // The routed session the side region shows: the scope chip reads it, and a job keeps the one it came from.
+    const sessionId = props && typeof props.sessionId === "string" ? props.sessionId : "";
+    const images = list.map(imageKey).join(";");
+    const choice = readPrefs();
+    const version = [
+      deps.changed ? deps.changed.Version() : 0,
+      running && deps.clock ? deps.clock.Version() : 0,
+      width,
+      themeKey(),
+      images,
+      choice.view + "/" + choice.kind + "/" + choice.scope,
+      sessionId,
+    ].join("|");
+    if (view && typeof view.Memo === "function") {
+      return view.Memo("nyx-panel", version, () => build(list, width, sessionId, choice));
+    }
+    return build(list, width, sessionId, choice);
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // The chat's code block: a fenced "nyx-media" block draws the same card as the side panel, at a fixed width.
+
+  // A finished job in the chat is one quiet line: the agent shows the files itself (Rune draws the images it reads
+  // as its own gallery), so the card does not repeat them. Model, provider, run time, cost, file count, folder.
+  function compactDone(job) {
+    const kind = kindOf(job);
+    const parts = [job.model || T("panel.kind." + kind, {}, kind), PROVIDER_NAME[job.provider] || job.provider];
+    const ran = (Number(job.finishedAt) || now()) - job.createdAt;
+    if (ran >= 3000) {
+      parts.push(formatDuration(ran));
+    }
+    const cost = costOf(job);
+    if (cost) {
+      parts.push(cost);
+    }
+    const count = Array.isArray(job.files) ? job.files.length : 0;
+    if (count > 0) {
+      parts.push(T("panel.code.files", { count: count }, count + " file(s)"));
+    }
+    const firstFile = count > 0 ? job.files[0] : "";
+    const row = [
+      ui.icon(KIND_ICON[kind], { size: 14, color: "icon-weak" }),
+      ui.box({ grow: 1, shrink: true, minW: 0, clip: true }, [
+        ui.text("{1}", { size: 12, color: "text-weak", truncate: true }, parts.join(" · ")),
+      ]),
+      statePill(job),
+    ];
+    if (firstFile || job.folder) {
+      row.push(
+        ui.iconButton({
+          icon: "folder",
+          variant: "ghost",
+          size: "small",
+          label: T("panel.action.reveal", {}, "Show in folder"),
+          help: T("panel.action.reveal", {}, "Show in folder"),
+          onPress: () => reveal(firstFile || job.folder),
+        }),
+      );
+    }
+    return ui.row({ w: "full", maxW: CODE_BLOCK_WIDTH, h: 34, px: 10, gap: 8, radius: 10, align: "center", fill: "surface-1", border: "border-weak", key: "card-done:" + jobKey(job) }, row);
+  }
+
+  function cardAt(job, width) {
+    const w = Math.max(220, Math.floor(Number(width) || CODE_BLOCK_WIDTH));
+    return ui.box({ w: "full", maxW: w, key: "card:" + jobKey(job) }, [card(job, w, CODE_MEDIA_MAX_H)]);
+  }
+
+  function notFoundRow() {
+    return ui.row({ pad: 10, gap: 8, radius: 10, align: "center", fill: "surface-2", key: "card-missing" }, [
+      ui.icon("outline-hexagonal-warning", { size: 14, color: "icon-weak" }),
+      ui.text("{1}", { size: 12, color: "text-weak" }, T("panel.code.notFound", {}, "Job not found in this app")),
+    ]);
+  }
+
+  // Draws a reply's block as the job's card, or null to keep the plain code. Memoized as the panel is: the job list
+  // changes, the clock moves while the job runs, and the image lands.
+  function renderCodeBlock(view, props) {
+    const code = props && typeof props.code === "string" ? props.code : "";
+    const ref = parseJobRef(code);
+    // Half-written while the reply streams, or simply not a job block: keep the code.
+    if (!ref) {
+      return null;
+    }
+    const list = deps.watcher ? deps.watcher.list() : [];
+    // A chat card is pasted with the draft id, and approving swaps the entry's jobId for the provider's: finding
+    // by either id keeps the same card alive through approval, sending and watching.
+    const job = list.find((one) => one.provider === ref.provider && (one.jobId === ref.jobId || one.draftId === ref.jobId)) || null;
+    // Outside the memoized build, once per job: the reply's session is given to a job that has none.
+    adoptForCodeBlock(job, props && typeof props.sessionId === "string" ? props.sessionId : "");
+    const running = Boolean(job) && job.state === "watching";
+    const version = [
+      deps.changed ? deps.changed.Version() : 0,
+      running && deps.clock ? deps.clock.Version() : 0,
+      job ? job.state : "missing",
+      job ? job.jobId || "" : "",
+      job ? job.draftId || "" : "",
+      job ? job.finishedAt || 0 : 0,
+      job ? (job.files || []).length : 0,
+      job ? imageKey(job) : "",
+      themeKey(),
+    ].join("|");
+    const build = () => {
+      if (!job) {
+        return notFoundRow();
+      }
+      return job.state === "completed" ? compactDone(job) : cardAt(job, CODE_BLOCK_WIDTH);
+    };
+    if (view && typeof view.Memo === "function") {
+      return view.Memo("nyx-code:" + ref.provider + ":" + ref.jobId, version, build);
+    }
+    return build();
+  }
+
+  return { render, build, card, cardAt, renderCodeBlock };
+}
+
+// Luau leaves a nil field out of a props table; strict props want it absent too.
+function clean(props) {
+  for (const key of Object.keys(props)) {
+    if (props[key] === undefined) {
+      delete props[key];
+    }
+  }
+  return props;
+}
+
+module.exports = {
+  create,
+  PANEL_ID,
+  CODE_BLOCK_WIDTH,
+  CARD_MEDIA_MAX_H,
+  CODE_MEDIA_MAX_H,
+  GRID_MIN_W,
+  VIEWS,
+  VIEW_ICON,
+  KIND_FILTERS,
+  parseJobRef,
+  cardBlock,
+  prefsOf,
+  scopeOf,
+  inScope,
+  kindCounts,
+  formatDuration,
+  progressOf,
+  phraseIndexOf,
+  PHRASES,
+  PHRASE_MS,
+  costOf,
+  kindOf,
+  waveHeights,
+  fileUrl,
+  clampAspect,
+};

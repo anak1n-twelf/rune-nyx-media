@@ -1,0 +1,265 @@
+# Nyx Media
+
+An OpenCode Rune plugin for the Nyx media providers: reAPI, CometAPI and OpenAI (images).
+It stores API keys, builds provider requests, checks a key with one free network call, enters the keys in
+**Settings › Nyx Media**, and can create a media job and check its status. Creating a job is the only part
+that spends money. By default nothing is spent until the user presses **Generate** on the job's approval card
+(see [Approval card](#approval-card-090)); turn **Approve each generation** off in Settings and the old guard
+returns, refusing the call unless it passes `confirmSpend: true`.
+
+**Platform:** Windows only (downloads use `curl.exe` and `nyx-fetch.exe`, deleting uses the Windows Recycle
+Bin), on the official OpenCode Rune app with JavaScript plugins (contract 1.15). Current version: **0.9.0**
+(see [CHANGELOG.md](CHANGELOG.md)).
+
+## Installation
+
+1. Put this `nyx-media` folder in `%APPDATA%\rune-opencode\plugins\nyx-media\` (copy it, or make a junction
+   to a clone). Rune finds it through `plugin.toml`, whose `entry` is `init.js`.
+2. Open Rune, go to **Settings › Extensions › Plugins**, press **Reload**, and accept the one-time
+   **Enable plugin** prompt.
+3. Paste your provider keys in **Settings › Nyx Media** (below).
+4. Optional, only if your network blocks reAPI's file host: build the ECH downloader once (see
+   [ECH downloader](#ech-downloader-nyx-fetch-030)).
+
+No npm install is needed.
+
+## Entering the keys
+
+Settings › Nyx Media has one section per provider (reAPI, CometAPI, OpenAI), each with:
+
+- a **secure field**: paste the key once and press **Save** (or Enter). It is trimmed and validated
+  and validated, written to the OS keyring as `nyx.<provider>.apiKey`, and the field is
+  cleared. The key is never shown again, and an error line appears if the write fails.
+- a **status line**, *Configured* or *Not configured*, read from the keyring — never the value.
+- **Delete**, which removes the key from the keyring and reloads the status.
+- **Check**, which validates the stored key with one free, read-only GET (below) and shows the status and
+  its note. This is the only button that sends a key anywhere. Check uses the host Http service
+  (`ctx.GetService("Http")`), with global `fetch` only as a fallback.
+
+Without the Secrets service the page shows one line saying the OS keyring is unavailable, and no key field.
+This page is the only way to enter a key: no chat tool accepts one, so a key never passes through the chat or
+the model provider. The chat tools read the same keyring entries.
+
+## Tools
+- `nyx_media_key_status(provider)` — `{ provider, configured }`.
+- `nyx_media_delete_key(provider)` — removes the stored key.
+- `nyx_media_build_request(provider, kind, model, prompt, options)` — pure: returns
+  `{ method, url, headers, body, poll }` with `Authorization: Bearer <redacted>`.
+- `nyx_media_check_key(provider)` — validates the stored key with **one free, read-only GET**
+  (`reapi` `/balance`, `cometapi` `/api/usage/token/`, `openai` `/models`). Returns
+  `{ provider, configured, status, ok, note }`, or `{ provider, configured: false }` with no request when no key
+  is stored. 15 s timeout, never retried, and the key is never returned.
+- `nyx_media_generate(provider, kind, model, prompt, options, confirmSpend?)` — with **Approve each generation**
+  on (the default) it sends nothing: it validates the request and returns `{ provider, model, kind, draftId,
+  status: "awaiting_approval", card, note }` at once, and the job is created only when the user presses
+  **Generate** on the card (see [Approval card](#approval-card-090)). With approval off, `confirmSpend` must be
+  the boolean `true` — a missing or non-true value is refused before anything is sent — and the call creates
+  **one** billable job, returns `{ provider, model, jobId, status, note, watching, card }` at once, and the job
+  is watched in the background (below). Either way the POST is never retried, the request headers and body are
+  never returned, and only a model that has a poll (reAPI, or a CometAPI job model) is accepted.
+- `nyx_media_job_status(provider, jobId, model?)` — **one** GET, no loop and no wait. Maps the provider status
+  to `completed`, `failed`, `processing`, `queued`, `modal` or `other`. A completed job returns its artifact
+  URLs (reAPI `output.image_urls`, `video_urls`, `audio_urls`, `tracks[].url`) and `usage.credits` when present,
+  and saves its files to the download folder unless `download: false` is passed. `model` is required for CometAPI, whose poll URL is per model family, and a `jobId`
+  outside `[A-Za-z0-9._-]`, longer than 200 characters or made only of dots is refused before any request.
+- `nyx_media_download(urls | provider+jobId, name?)` — saves artifact URLs, or looks a job up first.
+- `nyx_media_pending(waitSeconds?, onlyWatching?)` — lists watched and finished jobs; free, no provider call.
+- `nyx_media_watch(provider, jobId, model?, kind?)` — watches a job that already exists.
+
+## Generation
+Generation is two short calls, because the host cuts a tool call at 30 to 45 s:
+
+1. With approval on (the default) `nyx_media_generate` stops at a draft card and sends nothing; pressing
+   **Generate** on the card sends exactly one POST, reads the job id from the answer and the same card follows
+   the job from there (see [Approval card](#approval-card-090)). With approval off,
+   `nyx_media_generate(..., confirmSpend: true)` sends exactly one POST at once and returns immediately: the
+   spend guard is the `confirmSpend` boolean, and missing, `false` or `"true"` sends nothing at all. Either
+   way a model the builder does not know is refused, as is any model that answers in the POST
+   (OpenAI, the CometAPI openai-image family), because there would be no job to check.
+   A reAPI model id is accepted with or without its catalog prefix: `reapi-gpt-image-2.6-flare` and
+   `gpt-image-2.6-flare` both send the vendor name `gpt-image-2.6-flare` in `body.model`.
+2. `nyx_media_job_status(provider, jobId, model?)` sends exactly one GET to that job's poll URL and maps the
+   status. Call it again for a new state; it never loops and never waits. A completed job returns its URLs and
+   its files are saved (pass `download: false` to get only the URLs).
+
+The agent rarely needs step 2: `nyx_media_generate` also starts the background watch, which polls the job,
+saves the files and notifies when it ends.
+
+If the create call times out or answers without a job id, the error says so plainly: the provider may still
+have created and charged the job, so check its dashboard or balance before sending the same request again.
+
+The plugin calls the providers **directly** from the host's Http service (`ctx.GetService("Http")`), with
+`fetch` only as a fallback. The host Http path sends the HTTP method and the body: a string as `body`, a JSON
+object as `json`. No intermediate server is involved.
+The key is sent as the `Authorization` header and is scrubbed from every returned string; no answer body or
+header is ever returned.
+
+## Music (Suno via reAPI)
+`nyx_media_build_request` also accepts `kind: "music"` for `reapi` only, with model `suno-music` (a song:
+`version` `V6`/`V6_MINI`/`V6_WILD`, `custom_mode`, `instrumental`, plus style, title, lyrics, persona and
+weights) or `suno-sounds` (a sound: `prompt`, loop, tempo, key). The builder itself sends nothing: it returns
+the `POST https://reapi.ai/api/v1/audio/generations` body and the `GET /tasks/{id}` poll. `nyx_media_generate`
+creates a Suno job — after **Generate** is pressed on its approval card, or at once with approval off and
+`confirmSpend: true` — and `nyx_media_job_status` reads it. CometAPI and OpenAI are refused for music because neither has a music model, V4 and V5
+are refused because upstream fails for them, and a finished job always returns two tracks, with
+`output.audio_urls[]` index-aligned with `output.tracks[]`. The poll budget is 1800 s per song and 900 s per
+sound.
+
+## Status
+
+- **Tested live in OpenCode Rune:** the Settings page, key storage and Check, balances, the approval card,
+  cancelling a draft, the side panel views, complete jobs with reAPI Midjourney, GPT Image and Suno (files
+  saved through both `curl.exe` and `nyx-fetch`), and a CometAPI Seedream job.
+- **Built from the provider documentation and covered by tests, not yet run against the live API:** the other
+  video models, Flux on CometAPI and Nano Banana. Some request fields are marked UNVERIFIED in
+  `lib/providers.js`. If one fails, please open an issue with the error the tool returned (never your key).
+- A finished CometAPI Seedream job can report that no file was saved; the links stay in `nyx_media_pending`.
+
+## Check
+`node test/download.test.js` — downloads, nyx-fetch order, folder rules, size cap, the `NYX_BASE_*` guard.
+`node test/watch.test.js` — the background watcher: budgets, errors, history limit, resume.
+`node test/approval.test.js` — the approval card: a draft with nothing sent, an unknown model and a missing key
+refused before any draft, approval off with and without `confirmSpend`, and Generate sending exactly one POST.
+`node test/panel.test.js` — the side panel and chat card states.
+`node test/build-request.test.js` — the 19 builders, no network.
+`node test/check-key.test.js` — the key check against a local 127.0.0.1 mock: 200, 401, timeout, redaction.
+`node test/settings.test.js` — the Settings page with `@opencode/plugin` and `@opencode/ui` stubbed and an
+in-memory keyring: the page id, three secure fields, Save, the refusal, Delete, the missing-keyring line.
+`node test/music.test.js` — the Suno builders: a custom song, an inspiration song, an instrumental without a
+prompt, the refused V5, the caps, the sounds model, the two providers without music, the persona pair.
+`node test/generate.test.js` — the generation path against the local mock: the spend guard (missing, false,
+string), an unknown model, one POST with the Authorization header, a 500 not retried, a create without an id,
+one status GET and the status map, the refused `../x` jobId, and no key in any result or error.
+None of them needs an npm install, a real key or a provider. `NYX_BASE_REAPI`, `NYX_BASE_COMETAPI` and
+`NYX_BASE_OPENAI` exist only so the test can point the wrapper at the mock: only an `http://127.0.0.1`,
+`localhost` or `[::1]` URL is accepted, so they can never send a key to another host.
+
+## Downloads and balance (0.2.0)
+
+- `nyx_media_job_status` saves a completed job's files to the download folder (default `Downloads\nyx-media`, set in Settings › Nyx Media). Pass `download: false` to skip. `nyx_media_download` saves any artifact URLs, or looks a job up first.
+- Files are written by `curl.exe` through Rune's Process service, because the Http service returns text only. No API key or other credential is ever sent to a file server.
+- Some networks cut the TLS connection to reAPI's artifact host `file.deepytb.com` by its server name (SNI). Only clients with ECH, such as Firefox, get through; curl, Node and Rune's Http do not. For those networks, set a **download proxy** (an http forward proxy you control) in Settings: it is used only for that host. The proxy URL is kept in the keyring.
+- Settings shows the reAPI and CometAPI balance (one free GET), with Refresh. It also refreshes after Check and whenever a job completes. CometAPI's balance is read from `GET https://api.cometapi.com/api/user/self/stats` (field `data.balance`). That endpoint needs a **personal access token** with Usage → View, not the API key: create it in Console → Personal Settings, paste it in the "Usage token" field under CometAPI in Settings, and it is stored as `nyx.cometapi.usageToken` in the keyring. The token goes in the Authorization header raw, without `Bearer`.
+
+## ECH downloader, nyx-fetch (0.3.0)
+
+Since 0.3.0 the plugin downloads through **nyx-fetch**, a small client that ships as source in `tools/nyx-fetch` (Rust, rustls with aws-lc). It hides the server name with TLS Encrypted Client Hello, as Firefox does, so a network that filters `file.deepytb.com` by name no longer needs a proxy.
+
+- What it does: it reads the site's ECH config from its HTTPS DNS record through DNS-over-HTTPS (`cloudflare-dns.com`), then connects with TLS 1.3 and ECH. It checks the certificate against the Windows trust store and has no switch to turn that off. It sends a bare GET with no credential, and writes the file as `<name>.part` before renaming it. Sites with no ECH record get plain TLS.
+- How to install (once): run the command below. It needs Rust (rustup, MSVC toolchain with the Visual Studio Build Tools), CMake and NASM, and puts the program in `%LOCALAPPDATA%\Programs\nyx-media\nyx-fetch.exe`. The plugin looks there when your Downloads folder is inside your user profile (`C:\Users\<you>\...`); otherwise put `nyx-fetch.exe` in a folder on PATH.
+- Privacy: to read the ECH config, nyx-fetch asks Cloudflare's DNS-over-HTTPS resolver for the file host's name (for reAPI, `file.deepytb.com`). Nothing else is sent to Cloudflare.
+- Files larger than 2 GiB are refused, by nyx-fetch and by curl (`--max-filesize`).
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File tools\install.ps1
+  ```
+- Order of attempts: nyx-fetch first. If nyx-fetch is not installed, `curl.exe` runs. If nyx-fetch was cut and a proxy is set, curl retries through the proxy. Each saved file reports `via` (`ech`, `curl` or `proxy`) and `ech: true` when ECH was accepted.
+- Verified on 2026-12-04 on the filtered network: the 1.2 MB test image came down in 1.6 s with ECH accepted, and the same request without ECH was cut.
+
+**If downloads fail again:**
+- Check that `%LOCALAPPDATA%\Programs\nyx-media\nyx-fetch.exe` exists (or `nyx-fetch.exe` on PATH); reinstall it with `powershell -ExecutionPolicy Bypass -File tools\install.ps1`.
+- Run it by hand against the failing URL: `nyx-fetch.exe -o C:\full\path\file.png <url>`. On success it prints one line, `<status> <bytes> <content type> <ech>`, whose last field is `accepted` when ECH was used and `off` when the site publishes no ECH record (plain TLS).
+- The order is `nyx-fetch`, then `curl.exe` when nyx-fetch is not installed, then `curl.exe` through the proxy when nyx-fetch's connection was cut and a proxy is set. Any other nyx-fetch error is reported as is. Each saved file reports `via` (`ech`, `curl` or `proxy`) and `ech: true` when ECH was accepted.
+- Never disable certificate verification.
+
+## Background job watch (0.4.0)
+
+A generation job is no longer something the agent has to poll. `nyx_media_generate` registers the job it creates, and a task of the host (`task.spawn` and `task.wait`, no CPU spent waiting) checks it in the background: every 3 s for the first 30 s, every 6 s until 2 minutes, then every 15 s. When the job is **completed** the plugin saves the files (same downloader as above), refreshes the balance, and shows a system notification (`Notifications.Notify`, with the user's sound) plus a toast. A **failed** job, a job that is still not done after 15 minutes (image), 45 minutes (video) or 30 minutes (music), or eight permanent errors in a row (HTTP 400, 401, 403, 404 or 410), stop the watch with the reason in the notification. A transient error (no answer, HTTP 5xx or 429) is retried every 15 s until the job's time budget runs out.
+
+- `nyx_media_pending` lists the watched and finished jobs, newest first. It is free and calls no provider. `waitSeconds` (0 to 20) waits for a watching job to finish before answering, so an agent can wait in a few short calls. `onlyWatching` hides the finished ones.
+- `nyx_media_watch` starts watching a job that already exists (any `provider` and `jobId`, plus `model` for cometapi), for jobs created before 0.4.0.
+- The list is kept in the store value `jobs` (a JSON string with the newest 50 jobs; a job still being watched is never dropped), so a restart of the app resumes the jobs still being watched. A job that finished while the app was closed is found completed on the next poll and saved then, even when its time budget ran out meanwhile: it is always polled once more before it is given up.
+- The watch only reads status and downloads; it never creates a job and never spends credits. Without the host's `task` there is no watcher: `nyx_media_generate` works as before and `nyx_media_pending` says so.
+- UNVERIFIED in Rune (tested only with the host stubbed and a simulated clock): that `task.wait` and the notification and toast services behave as the type definitions say, and that the watch keeps running when the window that created it is hidden.
+
+## Side panel with job cards (0.5.0)
+
+`lib/panel.js` adds a **Nyx Media** side panel (also in the + menu and the command palette) with one card per job, newest first. A new job opens it, behind the current tab when the side region is already open.
+
+- **While a job runs** the card is a skeleton the shape of the result (the `size` or `aspect_ratio` of the request): a soft block with a light sweeping across it, a progress ring, a shimmering line ("Creating your image…") and the elapsed time. A song shows two track rows with a moving waveform. The ring is an estimate that eases towards 95 % around a typical run time; it never says 100 % before the provider does. The animation runs ten times a second only while a job runs and the panel is on screen.
+- **When it finishes** the same card fills in: the saved image read from disk (`Images.LoadLocal`, so the filtered CDN does not matter; a press opens the app's image viewer), each MP3 as a track with Play and Show in folder, or the video with Play. Under it: the model, the prompt, the provider and the run time, and the cost (reAPI: credits × $0.001).
+- **A failed or stopped job** shows the reason in a tinted box.
+- Actions on hover: show in folder, copy the job id, remove the card (the files stay). The trash button in the header removes every finished card.
+- `node test/panel.test.js` checks every card state with a recording stub of `@opencode/ui`.
+- UNVERIFIED in Rune: how the cards look, the sweep's motion, and `Images.LoadLocal` on the saved files.
+
+## Chat cards and file deletion (0.6.0)
+
+**The card in the chat.** `nyx_media_generate` and `nyx_media_watch` still return a `card` field with a fenced
+` ```nyx-media ` block, and the plugin registers a renderer for it. Current Rune builds only hand plugin renderers
+the ` ```ui ` fence, so that block would show as plain code: the tool notes tell the agent **not** to paste it. The
+live card and the approval buttons are in the side panel, which comes to the front for a draft; the finished images
+reach the chat when the agent reads the saved files, and Rune shows them in the conversation.
+
+**Delete files, dismiss, clear.**
+
+- **Delete files** on a finished card opens an inline confirmation: *Move N file(s) to the Recycle Bin?* with **Move to Recycle Bin** and **Cancel**. Nothing is erased: Windows moves the files to the Recycle Bin.
+- Every path must sit inside the download folder. One path outside it (a `..` segment, a sibling with the same prefix, an empty folder) refuses the whole request and nothing is deleted.
+- A file that is already gone (deleted by hand, for example) is skipped, so the rest can still be moved.
+- The download folder cannot be a drive root such as `C:\`, so deletion always stays inside a dedicated folder.
+- The card leaves the list only after the deletion reports success. A refused or failed deletion keeps the card, so files that are still there are never shown as gone.
+- **Remove from the list** takes a finished card out and leaves its files on disk. The header **Remove finished jobs** (`outline-xmark`) clears every finished card at once; jobs still being watched stay.
+- Other hover actions: **Show in folder**, **Copy job id**, and Play / Show in folder for each track.
+
+## Panel views, filters and session scope (0.7.x)
+
+**Three views.** The header has three icon toggles, using the app's own icons:
+
+| View | Icon | Layout |
+|---|---|---|
+| Cards | `layout-bottom` | one full card per job, newest first (the default) |
+| Grid | `playground-grid` | thumbnails in two columns, a third one from 520 pt of panel width |
+| List | `bullet-list` | compact rows with a state dot, kind icon, prompt and time |
+
+**Kind filters.** Chips under the header count what is in scope: *Everything N*, *Images N*, *Video N*, *Music N*. Only kinds with at least one job are offered, so an empty filter is never shown. The selection is remembered.
+
+**Session scope.** When the panel knows the routed session it offers **This session** and **All sessions**:
+
+- A job belongs to the session whose tool call created it (`sessionId` saved with the job). **This session** shows only those.
+- Jobs saved before 0.7.0 have no session. They are visible under **All sessions**; the first time a session asks about one, `adoptSession` gives it that session once, and a job that already has one is never changed.
+- With no session known, the panel shows everything and hides the toggle.
+- The empty state for a session says *Nothing from this session yet* with *N jobs from other sessions* and a **Show all sessions** button.
+
+**Preferences.** View, kind filter and scope are kept as one JSON string in the `panelPrefs` store, so they survive a restart. Counts in the header say how many jobs are in progress and how many finished.
+
+- `node test/panel.test.js` covers the card states; the views, filters and scope are pure helpers (`prefsOf`, `scopeOf`, `inScope`, `kindCounts`) checked through the build.
+- UNVERIFIED in Rune: how the three views look side by side, the chip wrapping at narrow widths, and that the routed session id reaches the panel in every layout.
+
+## Approval card (0.9.0)
+
+Before anything is charged, the user approves it. With **Approve each generation** on — the default, in
+**Settings › Nyx Media › Generation** — `nyx_media_generate` does not reach the provider at all:
+
+1. The agent calls `nyx_media_generate`. The plugin validates the provider, kind, model, prompt and options
+   with the same builder as always, refuses a model with no poll, and checks that a key is stored. An unknown
+   model, an empty prompt or a missing key is an error before anything is kept, and nothing is sent.
+2. Otherwise the plugin stores a **draft** — the provider, kind, model, the full prompt and the options, under
+   a `draft-…` id — and returns `{ provider, model, kind, draftId, status: "awaiting_approval", card, note }`.
+   No POST has gone out and no credit has been spent. The `note` tells the agent that the card is in the side panel
+   (which opens in front, with a toast and a Windows notification) and not to call `nyx_media_generate` again for
+   this request.
+3. The card shows the model, the prompt and the provider, with **Generate** and **Cancel**. Pressing
+   **Generate** sends the one POST in the background, with the stored key; the same card passes to the
+   animated skeleton (`sending`, then the running job) and fills in with the result, exactly as a job created
+   directly does. The balance refreshes, the files are saved and the notification arrives as usual. Pressing
+   **Cancel** marks the draft cancelled: nothing was sent and nothing is charged.
+4. Approving is once-only: a second press (or a press on a cancelled card) sends nothing. If the POST itself
+   fails, the card ends in the failed state with the provider's error and nothing is retried — check the
+   provider's dashboard or balance before asking again, as with a direct create.
+
+The agent cannot skip the card while the setting is on: passing `confirmSpend: true` changes nothing (it only
+creates the draft), and no tool approves on the user's behalf — only the button on the card does. Turn
+**Approve each generation** off in Settings and generation goes back to the pre-0.9.0 behaviour: no draft, and
+`confirmSpend: true` is required again before the one POST is sent.
+
+`nyx_media_pending` lists drafts too, under the states `approval`, `sending` and `cancelled`, and every entry
+that began as a draft keeps its `draftId` after the provider's real job id replaces the draft id, so a result
+can always be traced back to the card in the chat.
+
+**Chat gallery.** A finished image job's card in the chat shows up to four images in a grid; each one loads on
+its own — its skeleton holds until that file has been read from disk — instead of the whole card waiting for
+every image.
+
+- `node test/approval.test.js` covers the draft with nothing sent, the refusals before a draft exists,
+  approval off, and Generate sending exactly one POST into a watching entry.
+- UNVERIFIED in Rune: how the approval card and its buttons render in the chat, and that a press reaches the
+  plugin's approve and cancel callbacks.

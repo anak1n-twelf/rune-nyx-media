@@ -1,0 +1,123 @@
+# Nyx Media para OpenCode Rune
+
+Genera imágenes, vídeo y música desde el chat de OpenCode con reAPI, CometAPI y OpenAI, y aprueba cada generación
+con un clic antes de que se cobre nada.
+
+[English](README.md) · [Repositorio](../README.md) · [Privacidad](PRIVACY.md) · [Cambios](CHANGELOG.md)
+
+![Nyx Media: cuatro variantes de Midjourney en el chat y el panel de trabajos al lado](docs/images/hero.jpg)
+
+Nyx Media da al agente de OpenCode Rune unas herramientas `nyx_media_*` para APIs de medios de pago. Pides un
+póster, un clip o una canción con tus palabras; el agente elige el modelo y las opciones, y el plugin hace el
+resto: retiene la petición hasta que la apruebas, la envía, sigue el trabajo en segundo plano, guarda los
+archivos en la carpeta que elijas y muestra el resultado en el chat y en su panel lateral.
+
+- **No se gasta nada sin ti.** Cada generación espera en una tarjeta con **Generate** y **Cancel**.
+- **Las claves nunca pasan por el chat.** Se pegan una vez en Ajustes y se guardan en el llavero del sistema.
+- **Los trabajos sobreviven al chat.** El plugin vigila cada trabajo, guarda los archivos y te avisa, aunque el
+  turno del agente ya haya terminado.
+- **Un panel con todo lo que has generado**, de todas las sesiones, en vista de tarjetas, cuadrícula o lista.
+
+## Recorrido
+
+### Aprueba antes de pagar
+
+![La tarjeta de aprobación en el panel de Nyx Media](docs/images/approval.png)
+
+Cuando el agente pide una generación todavía no se envía nada. El plugin valida la petición (modelo, prompt,
+opciones y que haya clave), la guarda como borrador y trae el panel **Nyx Media** al frente con una tarjeta de
+aprobación: modelo, prompt, opciones y el aviso de que no se cobra nada hasta pulsar **Generate**. Un aviso en la
+app y una notificación de Windows te dicen que está esperando.
+
+**Generate** envía la única petición; la tarjeta pasa a un esqueleto animado y luego al resultado. **Cancel** la
+descarta sin coste:
+
+![Un borrador cancelado](docs/images/cancelled.png)
+
+La aprobación viene activada. Puedes quitarla en **Ajustes › Nyx Media › Generation**; entonces el agente debe
+pasar `confirmSpend: true` explícitamente, y sin él la llamada se rechaza antes de que salga nada de tu equipo.
+
+### El resultado en el chat
+
+![Variantes de Midjourney en el chat](docs/images/chat-gallery.jpg)
+
+Al terminar, el agente lee los archivos guardados y Rune los muestra en la conversación. Midjourney trae sus
+cuatro variantes; imágenes, vídeos y música quedan en tu carpeta de generaciones.
+
+### Un panel para todo
+
+![El panel en vista de tarjetas](docs/images/panel-cards.jpg)
+
+El panel lateral **Nyx Media** guarda cada trabajo: las imágenes (hasta una galería 2×2), el modelo, el prompt, el
+proveedor, el tiempo y lo que costó en dólares y créditos. Al pasar el ratón puedes abrir la carpeta, copiar el id,
+mover los archivos a la Papelera o quitar la tarjeta. Filtra por **This session** / **All sessions** y por
+**Images**, **Video** o **Music**:
+
+| Cuadrícula | Lista |
+| --- | --- |
+| ![Cuadrícula](docs/images/panel-grid.jpg) | ![Lista](docs/images/panel-list.jpg) |
+
+### Música con Suno
+
+![Una canción de Suno en el panel](docs/images/music.png)
+
+Canciones y efectos de sonido con Suno a través de reAPI: letras propias, estilo, título, instrumental, voz, y
+loops con tonalidad y tempo.
+
+### Ajustes › Nyx Media
+
+![Ajustes › Nyx Media](docs/images/settings.png)
+
+- **Dónde se guardan las generaciones**, con **Open folder**.
+- **Generation**: el interruptor **Approve each generation**.
+- **Una sección por proveedor**: pega la clave una vez (va al llavero y el campo se vacía), **Check** con una
+  petición gratuita de solo lectura, **Delete**, y el saldo cuando el proveedor lo da.
+
+### Descargas que llegan
+
+Algunas redes bloquean por nombre el servidor de archivos de reAPI. Nyx Media incluye **nyx-fetch**, un pequeño
+descargador en Rust con Encrypted Client Hello: el nombre no viaja a la vista y los certificados siempre se
+verifican. Es opcional.
+
+## Proveedores y modelos
+
+| Proveedor | Tipo | Modelos |
+| --- | --- | --- |
+| reAPI | Imagen | `midjourney` (8.2 a 5.1, Niji, relax/fast/turbo, 4 variantes), familia GPT Image (`gpt-image-2.6-flare`, `gpt-image-2.6-sunburst`…), `nano-banana-2.1` |
+| reAPI | Vídeo | `doubao-seedance-2.5-face`, `veo3.1-fast`, `veo3.1-fast-official`, `veo3.1-quality-official`, `kling-3-0` |
+| reAPI | Música | `suno-music` (V6, V6 Mini, V6 Wild), `suno-sounds` |
+| CometAPI | Imagen | `seedream-*`, `flux-*` |
+| CometAPI | Vídeo | `seedance-2-5`, `veo3.1`, `veo3.1-fast`, `minimax-h3`, `minimax-h3-max`, `kling-*` |
+| OpenAI | Imagen | `gpt-image-2` y posteriores (construcción de peticiones y comprobación de clave) |
+
+**La lista irá creciendo**: añadimos modelos y proveedores a medida que salen. Sigue las
+[releases](https://github.com/anak1n-twelf/rune-nyx-media/releases) o abre un issue para pedir uno. La tabla
+completa con las opciones de cada modelo está en el [README del repositorio](../README.md#providers-and-models).
+
+Las opciones se comprueban antes de enviar: una opción que el modelo no admite o un valor fuera de rango se
+rechaza con la lista de valores válidos, así que una errata nunca cuesta créditos.
+
+## Instalación
+
+Requisitos: **Windows 10 u 11**, **OpenCode Rune** con plugins JavaScript (contrato 1.15 o posterior) y una clave
+de al menos un proveedor.
+
+1. Descarga `nyx-media-*.zip` de la [última release](https://github.com/anak1n-twelf/rune-nyx-media/releases/latest)
+   y extrae la carpeta `nyx-media` en `%APPDATA%\rune-opencode\plugins\nyx-media`.
+2. En Rune, **Settings › Extensions › Plugins**, pulsa **Reload** y acepta **Enable plugin**.
+3. En **Settings › Nyx Media**, elige la carpeta de generaciones y pega tus claves.
+4. Opcional, solo si tu red bloquea el servidor de archivos de reAPI: copia `nyx-fetch.exe` de la release en
+   `%LOCALAPPDATA%\Programs\nyx-media\`, o compílalo con `tools\install.ps1`.
+
+Después pide algo al agente, por ejemplo: *"Genera con Midjourney en reAPI un póster en acuarela de un zorro
+astronauta, 16:9."*
+
+Para actualizar, sustituye la carpeta `nyx-media` y pulsa **Reload**. Las claves (en el llavero) y la lista de
+trabajos (en el almacén de Rune) no están en la carpeta, así que se conservan.
+
+La referencia completa de herramientas y opciones está en inglés en [README.md](README.md).
+
+## Licencia
+
+[MIT](LICENSE). Nyx Media es un plugin independiente, sin relación con reAPI, CometAPI, OpenAI, Midjourney, Suno
+ni el proyecto OpenCode. Lo que generes se rige por los términos y precios de cada proveedor.
