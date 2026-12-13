@@ -8,7 +8,7 @@ that spends money. By default nothing is spent until the user presses **Generate
 returns, refusing the call unless it passes `confirmSpend: true`.
 
 **Platform:** Windows only (downloads use `curl.exe` and `nyx-fetch.exe`, deleting uses the Windows Recycle
-Bin), on the official OpenCode Rune app with JavaScript plugins (contract 1.15). Current version: **0.9.2**
+Bin), on the official OpenCode Rune app with JavaScript plugins (contract 1.15). Current version: **0.9.3**
 (see [CHANGELOG.md](CHANGELOG.md)).
 
 ## Installation
@@ -255,9 +255,10 @@ creates the draft), and no tool approves on the user's behalf — only the butto
 that began as a draft keeps its `draftId` after the provider's real job id replaces the draft id, so a result
 can always be traced back to the card in the chat.
 
-**Chat gallery.** A finished image job's card in the chat shows up to four images in a grid; each one loads on
-its own — its skeleton holds until that file has been read from disk — instead of the whole card waiting for
-every image.
+**Panel previews.** Cards show up to four images per job. Grid and list show the first image.
+When Rune cannot load a file directly, the Windows reader can shrink PNG and JPEG previews to
+640 pixels on the long edge. The enlarged preview uses that same image. Open the saved file
+from its folder for full resolution. Rune handles the chat gallery separately.
 
 - `node test/approval.test.js` covers the draft with nothing sent, the refusals before a draft exists,
   approval off, and Generate sending exactly one POST into a watching entry.

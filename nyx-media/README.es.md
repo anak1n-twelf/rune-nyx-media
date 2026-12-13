@@ -57,6 +57,11 @@ mover los archivos a la Papelera o quitar la tarjeta. Filtra por **This session*
 | --- | --- |
 | ![Cuadrícula](docs/images/panel-grid.jpg) | ![Lista](docs/images/panel-list.jpg) |
 
+La cuadrícula y la lista cargan la primera imagen de cada trabajo. Las tarjetas cargan hasta cuatro.
+Si Rune no puede leer un archivo directamente, el panel puede reducir la vista previa de PNG y JPEG
+a 640 píxeles en el lado mayor. Al ampliarla verás esa misma versión. Abre el archivo desde su carpeta
+para verlo a resolución completa. Rune gestiona por separado la galería del chat.
+
 ### Música con Suno
 
 ![Una canción de Suno en el panel](docs/images/music.png)

@@ -1089,5 +1089,44 @@ test("locales: the approval keys exist in en and es with the same values in the 
   }
 });
 
+test("50 jobs: only the selected session and displayed cells acquire images", () => {
+  const jobs = Array.from({ length: 50 }, (_, i) => ({
+    provider: "reapi", jobId: "j" + i, kind: "image", sessionId: i < 45 ? "other" : "here",
+    state: "completed", createdAt: NOW, finishedAt: NOW,
+    files: Array.from({ length: 6 }, (_, j) => i + "-" + j + ".png"),
+  }));
+  for (const view of ["grid", "list", "cards"]) {
+    const p = makePanel(jobs, { prefs: prefsStore({ view }).prefs });
+    let states = 0;
+    const released = [];
+    p.deps.images.State = () => { states++; return { status: "loaded", width: 200, height: 200 }; };
+    p.deps.images.Release = (id) => released.push(id);
+    renderIn(p, { width: 380, sessionId: "here" });
+    const expected = view === "cards" ? 20 : 5;
+    assert(p.loaded.size === expected && states === expected, view + " " + states);
+    assert([...p.loaded.keys()][0] === "49-0.png");
+    renderIn(p, { width: 380, sessionId: "here" });
+    assert(states === expected * 2, "read state again on the next render");
+    const removed = jobs.pop();
+    renderIn(p, { width: 380, sessionId: "here" });
+    assert(released.length === expected / 5);
+    jobs.push(removed);
+  }
+  const hidden = makePanel(jobs, { prefs: prefsStore({ kind: "music" }).prefs });
+  render(hidden);
+  assert(hidden.loaded.size === 0);
+  hidden.view.renderCodeBlock(null, { code: '{"provider":"reapi","jobId":"j1"}' });
+  assert(hidden.loaded.size === 0, "finished chat rows do not use previews");
+});
+
+test("a filtered running job starts no panel animation", () => {
+  let ticks = 0;
+  const p = makePanel([{ provider: "reapi", jobId: "j", state: "watching", sessionId: "other", kind: "image", createdAt: NOW }],
+    { ensureTicker: () => ticks++ });
+  renderIn(p, { sessionId: "here" });
+  assert(ticks === 0);
+  renderIn(p, { sessionId: "other" });
+  assert(ticks === 1);
+});
 console.log(`${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

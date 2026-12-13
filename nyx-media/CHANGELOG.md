@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.3
+
+- The panel filters jobs before loading images. Grid and list request one preview per matching job
+  and cards request up to four. Completed chat summaries skip image loading.
+- On Windows, the fallback reader batches up to six files per process with two processes at most.
+  It shrinks large PNG and JPEG previews to a 640 px long edge when this saves bytes, preserving PNG
+  transparency. Open the original from its folder for full resolution. The reader skips PNG and JPEG
+  files above 64 megapixels and retains the 12 MiB file limit.
+- The panel reuses image state within each render and releases cached images removed from history
+  when the host supports it.
+
 ## 0.9.2
 
 - **Nano Banana 3 on both providers:** `gemini-nano-banana-3` now builds on reAPI (wire ids

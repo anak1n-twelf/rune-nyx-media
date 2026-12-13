@@ -341,6 +341,33 @@ function create(deps) {
   // The host may refuse LoadLocal for a file the user did not pick. Then the plugin reads the file itself
   // (deps.requestImage, a task in init.js) and hands it over as a data: URL. path -> { status, id }.
   const fallbacks = new Map();
+  // A path can be consulted by the panel key, ui.each and the image node.
+  // Never carry State across renders: Rune tracks those reads as dependencies.
+  let frame = null;
+  function pruneImages(list) {
+    if (!localImages.size && !fallbacks.size) return;
+    const stale = new Set();
+    localImages.forEach((id, path) => stale.add(path));
+    fallbacks.forEach((entry, path) => stale.add(path));
+    for (let i = list.length - 1; i >= 0 && stale.size; i--) {
+      for (const path of list[i].files || []) stale.delete(path);
+    }
+    function drop(cache, path, id) {
+      cache.delete(path);
+      if (id != null && images && typeof images.Release === "function") {
+        try {
+          images.Release(id);
+        } catch (err) {
+          // The host may already have evicted it.
+        }
+      }
+    }
+    stale.forEach((path) => {
+      drop(localImages, path, localImages.get(path));
+      const entry = fallbacks.get(path);
+      if (entry) drop(fallbacks, path, entry.id);
+    });
+  }
   function refresh() {
     if (typeof deps.refresh === "function") {
       deps.refresh();
@@ -348,6 +375,11 @@ function create(deps) {
   }
   // { id, state } to draw, { pending: true } while the fallback reads the file, or null when it cannot be shown.
   function imageFor(path) {
+    if (!frame) return resolveImage(path);
+    if (!frame.has(path)) frame.set(path, resolveImage(path));
+    return frame.get(path);
+  }
+  function resolveImage(path) {
     const direct = localImage(path);
     const directState = imageState(direct);
     if (direct !== null && direct !== undefined && directState.status !== "failed") {
@@ -361,7 +393,11 @@ function create(deps) {
       entry = { status: "pending", id: null };
       fallbacks.set(path, entry);
       try {
-        deps.requestImage(path, (dataUrl) => {
+        deps.requestImage(path, (dataUrl, moreInBatch) => {
+          if (fallbacks.get(path) !== entry) {
+            if (!moreInBatch) refresh();
+            return;
+          }
           if (typeof dataUrl === "string" && dataUrl.startsWith("data:")) {
             try {
               entry.id = images.Load(dataUrl);
@@ -372,7 +408,7 @@ function create(deps) {
           } else {
             entry.status = "failed";
           }
-          refresh();
+          if (!moreInBatch) refresh();
         });
       } catch (err) {
         entry.status = "failed";
@@ -1601,12 +1637,18 @@ function create(deps) {
     ]);
   }
 
-  function build(list, width, sessionId, choice) {
+  function selectJobs(list, sessionId, choice) {
     const prefs = choice || readPrefs();
     const scope = scopeOf(prefs, sessionId);
     const scoped = list.filter((job) => inScope(job, scope, sessionId));
-    const counts = kindCounts(scoped);
+
     const jobs = (prefs.kind === "all" ? scoped : scoped.filter((job) => kindOf(job) === prefs.kind)).slice().reverse();
+    return { prefs, scope, scoped, jobs };
+  }
+
+  function build(list, width, sessionId, choice, selected) {
+    const { prefs, scope, scoped, jobs } = selected || selectJobs(list, sessionId, choice);
+    const counts = kindCounts(scoped);
     let body;
     if (list.length === 0) {
       body = emptyState();
@@ -1624,17 +1666,18 @@ function create(deps) {
     return ui.col({ w: "full", h: "full", fill: "bg-base" }, [header(scoped, prefs, scope, counts, sessionId), body]);
   }
 
-  function imageKey(job) {
+  function imageKey(job, limit) {
     if (job.state !== "completed" || kindOf(job) !== "image") {
       return "";
     }
-    return (job.files || [])
-      .filter((f) => IMAGE_EXT.test(baseName(f)))
-      .map((f) => {
-        const got = imageFor(f);
-        return got ? (got.pending ? "p" : got.state.status) : "x";
-      })
-      .join(",");
+    const states = [];
+    for (const path of job.files || []) {
+      if (!IMAGE_EXT.test(baseName(path))) continue;
+      const got = imageFor(path);
+      states.push(got ? (got.pending ? "p" : got.state.status) : "x");
+      if (states.length === (limit || 4)) break;
+    }
+    return states.join(",");
   }
 
   // A card is rebuilt when its job changes, its image lands, or (while it runs) the clock moves. The jobId is
@@ -1666,16 +1709,29 @@ function create(deps) {
   }
 
   function render(view, props) {
-    const list = deps.watcher ? deps.watcher.list() : [];
-    const running = list.some((job) => job.state === "watching");
-    if (running && typeof deps.ensureTicker === "function") {
-      deps.ensureTicker();
+    frame = new Map();
+    try {
+      return renderPanel(view, props);
+    } finally {
+      frame = null;
     }
+  }
+
+  function renderPanel(view, props) {
+    const list = deps.watcher ? deps.watcher.list() : [];
+    pruneImages(list);
     const width = Math.floor((props && props.width) || 360);
     // The routed session the side region shows: the scope chip reads it, and a job keeps the one it came from.
     const sessionId = props && typeof props.sessionId === "string" ? props.sessionId : "";
-    const images = list.map(imageKey).join(";");
     const choice = readPrefs();
+    const selected = selectJobs(list, sessionId, choice);
+    const running = selected.jobs.some((job) => job.state === "watching");
+    if (running && typeof deps.ensureTicker === "function") {
+      deps.ensureTicker();
+    }
+    // Computing the key starts image reads. Only touch files this view can draw, newest first.
+    const limit = choice.view === "cards" ? 4 : 1;
+    const images = selected.jobs.map((job) => imageKey(job, limit)).join(";");
     const version = [
       deps.changed ? deps.changed.Version() : 0,
       running && deps.clock ? deps.clock.Version() : 0,
@@ -1686,9 +1742,9 @@ function create(deps) {
       sessionId,
     ].join("|");
     if (view && typeof view.Memo === "function") {
-      return view.Memo("nyx-panel", version, () => build(list, width, sessionId, choice));
+      return view.Memo("nyx-panel", version, () => build(list, width, sessionId, choice, selected));
     }
-    return build(list, width, sessionId, choice);
+    return build(list, width, sessionId, choice, selected);
   }
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -1770,7 +1826,6 @@ function create(deps) {
       job ? job.draftId || "" : "",
       job ? job.finishedAt || 0 : 0,
       job ? (job.files || []).length : 0,
-      job ? imageKey(job) : "",
       themeKey(),
     ].join("|");
     const build = () => {

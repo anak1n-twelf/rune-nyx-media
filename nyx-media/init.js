@@ -48,6 +48,7 @@ const balance = require("./lib/balance");
 const settingsPage = require("./lib/settings");
 const watch = require("./lib/watch");
 const panel = require("./lib/panel");
+const previews = require("./lib/previews");
 const ui = require("@opencode/ui");
 
 // The tool-call budget the host allows is 30 to 45 s (measured); everything in one call stays under this.
@@ -534,41 +535,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
-  // Reads a saved image as a data: URL, for a host that refuses Images.LoadLocal on a file the user did not pick.
-  // The path goes in an environment variable, never into the command text. Images above 12 MB are not read.
-  const IMAGE_MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif" };
-  function requestImage(path, done) {
-    const ext = String(path).split(".").pop().toLowerCase();
-    const mime = IMAGE_MIME[ext];
-    if (!taskApi || !processService || typeof processService.RunAsync !== "function" || !mime) {
-      done(null);
-      return;
-    }
-    taskApi.spawn(async () => {
-      let result = null;
-      try {
-        const output = await processService.RunAsync({
-          program: "powershell.exe",
-          args: [
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "$f = Get-Item -LiteralPath $env:NYX_IMAGE; if ($f.Length -le 12MB) { [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName)) }",
-          ],
-          env: { NYX_IMAGE: String(path) },
-          timeout: 30,
-        });
-        // Base64 only, and its length is always a multiple of 4: any other output is a truncated image.
-        const text = String((output && output.stdout) || "").replace(/\s+/g, "");
-        if (/^[A-Za-z0-9+/]+=*$/.test(text) && text.length > 16 && text.length % 4 === 0) {
-          result = "data:" + mime + ";base64," + text;
-        }
-      } catch (err) {
-        result = null;
-      }
-      done(result);
-    });
-  }
+  const requestImage = previews.create(taskApi, processService, () => disposed);
 
   // Deletes a job's saved files by moving them to the Recycle Bin, never erasing them. Each path must sit inside
   // the download folder: one path outside it refuses the whole request. The paths travel in an environment

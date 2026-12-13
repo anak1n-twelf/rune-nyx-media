@@ -73,6 +73,9 @@ views, remembered between restarts:
 | --- | --- |
 | ![Grid view](nyx-media/docs/images/panel-grid.jpg) | ![List view](nyx-media/docs/images/panel-list.jpg) |
 
+Grid and list load one preview per matching job. Cards load up to four. If Rune cannot load an image
+directly, the panel may use a smaller preview even when enlarged. Open the saved file for full resolution.
+
 ### Music with Suno
 
 ![A Suno song in the panel](nyx-media/docs/images/music.png)
@@ -202,6 +205,7 @@ plugin store, outside the folder, so both survive an update.
 | `nyx-media/lib/watch.js` | Background watcher: drafts, approval, polling, retries and saving |
 | `nyx-media/lib/download.js` | Downloads to the generations folder with `curl.exe` or `nyx-fetch` |
 | `nyx-media/lib/panel.js` | The side panel: cards, grid, list, filters and the approval card |
+| `nyx-media/lib/previews.js` | Batched Windows image previews |
 | `nyx-media/lib/settings.js` | Settings › Nyx Media |
 | `nyx-media/tools/nyx-fetch/` | The optional Rust ECH downloader and its installer |
 | `nyx-media/test/` | Node tests for every module (`node test/<name>.test.js`) |

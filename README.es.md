@@ -74,6 +74,10 @@ se recuerdan entre reinicios:
 | --- | --- |
 | ![Vista de cuadrícula](nyx-media/docs/images/panel-grid.jpg) | ![Vista de lista](nyx-media/docs/images/panel-list.jpg) |
 
+La cuadrícula y la lista cargan una imagen por trabajo filtrado. Las tarjetas cargan hasta cuatro.
+Si Rune no puede leer la imagen directamente, el panel puede mostrar una versión reducida incluso al
+ampliarla. Abre el archivo guardado para verlo a resolución completa.
+
 ### Música con Suno
 
 ![Una canción de Suno en el panel](nyx-media/docs/images/music.png)
@@ -207,6 +211,7 @@ de trabajos en el almacén de plugins de Rune, fuera de la carpeta, así que amb
 | `nyx-media/lib/watch.js` | Vigilancia en segundo plano: borradores, aprobación, consultas, reintentos y guardado |
 | `nyx-media/lib/download.js` | Descargas a la carpeta de generaciones con `curl.exe` o `nyx-fetch` |
 | `nyx-media/lib/panel.js` | El panel lateral: tarjetas, cuadrícula, lista, filtros y la tarjeta de aprobación |
+| `nyx-media/lib/previews.js` | Vistas previas por lotes en Windows |
 | `nyx-media/lib/settings.js` | Ajustes › Nyx Media |
 | `nyx-media/tools/nyx-fetch/` | El descargador ECH opcional en Rust y su instalador |
 | `nyx-media/test/` | Tests de Node para cada módulo (`node test/<nombre>.test.js`) |
