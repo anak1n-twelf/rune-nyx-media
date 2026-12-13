@@ -45,6 +45,32 @@ for ($i = 0; $i -lt [int]$env:NYX_COUNT; $i++) {
 }
 `;
 
+// PowerShell must not receive this script via -Command: powershell.exe re-parses its own
+// command line, and embedded double quotes truncate the script there. -EncodedCommand
+// (UTF-16LE base64) carries no quotes at all, so no quoting layer can mangle it.
+function encodedCommand(script) {
+  const bytes = new Array(script.length * 2);
+  for (let i = 0; i < script.length; i++) {
+    const code = script.charCodeAt(i);
+    bytes[i * 2] = code & 255;
+    bytes[i * 2 + 1] = (code >> 8) & 255;
+  }
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i];
+    const hasB = i + 1 < bytes.length;
+    const hasC = i + 2 < bytes.length;
+    const b = hasB ? bytes[i + 1] : 0;
+    const c = hasC ? bytes[i + 2] : 0;
+    out += alphabet[a >> 2] + alphabet[((a & 3) << 4) | (b >> 4)];
+    out += hasB ? alphabet[((b & 15) << 2) | (c >> 6)] : "=";
+    out += hasC ? alphabet[c & 63] : "=";
+  }
+  return out;
+}
+const SCRIPT_ENCODED = encodedCommand(SCRIPT);
+
 function create(tasks, service, disposed) {
   const queue = [];
   let workers = 0;
@@ -61,7 +87,7 @@ function create(tasks, service, disposed) {
           batch.forEach((item, index) => { env["NYX_IMAGE_" + index] = item.path; });
           const output = await service.RunAsync({
             program: "powershell.exe",
-            args: ["-NoProfile", "-NonInteractive", "-Command", SCRIPT],
+            args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", SCRIPT_ENCODED],
             env,
             timeout: 30,
           });

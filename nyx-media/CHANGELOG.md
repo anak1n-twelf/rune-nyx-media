@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.4
+
+- **Preview reader quoting:** the Windows batched reader now passes its PowerShell script with
+  `-EncodedCommand` (UTF-16LE base64) instead of `-Command`: the host re-parses the command
+  line, and the script's embedded double quotes truncated it there, so previews came back unreadable.
+- **Panel previews retry:** a preview that fails to load, or that the host cannot decode, is retried
+  up to three times after a 15 s pause instead of staying failed until the app is restarted.
+
 ## 0.9.3
 
 - The panel filters jobs before loading images. Grid and list request one preview per matching job

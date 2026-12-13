@@ -341,6 +341,10 @@ function create(deps) {
   // The host may refuse LoadLocal for a file the user did not pick. Then the plugin reads the file itself
   // (deps.requestImage, a task in init.js) and hands it over as a data: URL. path -> { status, id }.
   const fallbacks = new Map();
+  // A failed preview is retried a few times after a pause, instead of staying failed
+  // until the panel is recreated (which is what a restart used to be needed for).
+  const IMAGE_MAX_ATTEMPTS = 3;
+  const IMAGE_RETRY_MS = 15000;
   // A path can be consulted by the panel key, ui.each and the image node.
   // Never carry State across renders: Rune tracks those reads as dependencies.
   let frame = null;
@@ -390,38 +394,52 @@ function create(deps) {
     }
     let entry = fallbacks.get(path);
     if (!entry) {
-      entry = { status: "pending", id: null };
-      fallbacks.set(path, entry);
-      try {
-        deps.requestImage(path, (dataUrl, moreInBatch) => {
-          if (fallbacks.get(path) !== entry) {
-            if (!moreInBatch) refresh();
-            return;
-          }
-          if (typeof dataUrl === "string" && dataUrl.startsWith("data:")) {
-            try {
-              entry.id = images.Load(dataUrl);
-              entry.status = "done";
-            } catch (err) {
-              entry.status = "failed";
-            }
-          } else {
-            entry.status = "failed";
-          }
-          if (!moreInBatch) refresh();
-        });
-      } catch (err) {
-        entry.status = "failed";
-      }
+      entry = startFallback(path, 1);
     }
     if (entry.status === "pending") {
       return { pending: true };
     }
     if (entry.status === "done") {
       const state = imageState(entry.id);
-      return state.status === "failed" ? null : { id: entry.id, state: state };
+      if (state.status !== "failed") {
+        return { id: entry.id, state: state };
+      }
+    }
+    // Failed outright, or the host could not decode what it was handed: retry a few
+    // times after a pause instead of caching the failure for the panel's whole life.
+    if (entry.attempts < IMAGE_MAX_ATTEMPTS && now() - (entry.settledAt || 0) >= IMAGE_RETRY_MS) {
+      startFallback(path, entry.attempts + 1);
+      return { pending: true };
     }
     return null;
+  }
+  function startFallback(path, attempts) {
+    const entry = { status: "pending", id: null, attempts: attempts, settledAt: 0 };
+    fallbacks.set(path, entry);
+    try {
+      deps.requestImage(path, (dataUrl, moreInBatch) => {
+        if (fallbacks.get(path) !== entry) {
+          if (!moreInBatch) refresh();
+          return;
+        }
+        if (typeof dataUrl === "string" && dataUrl.startsWith("data:")) {
+          try {
+            entry.id = images.Load(dataUrl);
+            entry.status = "done";
+          } catch (err) {
+            entry.status = "failed";
+          }
+        } else {
+          entry.status = "failed";
+        }
+        entry.settledAt = now();
+        if (!moreInBatch) refresh();
+      });
+    } catch (err) {
+      entry.status = "failed";
+      entry.settledAt = now();
+    }
+    return entry;
   }
   function imageState(id) {
     if (!images || id === null || id === undefined || typeof images.State !== "function") {
