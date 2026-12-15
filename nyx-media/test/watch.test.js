@@ -327,6 +327,253 @@ function harness(options) {
     assert.strictEqual(changes, 1, "one change fired for the one write");
   });
 
+  await test("stopWatching: stops a watched job locally, honestly, and the loop polls no more", async () => {
+    const h = harness({ poll: () => ({ status: "processing" }) });
+    h.watcher.track({ provider: "reapi", jobId: "task_stop", kind: "image", model: "m1", prompt: "a cat", options: { size: "1024x1024" } });
+    assert.strictEqual(h.watcher.cancel("reapi", "task_stop"), false, "cancel() is the pre-spend draft cancel and does not stop a watched job");
+    assert.strictEqual(h.stored()[0].state, "watching");
+    assert.strictEqual(h.watcher.stopWatching("reapi", "task_stop"), true);
+    const stopped = h.stored()[0];
+    assert.strictEqual(stopped.state, "stopped");
+    assert.strictEqual(stopped.watchStopped, true);
+    assert.strictEqual(stopped.providerCancel, "not-requested", "no provider cancellation is claimed");
+    assert.ok(/not cancelled/.test(stopped.stopNote), stopped.stopNote);
+    assert.deepStrictEqual(stopped.retryRequest, { kind: "image", model: "m1", prompt: "a cat", options: { size: "1024x1024" } });
+    assert.strictEqual(h.watcher.stopWatching("reapi", "task_stop"), false, "already stopped");
+    assert.strictEqual(h.watcher.stopWatching("cometapi", "task_stop"), false, "wrong provider");
+    await h.settle();
+    assert.deepStrictEqual(h.state.polls, [], "the loop never polls a stopped job");
+    assert.deepStrictEqual(h.state.notified, [], "a user-requested local stop sends no notification");
+    assert.strictEqual(h.watcher.watchingCount(), 0);
+    assert.strictEqual(h.watcher.cancel("reapi", "task_stop"), false, "and cancel() still does not apply");
+  });
+
+  await test("stopWatching: refused outside watching (approval draft, finished, unknown), and a stop racing a poll is not overwritten", async () => {
+    const draftHarness = harness({});
+    const draftJob = draftHarness.watcher.draft({ provider: "reapi", kind: "image", model: "m1", prompt: "a cat" });
+    assert.strictEqual(draftHarness.watcher.stopWatching("reapi", draftJob.draftId), false, "a draft is cancelled with cancel(), not stopped");
+    assert.strictEqual(draftHarness.stored()[0].state, "approval");
+    const done = harness({
+      initial: [{ provider: "reapi", jobId: "done1", kind: "image", state: "completed", createdAt: 1, finishedAt: 2 }],
+      poll: () => ({ status: "processing" }),
+    });
+    assert.strictEqual(done.watcher.stopWatching("reapi", "done1"), false);
+    assert.strictEqual(done.watcher.stopWatching("reapi", "missing"), false);
+    // The user stops watching while a poll GET is in flight; its completed answer must not resurrect the job.
+    let racer;
+    const race = harness({
+      poll: () => {
+        racer.watcher.stopWatching("reapi", "race1");
+        return { status: "completed", artifacts: [CDN] };
+      },
+    });
+    racer = race;
+    race.watcher.track({ provider: "reapi", jobId: "race1", kind: "image" });
+    await race.settle();
+    assert.strictEqual(race.stored()[0].state, "stopped", "the in-flight answer did not overwrite the local stop");
+    assert.deepStrictEqual(race.state.finished, [], "nothing was saved after the stop");
+    assert.deepStrictEqual(race.state.notified, []);
+  });
+
+  await test("provider cancel: no verified endpoint exists, so none is offered for any provider", () => {
+    for (const provider of ["reapi", "cometapi", "openai", "whatever"]) {
+      assert.strictEqual(watch.hasVerifiedProviderCancel(provider), false, provider);
+    }
+  });
+
+  await test("sanitizeRequest: bounds sizes and depth, drops credential-shaped keys and Bearer strings", () => {
+    const snap = watch.sanitizeRequest({
+      kind: "image",
+      model: "m1",
+      prompt: "p".repeat(5000),
+      options: {
+        size: "1024x1024",
+        apiKey: "TEST-SECRET-123",
+        nested: { token: "TEST-SECRET-123", quality: "high", note: "Bearer abc.def" },
+        list: Array.from({ length: 25 }, () => "x"),
+        long: "y".repeat(600),
+        longUrl: "https://cdn.example.com/" + "a".repeat(600) + ".png",
+        deep: { a: { b: { c: { d: "too deep" } } } },
+        bad: Infinity,
+        fn: () => "no",
+      },
+    });
+    assert.strictEqual(snap.prompt.length, watch.RETRY_PROMPT_MAX);
+    assert.deepStrictEqual(snap.options.size, "1024x1024");
+    assert.ok(!JSON.stringify(snap).includes("TEST-SECRET-123"), "no secret survives sanitising");
+    assert.ok(!JSON.stringify(snap).includes("Bearer"), "no Bearer string survives");
+    assert.deepStrictEqual(snap.options.nested, { quality: "high" });
+    assert.strictEqual(snap.options.list.length, 16);
+    assert.strictEqual(snap.options.long.length, 500);
+    assert.strictEqual(snap.options.longUrl.length, 628, "a long reference URL is kept whole, not truncated mid-token");
+    assert.ok(snap.options.longUrl.endsWith(".png"), "the URL tail survives sanitising");
+    assert.ok(!JSON.stringify(snap.options.deep).includes("too deep"), "beyond the depth cap is dropped");
+    assert.strictEqual(snap.options.bad, undefined);
+    assert.strictEqual(snap.options.fn, undefined);
+    assert.strictEqual(watch.sanitizeRequest({ kind: "audio", model: "m", prompt: "x" }), null);
+    assert.strictEqual(watch.sanitizeRequest({ kind: "image", model: " ", prompt: "x" }), null);
+    assert.strictEqual(watch.sanitizeRequest({ kind: "image", model: "m", prompt: "  " }), null);
+    assert.strictEqual(watch.sanitizeRequest(null), null);
+  });
+
+  await test("retry: a failed tracked job keeps a sanitised snapshot and retry creates a NEW approval draft, spending nothing", async () => {
+    const h = harness({ poll: () => ({ status: "failed", note: "blocked" }) });
+    h.watcher.track({
+      provider: "reapi", jobId: "task_fail", kind: "image", model: "m1", prompt: "a cat",
+      options: { size: "1024x1024", apiKey: "TEST-SECRET-123" }, sessionId: "ses_1",
+    });
+    await h.settle();
+    const failedJob = h.stored()[0];
+    assert.strictEqual(failedJob.state, "failed");
+    assert.deepStrictEqual(failedJob.retryRequest, { kind: "image", model: "m1", prompt: "a cat", options: { size: "1024x1024" } });
+    assert.ok(!JSON.stringify(h.stored()).includes("TEST-SECRET-123"));
+    assert.strictEqual(h.watcher.canRetry(failedJob), true);
+    const pollsBefore = h.state.polls.length;
+    const fresh = h.watcher.retry("reapi", "task_fail");
+    assert.ok(fresh);
+    assert.strictEqual(fresh.state, "approval", "retry lands in approval, never in a sent POST");
+    assert.notStrictEqual(fresh.draftId, "task_fail");
+    assert.strictEqual(fresh.retryOf, "task_fail");
+    assert.strictEqual(fresh.sessionId, "ses_1");
+    assert.deepStrictEqual(fresh.request, { kind: "image", model: "m1", prompt: "a cat", options: { size: "1024x1024" } });
+    assert.strictEqual(h.state.polls.length, pollsBefore, "retry made no provider call");
+    assert.strictEqual(h.stored().find((j) => j.jobId === "task_fail").state, "failed", "the original entry is untouched");
+    assert.strictEqual(h.watcher.watchingCount(), 0);
+    let sends = 0;
+    const approved = await h.watcher.approve("reapi", fresh.draftId, async () => { sends += 1; return { jobId: "task_new" }; });
+    assert.strictEqual(sends, 1, "only the explicit approval of the new draft sends");
+    assert.strictEqual(approved.jobId, "task_new");
+    await h.settle();
+  });
+
+  await test("retry: refused while watching, in approval, sending, completed, cancelled, or without a snapshot", async () => {
+    const h = harness({ poll: () => ({ status: "processing" }) });
+    h.watcher.track({ provider: "reapi", jobId: "live1", kind: "image", model: "m1", prompt: "x", options: {} });
+    assert.strictEqual(h.watcher.retry("reapi", "live1"), null, "watching");
+    const draftJob = h.watcher.draft({ provider: "reapi", kind: "image", model: "m1", prompt: "x" });
+    assert.strictEqual(h.watcher.retry("reapi", draftJob.draftId), null, "approval");
+    assert.strictEqual(h.watcher.retry("reapi", "missing"), null);
+    await h.settle();
+    const seeded = harness({
+      initial: [
+        { provider: "reapi", jobId: "send1", draftId: "send1", model: "m", kind: "image", state: "sending", createdAt: 1, request: { kind: "image", model: "m", prompt: "x", options: {} } },
+        { provider: "reapi", jobId: "done1", model: "m", kind: "image", state: "completed", createdAt: 1, finishedAt: 2, retryRequest: { kind: "image", model: "m", prompt: "x", options: {} } },
+        { provider: "reapi", jobId: "canc1", draftId: "canc1", model: "m", kind: "image", state: "cancelled", createdAt: 1, finishedAt: 2, retryRequest: { kind: "image", model: "m", prompt: "x", options: {} } },
+        { provider: "reapi", jobId: "bare1", model: "m", kind: "image", state: "failed", createdAt: 1, finishedAt: 2 },
+      ],
+      poll: () => ({ status: "processing" }),
+    });
+    for (const id of ["send1", "done1", "canc1", "bare1"]) {
+      assert.strictEqual(seeded.watcher.retry("reapi", id), null, id);
+      assert.strictEqual(seeded.watcher.canRetry(seeded.stored().find((j) => j.jobId === id)), false, id);
+    }
+    assert.strictEqual(seeded.stored().length, 4, "no draft was created by a refused retry");
+  });
+
+  await test("retry: a timed-out tracked job keeps its snapshot for a new draft", async () => {
+    const h = harness({ poll: () => ({ status: "processing" }) });
+    h.watcher.track({ provider: "reapi", jobId: "slow1", kind: "image", model: "m1", prompt: "a slow cat", options: { size: "512x512" } });
+    await h.settle();
+    assert.strictEqual(h.stored()[0].state, "timeout");
+    assert.deepStrictEqual(h.stored()[0].retryRequest, { kind: "image", model: "m1", prompt: "a slow cat", options: { size: "512x512" } });
+    const fresh = h.watcher.retry("reapi", "slow1");
+    assert.ok(fresh);
+    assert.strictEqual(fresh.state, "approval");
+    assert.strictEqual(fresh.retryOf, "slow1");
+  });
+
+  await test("recheck: a timed-out job that completed settles completed, saves files and notifies; the snapshot goes", async () => {
+    const h = harness({
+      initial: [{ provider: "reapi", jobId: "late1", model: "m1", kind: "image", state: "timeout", createdAt: 1, finishedAt: 2, error: "still not finished", retryRequest: { kind: "image", model: "m1", prompt: "x", options: {} } }],
+      poll: () => ({ status: "completed", artifacts: [CDN], credits: 12 }),
+    });
+    const out = await h.watcher.recheck("reapi", "late1");
+    assert.strictEqual(out.state, "completed");
+    assert.deepStrictEqual(h.state.polls, ["late1"], "exactly one GET");
+    assert.deepStrictEqual(h.state.finished, ["late1"]);
+    assert.deepStrictEqual(h.state.notified, ["completed"]);
+    const stored = h.stored()[0];
+    assert.strictEqual(stored.credits, 12);
+    assert.strictEqual(stored.retryRequest, undefined, "a completed job keeps no retry snapshot");
+    assert.strictEqual(typeof stored.recheckedAt, "number");
+    assert.strictEqual(h.watcher.retry("reapi", "late1"), null, "completed is not retryable");
+    const again = await h.watcher.recheck("reapi", "late1");
+    assert.strictEqual(again, null, "completed is not recheckable");
+    assert.strictEqual(h.state.polls.length, 1);
+  });
+
+  await test("recheck: still running leaves the state untouched, a poll error is stored not thrown, and concurrency is refused", async () => {
+    const stopped = harness({
+      initial: [{ provider: "reapi", jobId: "stop1", model: "m1", kind: "image", state: "stopped", createdAt: 1, finishedAt: 2, watchStopped: true, providerCancel: "not-requested", retryRequest: { kind: "image", model: "m1", prompt: "x", options: {} } }],
+      poll: () => ({ status: "processing" }),
+    });
+    const out = await stopped.watcher.recheck("reapi", "stop1");
+    assert.strictEqual(out.state, "stopped", "still running at the provider: the local stop stands");
+    assert.strictEqual(out.lastStatus, "processing");
+    assert.strictEqual(typeof out.recheckedAt, "number");
+    assert.deepStrictEqual(stopped.state.finished, []);
+    assert.deepStrictEqual(stopped.state.notified, []);
+    const broken = harness({
+      initial: [{ provider: "reapi", jobId: "err1", model: "m1", kind: "image", state: "error", createdAt: 1, finishedAt: 2, retryRequest: { kind: "image", model: "m1", prompt: "x", options: {} } }],
+      poll: () => { throw new Error("no answer from reapi: timeout"); },
+    });
+    const failedLook = await broken.watcher.recheck("reapi", "err1");
+    assert.strictEqual(failedLook.state, "error");
+    assert.ok(/timeout/.test(failedLook.recheckError), failedLook.recheckError);
+    let release;
+    const slow = harness({
+      initial: [{ provider: "reapi", jobId: "slow1", model: "m1", kind: "image", state: "timeout", createdAt: 1, finishedAt: 2, retryRequest: { kind: "image", model: "m1", prompt: "x", options: {} } }],
+      poll: () => new Promise((resolve) => { release = () => resolve({ status: "processing" }); }),
+    });
+    const first = slow.watcher.recheck("reapi", "slow1");
+    const second = await slow.watcher.recheck("reapi", "slow1");
+    assert.strictEqual(second, null, "a second concurrent recheck is refused");
+    release();
+    assert.strictEqual((await first).state, "timeout");
+    assert.strictEqual(slow.state.polls.length, 1);
+  });
+
+  await test("recheck: refused outside timeout/error/stopped, and refused for a draft id that never became a provider job", async () => {
+    const h = harness({
+      initial: [
+        { provider: "reapi", jobId: "watch1", model: "m", kind: "image", state: "watching", createdAt: 1 },
+        { provider: "reapi", jobId: "appr1", draftId: "appr1", model: "m", kind: "image", state: "approval", createdAt: 1, request: { kind: "image", model: "m", prompt: "x", options: {} } },
+        { provider: "reapi", jobId: "fail1", model: "m", kind: "image", state: "failed", createdAt: 1, finishedAt: 2 },
+        { provider: "reapi", jobId: "sendfail", draftId: "sendfail", model: "m", kind: "image", state: "failed", createdAt: 1, finishedAt: 2, retryRequest: { kind: "image", model: "m", prompt: "x", options: {} } },
+        { provider: "reapi", jobId: "canc1", draftId: "canc1", model: "m", kind: "image", state: "cancelled", createdAt: 1, finishedAt: 2 },
+      ],
+      poll: () => ({ status: "completed", artifacts: [] }),
+    });
+    for (const id of ["watch1", "appr1", "fail1", "sendfail", "canc1", "missing"]) {
+      assert.strictEqual(await h.watcher.recheck("reapi", id), null, id);
+    }
+    assert.deepStrictEqual(h.state.polls, [], "a refused recheck spends no GET");
+    assert.strictEqual(h.watcher.canRecheck(h.stored().find((j) => j.jobId === "canc1")), false);
+  });
+
+  await test("toggleFavorite: flips and persists in the store, finds by draftId, and favorites survive the trim", async () => {
+    const initial = [];
+    for (let i = 0; i < watch.HISTORY_MAX + 1; i++) {
+      initial.push({ provider: "reapi", jobId: "old" + i, kind: "image", model: "m", state: "completed", createdAt: i, finishedAt: i + 1 });
+    }
+    const h = harness({ initial: initial, poll: () => ({ status: "processing" }) });
+    assert.strictEqual(h.watcher.isFavorite("reapi", "old0"), false);
+    const marked = h.watcher.toggleFavorite("reapi", "old0");
+    assert.strictEqual(marked.favorite, true);
+    assert.strictEqual(h.stored().find((j) => j.jobId === "old0").favorite, true, "the flag is in the store, not only in memory");
+    assert.strictEqual(h.watcher.isFavorite("reapi", "old0"), true);
+    const unmarked = h.watcher.toggleFavorite("reapi", "old0");
+    assert.strictEqual(unmarked.favorite, false);
+    h.watcher.toggleFavorite("reapi", "old0");
+    assert.strictEqual(h.watcher.toggleFavorite("reapi", "missing"), null);
+    // A new draft pushes the list past the cap; the favorite oldest entry is kept, the next finished go.
+    h.watcher.draft({ provider: "reapi", kind: "image", model: "m", prompt: "new", options: {} });
+    const ids = h.stored().map((j) => j.jobId);
+    assert.ok(ids.includes("old0"), "a favorite is never trimmed away");
+    assert.strictEqual(ids.length, watch.HISTORY_MAX);
+    assert.strictEqual(h.watcher.isFavorite("reapi", "old0"), true, "still favorite after the trim");
+  });
+
   // ------------------------------------------------------------------ init.js wiring
   const ui = new Proxy({}, { get: (t, type) => (props, children) => ({ type, props: props || {}, children: children || [] }) });
   const load = Module._load;
@@ -594,6 +841,24 @@ function harness(options) {
       });
       assert.strictEqual(created.watching, undefined);
       await assert.rejects(() => h.tools.nyx_media_pending.call({}), /not available in this host/);
+    } finally {
+      global.task = saved;
+    }
+  });
+
+  await test("no host task + approval on: generate refuses and sends nothing, confirmSpend is not user approval", async () => {
+    const saved = global.task;
+    delete global.task;
+    try {
+      const h = host({ approval: "on", pollAnswer: () => ({ ok: true, status: 200, text: completed }) });
+      await assert.rejects(
+        () =>
+          h.tools.nyx_media_generate.call({
+            provider: "reapi", kind: "image", model: "gpt-image-2.6-flare", prompt: "x", confirmSpend: true,
+          }),
+        /nothing was sent/,
+      );
+      assert.strictEqual(h.http.calls.filter((c) => c.method === "POST").length, 0, "no POST left the plugin");
     } finally {
       global.task = saved;
     }

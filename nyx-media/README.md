@@ -8,7 +8,7 @@ that spends money. By default nothing is spent until the user presses **Generate
 returns, refusing the call unless it passes `confirmSpend: true`.
 
 **Platform:** Windows only (downloads use `curl.exe` and `nyx-fetch.exe`, deleting uses the Windows Recycle
-Bin), on the official OpenCode Rune app with JavaScript plugins (contract 1.15). Current version: **0.9.3**
+Bin), on the official OpenCode Rune app with JavaScript plugins (contract 1.15). Current version: **0.10.0**
 (see [CHANGELOG.md](CHANGELOG.md)).
 
 ## Installation
@@ -130,6 +130,10 @@ prompt, the refused V5, the caps, the sounds model, the two providers without mu
 `node test/generate.test.js` — the generation path against the local mock: the spend guard (missing, false,
 string), an unknown model, one POST with the Authorization header, a 500 not retried, a create without an id,
 one status GET and the status map, the refused `../x` jobId, and no key in any result or error.
+`node test/actions.test.js` — gallery wiring: reference insertion and clipboard fallback, the edit dialog
+creating an approval draft with nothing sent, the 16-reference limit, and the commands/pill/menu entries.
+`node test/catalog.test.js` — `lib/catalog.js` and `lib/presets.js` against every builder: control lists,
+reference limits, and every available preset building for every representative image model.
 None of them needs an npm install, a real key or a provider. `NYX_BASE_REAPI`, `NYX_BASE_COMETAPI` and
 `NYX_BASE_OPENAI` exist only so the test can point the wrapper at the mock: only an `http://127.0.0.1`,
 `localhost` or `[::1]` URL is accepted, so they can never send a key to another host.
@@ -264,3 +268,49 @@ from its folder for full resolution. Rune handles the chat gallery separately.
   approval off, and Generate sending exactly one POST into a watching entry.
 - UNVERIFIED in Rune: how the approval card and its buttons render in the chat, and that a press reaches the
   plugin's approve and cancel callbacks.
+## Gallery actions, presets and honest retry (0.10.0)
+
+- **Select images to reuse them.** A completed image whose job carries a public HTTPS artifact URL can be
+  selected (the check toggle on the card, the check box on a grid tile). The selection bar offers
+  **Use as reference** and **Edit**, plus **Clear selection**. An image saved only to disk, with no public
+  URL, shows why it cannot be selected instead of offering it.
+- **Use as reference** inserts the public URLs into the active composer through the host's Composer service
+  when it offers one; otherwise it copies the URLs to the clipboard with a toast. Either way nothing is
+  generated and nothing is charged. A selection above 16 images is refused with the limit, because no
+  builder accepts more than 16 references in one generation.
+- **Edit** opens a dialog (prompt, provider, model and shape preset) over the selected images and creates
+  an **approval draft** with `image_urls` — never a direct POST. The same **Generate** button on the card
+  is what sends it, exactly as for an agent-made draft. With no Dialog service the dialog explains itself
+  instead of pretending.
+- **Detail view.** **Details** opens an in-panel detail (large preview, full prompt, provider/model, dates,
+  size and path) with Open, Show in folder, Copy prompt, Copy path, Repeat, Vary and Use as reference.
+  Repeat is only enabled while the job still carries its original request; a completed job's snapshot is
+  dropped when it finishes, so its Repeat stays disabled rather than promising a repeat it cannot build.
+- **Search, favorites and state filter.** The header search matches prompt, model, provider, job id and
+  file names; the favorites toggle (pressed `circle-check`) persists in the jobs store and survives the
+  history limit; the state select filters by approval/sending/watching/finished states.
+- **Retry, check again, stop watching — three different honest actions.** **Retry generation** on a failed,
+  timed-out, errored or locally stopped job creates a *new* approval draft from its sanitised snapshot
+  (bounded sizes, credential-shaped keys and Bearer strings dropped, long reference URLs kept whole up to
+  4096 chars); it sends nothing by itself. **Check again** spends one free status GET to settle a doubtful
+  job. **Stop watching** only stops this plugin from polling: no provider cancel endpoint is verified for
+  any provider, so none is called and nothing claims the provider cancelled the job — it may still finish
+  and still be charged. **Cancel** remains only for a draft still awaiting approval, before anything is sent.
+- **Catalog and shape presets.** `lib/catalog.js` mirrors every builder's models, controls and reference
+  limits (cost estimates stay honestly unknown: no deterministic per-generation price is known). `lib/presets.js`
+  defines the shapes wallpaper (16:9), mobile (9:16), post (1:1) and custom, translates each into the options
+  a model actually accepts, and refuses shapes a model cannot express. Commands (`Nyx Media: images/video/music`
+  and the three preset shapes), a composer pill and a session-panel menu item open the panel already
+  filtered; they route no text and generate nothing. The approval card names the preset, shows the honest
+  unknown cost and warns only when a read balance is actually not positive.
+- **Reference hardening.** Only public HTTPS URLs are accepted as references — by the builders and by the
+  gallery selection alike. `https://` alone is not enough: localhost, private/link-local/reserved IP
+  literals, intranet names and URLs with embedded credentials are refused. If **Approve each generation** is
+  on but a host has no background task service (so no approval card can be shown), generation is refused
+  with nothing sent, instead of letting `confirmSpend` stand in for your approval; turn the setting off in
+  Settings only if you want direct generation back.
+- `node test/actions.test.js` covers the reference insertion, the clipboard fallback, the edit dialog draft
+  and the entry points. `node test/catalog.test.js` covers the catalog and presets against every builder.
+- UNVERIFIED in Rune: the Composer insert shapes, the native Dialog and any host detail/lightbox (each has a
+  clipboard, toast or in-panel fallback), and how the new controls render side by side in the live panel.
+

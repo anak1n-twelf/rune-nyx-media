@@ -9,6 +9,18 @@
 // user's approval click is stored the same way, in state "approval" with its full request attached; approving
 // it sends the POST and turns the same entry into a watched job.
 //
+// Two different "cancel" ideas, kept apart on purpose:
+// - cancel() drops a draft still in "approval", before anything was sent or charged (state "cancelled").
+// - stopWatching() only stops this plugin from polling a job already created at the provider (state
+//   "stopped"). The provider job is NOT cancelled: no cancel endpoint was verified for any provider in
+//   lib/providers.js or lib/generate.js (only a create POST and a status GET exist there), so none is
+//   invented here and nothing claims the provider cancelled it.
+// A finished, non-completed entry keeps a sanitised, bounded copy of its request in "retryRequest" so
+// retry() can create a NEW approval draft from it; retry never sends a POST by itself. recheck() makes one
+// free status GET for a job in a doubtful state (timeout/error/stopped) and settles it if the provider
+// now reports a terminal status. No retry or recheck exists while an entry is watching, sending or
+// awaiting approval.
+//
 // This module holds no key and no UI. Everything that touches the host comes in through `deps`:
 //   poll(job)            -> { status, artifacts?, credits?, note? }  one GET; may throw (network, HTTP)
 //   finish(job, outcome) -> { folder?, files?, error? }               saves the files, refreshes the balance
@@ -44,6 +56,25 @@ const HISTORY_MAX = 50;
 // The panel shows the prompt; the store keeps only this many characters of it.
 const PROMPT_MAX = 240;
 
+// Bounds for the retry snapshot ("retryRequest"): a sanitised copy of the original request, kept only on
+// entries that finished without a result, so retry() can build a fresh approval draft. Size caps keep a
+// long prompt or a wide options object from bloating the store, and credential-shaped keys never survive.
+const RETRY_PROMPT_MAX = 4000;
+const RETRY_KEYS_MAX = 32;
+const RETRY_DEPTH_MAX = 3;
+const RETRY_ITEMS_MAX = 16;
+const RETRY_STRING_MAX = 500;
+// URLs keep more room: signed or CDN reference URLs routinely pass 500 chars, and truncating one mid-token
+// would silently corrupt the snapshot that retry() re-drafts. Still bounded, just at a URL-sane length.
+const RETRY_URL_MAX = 4096;
+// States from which retry() may create a new draft. "watching", "sending" and "approval" are never
+// retryable (nothing more may be sent from them), a "completed" job already has its result, and a
+// "cancelled" draft was a deliberate pre-spend decline whose request is dropped, not kept.
+const RETRY_STATES = ["failed", "timeout", "error", "stopped"];
+// States whose outcome is doubtful enough that one more free status GET (recheck) can settle them.
+const RECHECK_STATES = ["timeout", "error", "stopped"];
+const SENSITIVE_KEY = /api[-_]?key|access[-_]?token|secret|password|passwd|credential|cookie|bearer|private[-_]?key|authorization|^auth$|^token$|^key$|^headers?$/i;
+
 // Same rule as generate.js: no slash, no whitespace, and not only dots, so a jobId cannot reshape a poll URL.
 const JOB_ID_PATTERN = /^[A-Za-z0-9._-]{1,200}$/;
 
@@ -58,9 +89,115 @@ function message(error) {
   return String(error);
 }
 
+// One bounded, JSON-shaped copy of an options value: strings clipped, arrays and objects capped in size
+// and depth, credential-shaped keys and "Bearer ..." strings dropped, anything else (functions, class
+// instances, holes) left out. Returns undefined for a value that must not be kept.
+function sanitizeValue(value, depth) {
+  if (depth > RETRY_DEPTH_MAX) {
+    return undefined;
+  }
+  if (typeof value === "string") {
+    if (/^\s*Bearer\s+\S+/i.test(value)) {
+      return undefined;
+    }
+    const limit = /^https:\/\//i.test(value.trim()) ? RETRY_URL_MAX : RETRY_STRING_MAX;
+    return value.slice(0, limit);
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : undefined;
+  }
+  if (typeof value === "boolean" || value === null) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    const out = [];
+    for (const item of value.slice(0, RETRY_ITEMS_MAX)) {
+      const kept = sanitizeValue(item, depth + 1);
+      if (kept !== undefined) {
+        out.push(kept);
+      }
+    }
+    return out;
+  }
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const key of Object.keys(value).slice(0, RETRY_KEYS_MAX)) {
+      if (SENSITIVE_KEY.test(key)) {
+        continue;
+      }
+      const kept = sanitizeValue(value[key], depth + 1);
+      if (kept !== undefined) {
+        out[key] = kept;
+      }
+    }
+    return out;
+  }
+  return undefined;
+}
+
+// The retry snapshot of a request: { kind, model, prompt, options } with every part bounded, or null when
+// the request cannot be re-sent as a draft (no usable kind, model or prompt). Options that do not survive
+// sanitising become {} rather than failing the whole snapshot.
+function sanitizeRequest(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const kind = raw.kind === "image" || raw.kind === "video" || raw.kind === "music" ? raw.kind : "";
+  const model = typeof raw.model === "string" ? raw.model.trim() : "";
+  const prompt = typeof raw.prompt === "string" ? raw.prompt.trim().slice(0, RETRY_PROMPT_MAX) : "";
+  if (!kind || !model || !prompt) {
+    return null;
+  }
+  const options = sanitizeValue(raw.options, 0);
+  return {
+    kind: kind,
+    model: model,
+    prompt: prompt,
+    options: options && typeof options === "object" && !Array.isArray(options) ? options : {},
+  };
+}
+
+// The snapshot an entry carries for retry(): its stored "retryRequest" when usable, else a snapshot taken
+// from a still-attached "request" (an entry saved mid-flight). Always a fresh sanitised copy, so a
+// hand-edited store cannot smuggle unbounded or credential-shaped data into a new draft.
+function snapshotOf(job) {
+  if (!job || typeof job !== "object") {
+    return null;
+  }
+  return sanitizeRequest(job.retryRequest) || sanitizeRequest(job.request);
+}
+
+// Whether retry() may create a new approval draft from this entry: finished without a result, with a
+// usable snapshot. Never true while watching, sending or awaiting approval.
+function canRetry(job) {
+  return !!job && RETRY_STATES.includes(job.state) && snapshotOf(job) !== null;
+}
+
+// Whether recheck() may spend one free status GET on this entry: its outcome is doubtful (the watcher
+// timed out, lost the provider's answer, or was stopped locally) and its jobId is a real provider id,
+// not the draft id of a send that already failed.
+function canRecheck(job) {
+  return (
+    !!job &&
+    RECHECK_STATES.includes(job.state) &&
+    typeof job.jobId === "string" &&
+    validJobId(job.jobId) &&
+    !(typeof job.draftId === "string" && job.draftId !== "" && job.jobId === job.draftId)
+  );
+}
+
+// No provider cancel endpoint is verified anywhere in this plugin (lib/providers.js and lib/generate.js
+// know only a create POST and a status GET), so provider-side cancellation is never offered or claimed.
+// stopWatching() is local only.
+function hasVerifiedProviderCancel(provider) {
+  void provider;
+  return false;
+}
+
 function create(deps) {
   const disposedFlag = { value: false };
   const running = new Set();
+  const rechecking = new Set();
   const listeners = [];
 
   function keyOf(provider, jobId) {
@@ -85,7 +222,8 @@ function create(deps) {
       return list;
     }
     return list.filter((job) => {
-      if (extra > 0 && !isInFlight(job.state)) {
+      // A favorite is never trimmed away: the user marked it to keep it.
+      if (extra > 0 && !isInFlight(job.state) && job.favorite !== true) {
         extra -= 1;
         return false;
       }
@@ -121,6 +259,22 @@ function create(deps) {
       random += Math.floor(Math.random() * 36).toString(36);
     }
     return "draft-" + stamp + "-" + random;
+  }
+
+  // Fields for a terminal transition: keep the entry's retry snapshot when the result is missing (so
+  // retry() can draft a new attempt), drop it when the job completed and its result is already saved.
+  function terminalFields(job, fields, keepSnapshot) {
+    const out = Object.assign({}, fields);
+    const snap = keepSnapshot && job ? snapshotOf(job) : null;
+    out.retryRequest = snap || undefined;
+    return out;
+  }
+
+  // Whether the stored entry is still the one this loop is watching. Asked after every await, so a local
+  // stopWatching() that landed while a poll (or a save) was in flight is never overwritten by its outcome.
+  function stillWatching(provider, jobId) {
+    const job = find(load(), provider, jobId);
+    return !!job && job.state === "watching";
   }
 
   // Changes one job's fields and saves the whole list. Re-reads the list, so a change made elsewhere is kept.
@@ -186,21 +340,24 @@ function create(deps) {
           if (lastError) {
             fields.error += ` (last error: ${lastError})`;
           }
-          notify(update(provider, jobId, fields));
+          notify(update(provider, jobId, terminalFields(job, fields, true)));
         };
         let outcome = null;
         try {
           outcome = await deps.poll(job);
           errors = 0;
         } catch (err) {
+          if (!stillWatching(provider, jobId)) {
+            return;
+          }
           errors += 1;
           update(provider, jobId, { lastError: message(err), errors: errors });
           if (PERMANENT_ERROR.test(message(err)) && errors >= MAX_ERRORS) {
-            const done = update(provider, jobId, {
+            const done = update(provider, jobId, terminalFields(job, {
               state: "error",
               finishedAt: deps.now(),
               error: `the status could not be read ${errors} times in a row: ${message(err)}`,
-            });
+            }, true));
             notify(done);
             return;
           }
@@ -210,6 +367,9 @@ function create(deps) {
           }
           await deps.sleep(ERROR_WAIT_S);
           continue;
+        }
+        if (!stillWatching(provider, jobId)) {
+          return;
         }
         if (outcome && outcome.status === "completed") {
           let saved = {};
@@ -235,15 +395,18 @@ function create(deps) {
           if (saved.error) {
             fields.downloadError = saved.error;
           }
-          notify(update(provider, jobId, fields));
+          if (!stillWatching(provider, jobId)) {
+            return;
+          }
+          notify(update(provider, jobId, terminalFields(job, fields, false)));
           return;
         }
         if (outcome && outcome.status === "failed") {
-          const done = update(provider, jobId, {
+          const done = update(provider, jobId, terminalFields(job, {
             state: "failed",
             finishedAt: deps.now(),
             error: outcome.note || "the provider reported the job as failed",
-          });
+          }, true));
           notify(done);
           return;
         }
@@ -257,7 +420,7 @@ function create(deps) {
       // A failure outside the poll (the store, the clock, a wait) ends the watch with a visible error instead of
       // leaving the job "watching" forever.
       try {
-        notify(update(provider, jobId, { state: "error", finishedAt: deps.now(), error: "the watcher stopped: " + message(err) }));
+        notify(update(provider, jobId, terminalFields(find(load(), provider, jobId), { state: "error", finishedAt: deps.now(), error: "the watcher stopped: " + message(err) }, true)));
       } catch (inner) {
         // Nothing more can be done without a store.
       }
@@ -277,8 +440,9 @@ function create(deps) {
     }
   }
 
-  // Registers a job and starts watching it. input: { provider, jobId, model?, kind?, sessionId? }. Returns the
-  // stored job.
+  // Registers a job and starts watching it. input: { provider, jobId, model?, kind?, sessionId?, prompt?,
+  // options? } or { ..., request } carries the create call, kept (sanitised and bounded) as the retry
+  // snapshot. Returns the stored job.
   function track(input) {
     const args = input && typeof input === "object" ? input : {};
     if (typeof args.provider !== "string" || args.provider === "") {
@@ -299,12 +463,21 @@ function create(deps) {
       if (!job.model && typeof args.model === "string" && args.model !== "") {
         fill.model = args.model;
       }
+      if (!snapshotOf(job)) {
+        const snap =
+          sanitizeRequest(args.request) ||
+          sanitizeRequest({ kind: args.kind, model: args.model, prompt: args.prompt, options: args.options });
+        if (snap) {
+          fill.retryRequest = snap;
+        }
+      }
       if (Object.keys(fill).length > 0) {
         job = update(args.provider, jobId, fill) || job;
       }
       deps.spawn(() => watchLoop(args.provider, jobId));
       return job;
     }
+    const carried = snapshotOf(job);
     job = {
       provider: args.provider,
       jobId: jobId,
@@ -324,6 +497,20 @@ function create(deps) {
     }
     if (typeof args.aspect === "number" && args.aspect > 0 && Number.isFinite(args.aspect)) {
       job.aspect = args.aspect;
+    }
+    // The retry snapshot: this call's request when given, else the snapshot a previous entry for the same
+    // job carried, so re-watching a job does not lose the ability to draft a new attempt later.
+    const snap =
+      sanitizeRequest(args.request) ||
+      sanitizeRequest({
+        kind: job.kind,
+        model: job.model,
+        prompt: typeof args.prompt === "string" ? args.prompt : "",
+        options: args.options,
+      }) ||
+      carried;
+    if (snap) {
+      job.retryRequest = snap;
     }
     const index = list.findIndex((entry) => entry.provider === job.provider && entry.jobId === jobId);
     if (index >= 0) {
@@ -379,6 +566,15 @@ function create(deps) {
     if (typeof args.sessionId === "string" && args.sessionId !== "") {
       job.sessionId = args.sessionId;
     }
+    // A draft created by retry(): which finished entry it is a new attempt for, when known.
+    if (typeof args.retryOf === "string" && args.retryOf.trim() !== "") {
+      job.retryOf = args.retryOf.trim().slice(0, 200);
+    }
+    // The shape preset the draft was created with (lib/presets.js ids), so the approval card can name it.
+    // The preset's options are already merged into the request; only its id is kept here, bounded.
+    if (typeof args.preset === "string" && args.preset.trim() !== "") {
+      job.preset = args.preset.trim().slice(0, 32);
+    }
     const list = load();
     list.push(job);
     persist(list);
@@ -396,6 +592,10 @@ function create(deps) {
     job.state = "failed";
     job.error = errorText;
     job.finishedAt = deps.now();
+    const snap = snapshotOf(job);
+    if (snap) {
+      job.retryRequest = snap;
+    }
     delete job.request;
     persist(list);
     return job;
@@ -436,6 +636,10 @@ function create(deps) {
     }
     entry.state = "watching";
     entry.createdAt = deps.now();
+    const snap = snapshotOf(entry);
+    if (snap) {
+      entry.retryRequest = snap;
+    }
     delete entry.request;
     persist(fresh);
     deps.spawn(() => watchLoop(provider, newJobId));
@@ -443,7 +647,8 @@ function create(deps) {
   }
 
   // Drops a draft the user declined: only an entry still waiting for approval can be cancelled, and then nothing
-  // was ever sent or charged. Returns true only when the entry was cancelled.
+  // was ever sent or charged. This is the pre-spend cancel; it never applies to a job already created at the
+  // provider (that is stopWatching(), below). Returns true only when the entry was cancelled.
   function cancel(provider, draftId) {
     const list = load();
     const job = findEntry(list, provider, draftId);
@@ -453,8 +658,182 @@ function create(deps) {
     job.state = "cancelled";
     job.finishedAt = deps.now();
     delete job.request;
+    delete job.retryRequest;
     persist(list);
     return true;
+  }
+
+  // Stops watching a job already created at the provider, locally only: the entry leaves "watching" (so the
+  // watch loop exits on its next pass and resume() never restarts it) and keeps its retry snapshot. Nothing
+  // is sent to the provider: there is no verified provider cancel endpoint to call, so this never claims
+  // the provider job was cancelled — it may still finish, and may still be charged. No notification is
+  // sent either: the user asked for this stop, and the panel redraws from the store change. Only a
+  // "watching" entry stops this way; a draft awaiting approval is cancel(), above. Returns true only when
+  // watching was stopped.
+  function stopWatching(provider, id) {
+    const list = load();
+    const job = findEntry(list, provider, id);
+    if (!job || job.state !== "watching") {
+      return false;
+    }
+    job.state = "stopped";
+    job.finishedAt = deps.now();
+    job.watchStopped = true;
+    job.providerCancel = "not-requested";
+    job.stopNote = "watching stopped locally; the provider job was not cancelled";
+    const snap = snapshotOf(job);
+    if (snap) {
+      job.retryRequest = snap;
+    }
+    persist(list);
+    return true;
+  }
+
+  // Creates a NEW approval draft from a finished entry's sanitised snapshot, so the user can look the
+  // attempt over and press Generate on the new card. retry() itself sends nothing and spends nothing: no
+  // POST, no provider call, and the original entry is left untouched. Refused (null) while an entry is
+  // watching, sending or awaiting approval, and for completed or cancelled entries. Returns the new draft.
+  function retry(provider, id, extra) {
+    const job = findEntry(load(), provider, id);
+    if (!canRetry(job)) {
+      return null;
+    }
+    const snap = snapshotOf(job);
+    if (!snap) {
+      return null;
+    }
+    // extra.options / extra.preset let the caller apply a validated shape preset (lib/presets.js) to the
+    // new draft; the watcher itself stays preset-agnostic and stores the id only for the approval card.
+    // The chosen options pass through the same sanitiser as the snapshot, so a caller-supplied override
+    // cannot smuggle credential-shaped keys or unbounded values into the stored draft either.
+    const override = extra && typeof extra === "object" ? extra : {};
+    const chosen =
+      sanitizeRequest({
+        kind: snap.kind,
+        model: snap.model,
+        prompt: snap.prompt,
+        options:
+          override.options && typeof override.options === "object" && !Array.isArray(override.options)
+            ? override.options
+            : snap.options,
+      }) || snap;
+    return draft({
+      provider: job.provider,
+      kind: chosen.kind,
+      model: chosen.model,
+      prompt: chosen.prompt,
+      options: chosen.options,
+      sessionId: job.sessionId,
+      retryOf: typeof job.jobId === "string" ? job.jobId : "",
+      preset: typeof override.preset === "string" ? override.preset : undefined,
+    });
+  }
+
+  // Marks a job as a favorite (or unmarks it) and persists it in the jobs store, so the panel's Favorites
+  // filter and the pressed toggle survive a restart. Either the jobId or the draftId finds the entry.
+  // Returns the stored job, or null when there is no such entry.
+  function toggleFavorite(provider, id) {
+    const list = load();
+    const job = findEntry(list, provider, id);
+    if (!job) {
+      return null;
+    }
+    job.favorite = job.favorite !== true;
+    persist(list);
+    return job;
+  }
+
+  function isFavorite(provider, id) {
+    const job = findEntry(load(), provider, id);
+    return !!job && job.favorite === true;
+  }
+
+  // One free status GET for an entry in a doubtful state (timeout, error, or locally stopped watching):
+  // settles it when the provider now reports completed (files saved, user notified) or failed, and leaves
+  // the state untouched when the job is still running ("recheckedAt" records the look). A poll failure is
+  // stored as "recheckError" instead of being thrown. Never sends a POST, never starts a loop, and a
+  // second recheck of the same job while one is in flight returns null. Returns the stored entry, or null
+  // when there is nothing (left) to recheck.
+  async function recheck(provider, id) {
+    const job = findEntry(load(), provider, id);
+    if (!canRecheck(job)) {
+      return null;
+    }
+    const key = keyOf(provider, job.jobId);
+    if (rechecking.has(key)) {
+      return null;
+    }
+    rechecking.add(key);
+    try {
+      let outcome;
+      try {
+        outcome = await deps.poll(job);
+      } catch (err) {
+        return update(provider, job.jobId, { recheckedAt: deps.now(), recheckError: message(err) }) || job;
+      }
+      const current = find(load(), provider, job.jobId);
+      if (!current || !canRecheck(current)) {
+        return current || null;
+      }
+      if (outcome && outcome.status === "completed") {
+        let saved = {};
+        try {
+          saved = (await deps.finish(current, outcome)) || {};
+        } catch (err) {
+          saved = { error: message(err) };
+        }
+        const fields = {
+          state: "completed",
+          finishedAt: deps.now(),
+          recheckedAt: deps.now(),
+          recheckError: undefined,
+          artifacts: Array.isArray(outcome.artifacts) ? outcome.artifacts : [],
+        };
+        if (typeof outcome.credits === "number") {
+          fields.credits = outcome.credits;
+        }
+        if (saved.folder) {
+          fields.folder = saved.folder;
+        }
+        if (Array.isArray(saved.files)) {
+          fields.files = saved.files;
+        }
+        if (saved.error) {
+          fields.downloadError = saved.error;
+        }
+        const settled = find(load(), provider, job.jobId);
+        if (!settled || !canRecheck(settled)) {
+          return settled || null;
+        }
+        const done = update(provider, job.jobId, terminalFields(settled, fields, false));
+        notify(done);
+        return done;
+      }
+      if (outcome && outcome.status === "failed") {
+        const done = update(
+          provider,
+          job.jobId,
+          terminalFields(current, {
+            state: "failed",
+            finishedAt: deps.now(),
+            recheckedAt: deps.now(),
+            recheckError: undefined,
+            error: outcome.note || "the provider reported the job as failed",
+          }, true),
+        );
+        notify(done);
+        return done;
+      }
+      return (
+        update(provider, job.jobId, {
+          recheckedAt: deps.now(),
+          recheckError: undefined,
+          lastStatus: outcome && typeof outcome.status === "string" ? outcome.status : "other",
+        }) || current
+      );
+    } finally {
+      rechecking.delete(key);
+    }
   }
 
   // The entry a chat card points at, found by its jobId or by its draftId (the same entry after approval).
@@ -473,6 +852,10 @@ function create(deps) {
         job.state = "failed";
         job.error = "the app closed while this job was being sent; check the provider's dashboard or balance before generating it again";
         job.finishedAt = deps.now();
+        const snap = snapshotOf(job);
+        if (snap) {
+          job.retryRequest = snap;
+        }
         delete job.request;
         changed = true;
       }
@@ -529,7 +912,7 @@ function create(deps) {
     disposedFlag.value = true;
   }
 
-  return { track, draft, approve, cancel, findCard, resume, list, watchingCount, onChange, remove, clearFinished, adoptSession, dispose, _watchLoop: watchLoop };
+  return { track, draft, approve, cancel, cancelDraft: cancel, stopWatching, retry, recheck, canRetry, canRecheck, toggleFavorite, isFavorite, findCard, resume, list, watchingCount, onChange, remove, clearFinished, adoptSession, dispose, _watchLoop: watchLoop };
 }
 
 // The media's height over width from a create call's options: size "1024x1536", aspect_ratio "16:9" or
@@ -552,4 +935,4 @@ function aspectOf(options) {
   return undefined;
 }
 
-module.exports = { create, intervalFor, aspectOf, BUDGET_S, MAX_ERRORS, HISTORY_MAX, PROMPT_MAX };
+module.exports = { create, intervalFor, aspectOf, sanitizeRequest, snapshotOf, canRetry, canRecheck, hasVerifiedProviderCancel, BUDGET_S, MAX_ERRORS, HISTORY_MAX, PROMPT_MAX, RETRY_PROMPT_MAX, RETRY_URL_MAX, RETRY_STATES, RECHECK_STATES };

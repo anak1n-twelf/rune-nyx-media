@@ -49,6 +49,8 @@ const settingsPage = require("./lib/settings");
 const watch = require("./lib/watch");
 const panel = require("./lib/panel");
 const previews = require("./lib/previews");
+const catalog = require("./lib/catalog");
+const presets = require("./lib/presets");
 const ui = require("@opencode/ui");
 
 // The tool-call budget the host allows is 30 to 45 s (measured); everything in one call stays under this.
@@ -468,6 +470,13 @@ module.exports = plugin.defineWindow((ctx) => {
   // ---------------------------------------------------------------------------------------------------------
   // The side panel (lib/panel.js): a card per job, a skeleton while it runs, the result when it lands.
   const layoutService = serviceOrNull("Layout");
+  // The session the panel or a chat card was last drawn for: drafts made from the gallery belong to it.
+  let lastSeenSessionId = "";
+  function noteSession(props) {
+    if (props && typeof props.sessionId === "string" && props.sessionId !== "") {
+      lastSeenSessionId = props.sessionId;
+    }
+  }
   const changedSignal = typeof ctx.CreateSignal === "function" ? ctx.CreateSignal() : null;
   const clockSignal = typeof ctx.CreateSignal === "function" ? ctx.CreateSignal() : null;
   let disposed = false;
@@ -532,6 +541,44 @@ module.exports = plugin.defineWindow((ctx) => {
       }
     } catch (err) {
       // No panel to show is not a reason to fail the create call.
+    }
+  }
+
+  // Opens the panel already filtered (kind and/or shape preset): the commands, pill and menu item below only
+  // write the panel preferences and open the side region; nothing is routed into the composer or sent.
+  function openPanelWith(patch) {
+    try {
+      const next = Object.assign({}, panelPrefs.get());
+      for (const key of Object.keys(patch || {})) {
+        next[key] = patch[key];
+      }
+      panelPrefs.set(next);
+    } catch (err) {
+      // A store that refuses the write still opens the panel on its current filter.
+    }
+    if (changedSignal) {
+      try {
+        changedSignal.Fire();
+      } catch (err) {
+        // A missing signal must not stop the panel from opening.
+      }
+    }
+    if (layoutService) {
+      try {
+        layoutService.OpenPanel(panel.PANEL_ID);
+      } catch (err) {
+        // No panel to show is not a reason to fail the caller.
+      }
+    }
+  }
+
+  // The shape preset the panel is currently filtered to ("" when none or custom), for validated drafts.
+  function currentPanelPreset() {
+    try {
+      const id = panelPrefs.get().preset;
+      return typeof id === "string" && id !== "" && id !== "custom" && presets.getPreset(id) ? id : "";
+    } catch (err) {
+      return "";
     }
   }
 
@@ -702,11 +749,694 @@ module.exports = plugin.defineWindow((ctx) => {
     watcher.cancel(job.provider, job.jobId);
   }
 
+  // ---------------------------------------------------------------------------------------------------------
+  // Gallery actions (lib/panel.js selection bar and detail): use the selected completed images as
+  // reference, or edit them. Only public HTTPS artifact URLs can be sent (panel.publicImageUrls), and
+  // every generation made from here goes through watcher.draft: an approval card the user sends with
+  // Generate. Nothing in this section POSTs directly.
+
+  function toastOk(title, body) {
+    if (toastService && typeof toastService.Success === "function") {
+      try {
+        toastService.Success(title, body);
+      } catch (err) {
+        // A missing toast must not lose the action's result.
+      }
+    }
+  }
+
+  function toastErr(title, body) {
+    if (toastService && typeof toastService.Error === "function") {
+      try {
+        toastService.Error(title, body);
+      } catch (err) {
+        // A missing toast must not lose the action's result.
+      }
+    }
+  }
+
+  function noPublicUrl() {
+    return say("panel.selection.noPublicUrl", {}, "No public image URL; this image cannot be used as a reference");
+  }
+
+  function urlsOfJobs(jobs) {
+    const seen = new Set();
+    const out = [];
+    for (const job of Array.isArray(jobs) ? jobs : []) {
+      for (const url of panel.publicImageUrls(job)) {
+        if (!seen.has(url)) {
+          seen.add(url);
+          out.push(url);
+        }
+      }
+    }
+    return out;
+  }
+
+  function swallow(result) {
+    if (result && typeof result.catch === "function") {
+      result.catch(() => {});
+    }
+  }
+
+  // Copies text with whichever clipboard surface the host offers (Clipboard first, then System).
+  function copyTextNative(text) {
+    const clip = serviceOrNull("Clipboard");
+    if (clip) {
+      if (typeof clip.CopyText === "function") {
+        try {
+          swallow(clip.CopyText(text));
+          return true;
+        } catch (err) {
+          // Fall through to the next surface.
+        }
+      }
+      if (typeof clip.SetText === "function") {
+        try {
+          swallow(clip.SetText(text));
+          return true;
+        } catch (err) {
+          // Fall through to the next surface.
+        }
+      }
+    }
+    if (systemService && typeof systemService.CopyText === "function") {
+      try {
+        systemService.CopyText(text);
+        return true;
+      } catch (err) {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  // Inserts text into the active session's composer through the host Composer service, probing the shapes
+  // the host may expose (InsertText, else SetText; plain, then session-scoped). UNVERIFIED: no plugin in
+  // this repo calls these methods, so a host without them simply falls through to the clipboard below.
+  function composerInsert(text) {
+    const composer = serviceOrNull("Composer");
+    if (!composer) {
+      return false;
+    }
+    const methods = [];
+    if (typeof composer.InsertText === "function") {
+      methods.push(composer.InsertText);
+    }
+    if (typeof composer.SetText === "function") {
+      methods.push(composer.SetText);
+    }
+    const shapes = [];
+    for (const method of methods) {
+      shapes.push(() => method.call(composer, text));
+      if (lastSeenSessionId) {
+        shapes.push(() => method.call(composer, text, lastSeenSessionId));
+        shapes.push(() => method.call(composer, lastSeenSessionId, text));
+      }
+    }
+    for (const run of shapes) {
+      try {
+        const result = run();
+        swallow(result);
+        if (result !== false) {
+          if (typeof composer.Focus === "function") {
+            try {
+              swallow(lastSeenSessionId ? composer.Focus(lastSeenSessionId) : composer.Focus());
+            } catch (err) {
+              try {
+                swallow(composer.Focus());
+              } catch (err2) {
+                // Focus is a courtesy; the inserted text already landed.
+              }
+            }
+          }
+          return true;
+        }
+      } catch (err) {
+        // Try the next shape.
+      }
+    }
+    return false;
+  }
+
+  // No builder accepts more than 16 reference images (lib/catalog.js caps are 16/14/1), so a larger
+  // selection cannot become one generation: refuse it here with the limit instead of inserting a text
+  // whose generate call would only fail validation later.
+  const REFERENCE_MAX = 16;
+
+  function useAsReference(jobs) {
+    const urls = urlsOfJobs(jobs);
+    if (urls.length === 0) {
+      toastErr(say("panel.title", {}, "Nyx Media"), noPublicUrl());
+      return false;
+    }
+    if (urls.length > REFERENCE_MAX) {
+      toastErr(
+        say("panel.title", {}, "Nyx Media"),
+        say(
+          "reference.tooMany",
+          { max: REFERENCE_MAX, count: urls.length },
+          "A generation accepts at most " + REFERENCE_MAX + " reference image(s); " + urls.length + " selected. Deselect some first.",
+        ),
+      );
+      return false;
+    }
+    const joined = urls.join("\n");
+    const text = say(
+      "reference.insert",
+      { count: urls.length, urls: joined },
+      "Use these image(s) as reference: call nyx_media_generate with kind \"image\" and options.image_urls " +
+        "set to the public URL(s) below, then apply the prompt I write next.\n" + joined,
+    );
+    if (composerInsert(text)) {
+      toastOk(say("reference.inserted", {}, "Inserted in the composer"), joined);
+      return true;
+    }
+    if (copyTextNative(joined)) {
+      toastOk(say("reference.copied", {}, "Reference image URLs copied"), joined);
+      return true;
+    }
+    toastErr(say("reference.copyFailed", {}, "Could not copy the URLs; use these instead"), joined);
+    return false;
+  }
+
+  // The ONE way gallery actions create a generation: the shape preset (when any) is applied and validated
+  // as a whole, the request is re-validated with providers.buildRequest, a model that answers in the POST
+  // (no poll, so no job to watch) is refused, the stored key is required, and only then is a draft stored
+  // through watcher.draft. Nothing is POSTed here; the approval card's Generate button sends it.
+  async function makeDraftValidated(args) {
+    if (!watcher || typeof watcher.draft !== "function") {
+      throw new Error(say("edit.unavailable", {}, "The edit dialog is not available in this host."));
+    }
+    const wanted = args && typeof args === "object" ? args : {};
+    const provider = providerOf(wanted.provider);
+    let options =
+      wanted.options && typeof wanted.options === "object" && !Array.isArray(wanted.options)
+        ? Object.assign({}, wanted.options)
+        : {};
+    const presetId =
+      typeof wanted.preset === "string" && wanted.preset !== "" && wanted.preset !== "custom" ? wanted.preset : "";
+    if (presetId !== "") {
+      options = presets.applyPreset(presetId, provider, wanted.model, options, wanted.prompt);
+    }
+    const request = providers.buildRequest({
+      provider: provider,
+      kind: wanted.kind,
+      model: wanted.model,
+      prompt: wanted.prompt,
+      options: options,
+    });
+    if (!request.poll) {
+      throw new Error(
+        say(
+          "edit.unsupportedModel",
+          {},
+          "This model cannot be drafted here (it answers in the POST response, with no job to watch). Nothing was sent.",
+        ),
+      );
+    }
+    const value = await secrets().GetAsync(secretName(provider));
+    if (typeof value !== "string" || value.length === 0) {
+      throw new Error(
+        say(
+          "edit.noKey",
+          { provider: provider },
+          "No " + provider + " key is stored; add it in Settings › Nyx Media first. Nothing was sent.",
+        ),
+      );
+    }
+    return watcher.draft({
+      provider: provider,
+      kind: wanted.kind,
+      model: wanted.model,
+      prompt: wanted.prompt,
+      options: options,
+      sessionId:
+        typeof wanted.sessionId === "string" && wanted.sessionId !== "" ? wanted.sessionId : undefined,
+      retryOf: typeof wanted.retryOf === "string" && wanted.retryOf !== "" ? wanted.retryOf : undefined,
+      preset: presetId !== "" ? presetId : undefined,
+    });
+  }
+
+  // Fire-and-forget draft creation for the detail/panel actions: the outcome is told with a toast.
+  function draftInBackground(args, bodyKey) {
+    makeDraftValidated(args)
+      .then(() => {
+        showPanel(true);
+        toastOk(
+          say("panel.title", {}, "Nyx Media"),
+          say(bodyKey, {}, "Draft created. Press Generate in the Nyx Media panel to send it; nothing is charged until then."),
+        );
+      })
+      .catch((err) => {
+        toastErr(say("panel.title", {}, "Nyx Media"), err && err.message ? err.message : String(err));
+      });
+  }
+
+  function repeatJob(job) {
+    if (!job || typeof job !== "object") {
+      return;
+    }
+    const snap = watch.snapshotOf(job);
+    if (!snap) {
+      toastErr(say("panel.title", {}, "Nyx Media"), say("panel.repeat.unavailable", {}, "This job has no request to repeat."));
+      return;
+    }
+    draftInBackground(
+      {
+        provider: job.provider,
+        kind: snap.kind,
+        model: snap.model,
+        prompt: snap.prompt,
+        options: snap.options,
+        preset: snap.kind === "image" ? currentPanelPreset() : "",
+        sessionId:
+          typeof job.sessionId === "string" && job.sessionId !== "" ? job.sessionId : lastSeenSessionId || undefined,
+        retryOf: typeof job.jobId === "string" ? job.jobId : undefined,
+      },
+      "panel.repeat.created",
+    );
+  }
+
+  // The panel's Retry: a NEW approval draft from the job's snapshot (watcher.retry spends nothing), with
+  // the panel's current shape preset applied through presets.applyPreset first when one is filtered to.
+  // An unbuildable preset refuses the draft with the builder's own message instead of sending anything.
+  function retryJob(job) {
+    if (!watcher || !job || typeof job !== "object") {
+      return;
+    }
+    const snap = watch.snapshotOf(job);
+    if (!snap) {
+      return;
+    }
+    try {
+      const presetId = snap.kind === "image" ? currentPanelPreset() : "";
+      if (presetId !== "") {
+        const options = presets.applyPreset(presetId, job.provider, snap.model, snap.options, snap.prompt);
+        watcher.retry(job.provider, job.jobId, { options: options, preset: presetId });
+      } else {
+        watcher.retry(job.provider, job.jobId);
+      }
+    } catch (err) {
+      toastErr(say("panel.title", {}, "Nyx Media"), err && err.message ? err.message : String(err));
+    }
+  }
+
+  // The panel's recheck spends one free status GET inside the watcher; this wrapper only keeps a stray
+  // rejection off the host (the watcher stores poll failures on the job itself).
+  function recheckJob(job) {
+    if (!watcher || !job || typeof job !== "object") {
+      return;
+    }
+    try {
+      swallow(watcher.recheck(job.provider, job.jobId));
+    } catch (err) {
+      // The watcher records the failure on the job; nothing else to do.
+    }
+  }
+
+  // Pre-generation estimates stay honest: lib/catalog.js knows no deterministic per-generation price, so
+  // this answers known:false and the approval card reads "Estimated cost unknown" instead of a guess.
+  function estimateCostOfJob(job) {
+    if (!job || typeof job !== "object") {
+      return null;
+    }
+    return catalog.estimateCost({ provider: job.provider, kind: job.kind || "image", model: job.model });
+  }
+
+  // A low-balance notice only when the Settings balance was actually read and is not positive (true is
+  // the panel's cue for its localized line); unknown balances stay silent rather than guessed.
+  function balanceNoticeOfJob(job) {
+    if (!page || !page._state || !job || typeof job.provider !== "string") {
+      return "";
+    }
+    const entry = page._state.balance && page._state.balance[job.provider];
+    if (entry && entry.loading !== true && typeof entry.value === "number" && entry.value <= 0) {
+      return true;
+    }
+    return "";
+  }
+
+  // Host detail/lightbox when the Images service offers one; otherwise false and the panel's own detail
+  // view (large preview, prompt, meta, actions) does the job. UNVERIFIED: no known method in this repo.
+  function nativeDetail(job) {
+    const images = serviceOrNull("Images");
+    if (!images || !job || typeof job !== "object") {
+      return false;
+    }
+    const target =
+      (Array.isArray(job.files) && typeof job.files[0] === "string" ? job.files[0] : "") ||
+      panel.publicImageUrls(job)[0] ||
+      "";
+    if (target === "") {
+      return false;
+    }
+    for (const name of ["OpenPreview", "Preview", "ShowPreview", "OpenLightbox"]) {
+      if (typeof images[name] === "function") {
+        try {
+          swallow(images[name](target));
+          return true;
+        } catch (err) {
+          return false;
+        }
+      }
+    }
+    return false;
+  }
+
+  // ---------------------------------------------------------------------------------------------------------
+  // The Edit dialog: a prompt plus a provider/model that accepts image_urls (lib/catalog.js), created
+  // as an approval draft — never a direct POST. The dialog is registered below (AddDialog); when the
+  // host has no Dialog service, Edit explains itself instead of pretending.
+
+  const EDIT_DIALOG_ID = "edit";
+  const editState = { urls: [], provider: "", model: "", preset: "", editor: null, busy: false, error: "", sessionId: "" };
+
+  function bumpEdit() {
+    if (changedSignal) {
+      try {
+        changedSignal.Fire();
+      } catch (err) {
+        // The dialog redraws on its own when the host re-renders it.
+      }
+    }
+  }
+
+  function editEditor(reset) {
+    if (!editState.editor || typeof editState.editor.Text !== "function") {
+      try {
+        editState.editor = ctx.CreateEditor("");
+      } catch (err) {
+        editState.editor = null;
+      }
+      if (!editState.editor || typeof editState.editor.Text !== "function") {
+        const mem = {
+          text: "",
+          Text: () => mem.text,
+          SetText: (value) => {
+            mem.text = typeof value === "string" ? value : "";
+          },
+        };
+        editState.editor = mem;
+      }
+    }
+    if (reset) {
+      try {
+        editState.editor.SetText("");
+      } catch (err) {
+        // A host editor that refuses a clear still opens empty enough for a new prompt.
+      }
+    }
+    return editState.editor;
+  }
+
+  // Image models whose builder accepts image_urls AND that poll (a synchronous model cannot be drafted).
+  function editModels(provider) {
+    return catalog
+      .listImageModelsWithReferences(provider)
+      .filter((entry) => entry.hasPoll);
+  }
+
+  function editProviders() {
+    const out = [];
+    for (const entry of catalog.listImageModelsWithReferences()) {
+      if (entry.hasPoll && !out.includes(entry.provider)) {
+        out.push(entry.provider);
+      }
+    }
+    return out;
+  }
+
+  function pickEditModel(provider, urls) {
+    const models = editModels(provider);
+    const fitting = models.find((entry) => {
+      const limit = catalog.imageReferenceLimit(entry.provider, "image", entry.model);
+      return limit === null || urls.length <= limit;
+    });
+    const pick = fitting || models[0];
+    return pick ? pick.model : "";
+  }
+
+  function closeEditDialog() {
+    const dialog = serviceOrNull("Dialog");
+    if (dialog && typeof dialog.Close === "function") {
+      try {
+        dialog.Close();
+      } catch (err) {
+        // Closing is a courtesy; the draft is already stored.
+      }
+    }
+  }
+
+  function openEdit(jobs) {
+    const urls = urlsOfJobs(jobs);
+    if (urls.length === 0) {
+      toastErr(say("panel.title", {}, "Nyx Media"), noPublicUrl());
+      return false;
+    }
+    const providerList = editProviders();
+    if (providerList.length === 0) {
+      toastErr(
+        say("panel.title", {}, "Nyx Media"),
+        say("edit.noModels", {}, "No image model that accepts reference images is available."),
+      );
+      return false;
+    }
+    const dialog = serviceOrNull("Dialog");
+    if (!dialog || typeof dialog.Open !== "function" || typeof ctx.AddDialog !== "function") {
+      toastErr(
+        say("panel.title", {}, "Nyx Media"),
+        say("edit.unavailable", {}, "The edit dialog is not available in this host."),
+      );
+      return false;
+    }
+    const first = Array.isArray(jobs) && jobs.length > 0 ? jobs[0] : null;
+    const firstProvider = first && typeof first.provider === "string" ? first.provider : "";
+    editState.urls = urls;
+    editState.provider = providerList.includes(firstProvider) ? firstProvider : providerList[0];
+    editState.model = pickEditModel(editState.provider, urls);
+    editState.preset = currentPanelPreset();
+    editState.busy = false;
+    editState.error = "";
+    editState.sessionId = lastSeenSessionId || "";
+    editEditor(true);
+    try {
+      dialog.Open(EDIT_DIALOG_ID, {
+        urls: urls.slice(),
+        provider: editState.provider,
+        model: editState.model,
+      });
+    } catch (err) {
+      toastErr(
+        say("panel.title", {}, "Nyx Media"),
+        say("edit.unavailable", {}, "The edit dialog is not available in this host."),
+      );
+      return false;
+    }
+    return true;
+  }
+
+  async function createEditDraft() {
+    if (editState.busy) {
+      return;
+    }
+    const editor = editState.editor;
+    const prompt =
+      editor && typeof editor.Text === "function" ? String(editor.Text() || "").trim() : "";
+    editState.error = "";
+    try {
+      if (prompt === "") {
+        throw new Error(say("edit.invalidPrompt", {}, "Write a prompt for the edit first. Nothing was sent."));
+      }
+      const entry = catalog.catalogEntry(editState.provider, "image", editState.model);
+      const limit = entry && entry.references ? entry.references.maxImageUrls : null;
+      if (entry && entry.references.imageUrls && limit !== null && editState.urls.length > limit) {
+        throw new Error(
+          say(
+            "edit.tooMany",
+            { max: limit, count: editState.urls.length },
+            "This model accepts at most " + limit + " reference image(s); " + editState.urls.length + " selected.",
+          ),
+        );
+      }
+      const presetList = presets.presetsFor(editState.provider, editState.model);
+      const presetEntry = presetList.find((item) => item.id === editState.preset);
+      const presetId = presetEntry && presetEntry.available ? presetEntry.id : "";
+      editState.busy = true;
+      bumpEdit();
+      await makeDraftValidated({
+        provider: editState.provider,
+        kind: "image",
+        model: editState.model,
+        prompt: prompt,
+        options: { image_urls: editState.urls.slice() },
+        preset: presetId,
+        sessionId: editState.sessionId || lastSeenSessionId || undefined,
+      });
+      editState.busy = false;
+      closeEditDialog();
+      showPanel(true);
+      toastOk(
+        say("panel.title", {}, "Nyx Media"),
+        say("edit.created", {}, "Draft created. Press Generate in the Nyx Media panel to send it; nothing is charged until then."),
+      );
+    } catch (err) {
+      editState.busy = false;
+      editState.error = err && err.message ? err.message : String(err);
+      bumpEdit();
+      toastErr(say("edit.title", {}, "Edit image(s)"), editState.error);
+    }
+  }
+
+  function renderEditDialog(view, props) {
+    if (changedSignal) {
+      try {
+        changedSignal.Version();
+      } catch (err) {
+        // Rendering without a signal still draws the current state.
+      }
+    }
+    const data = props && props.data && typeof props.data === "object" ? props.data : props && typeof props === "object" ? props : {};
+    if (Array.isArray(data.urls) && data.urls.length > 0 && editState.urls.length === 0) {
+      editState.urls = data.urls.slice();
+    }
+    const editor = editEditor(false);
+    const providerList = editProviders();
+    if (!providerList.includes(editState.provider)) {
+      editState.provider = providerList[0] || "";
+    }
+    const models = editModels(editState.provider);
+    if (!models.some((entry) => entry.model === editState.model)) {
+      editState.model = pickEditModel(editState.provider, editState.urls);
+    }
+    const entry = catalog.catalogEntry(editState.provider, "image", editState.model);
+    const limit = entry && entry.references ? entry.references.maxImageUrls : null;
+    const tooMany = Boolean(entry && entry.references.imageUrls && limit !== null && editState.urls.length > limit);
+    const presetList = presets.presetsFor(editState.provider, editState.model).filter((item) => item.available);
+    const effectivePreset = presetList.some((item) => item.id === editState.preset) ? editState.preset : "custom";
+    const providerLabel = (provider) => {
+      if (!page || typeof page.t !== "function") {
+        return provider;
+      }
+      const text = page.t("provider." + provider);
+      return typeof text === "string" && text !== "provider." + provider ? text : provider;
+    };
+    const presetLabel = (item) => (page && typeof page.t === "function" ? page.t(item.labelKey) : item.id);
+    const children = [
+      ui.text(say("edit.title", {}, "Edit image(s)"), { size: 15, weight: "semibold", color: "text-strong" }),
+      ui.text(
+        say("edit.selected", { count: editState.urls.length }, editState.urls.length + " reference image(s)"),
+        { size: 12, color: "text-weak", wrap: true },
+      ),
+      ui.field({
+        key: "nyx-edit-prompt",
+        editor: editor,
+        label: say("edit.prompt", {}, "Prompt"),
+        placeholder: say("edit.promptPlaceholder", {}, "Describe the edit…"),
+        invalid: editState.error !== "",
+        onSubmit: () => {
+          swallow(createEditDraft());
+        },
+      }),
+      ui.row({ gap: 8, align: "center", wrap: true }, [
+        ui.text(say("edit.provider", {}, "Provider"), { size: 12, color: "text-weak" }),
+        ui.select({
+          key: "nyx-edit-provider",
+          value: editState.provider,
+          options: providerList.map((provider) => ({ value: provider, label: providerLabel(provider) })),
+          onChange: (event) => {
+            const next = event && typeof event.value === "string" ? event.value : editState.provider;
+            if (next !== editState.provider) {
+              editState.provider = next;
+              editState.model = pickEditModel(next, editState.urls);
+              bumpEdit();
+            }
+          },
+        }),
+        ui.text(say("edit.model", {}, "Model"), { size: 12, color: "text-weak" }),
+        ui.select({
+          key: "nyx-edit-model",
+          value: editState.model,
+          options: models.map((item) => ({ value: item.model, label: item.model })),
+          onChange: (event) => {
+            editState.model = event && typeof event.value === "string" ? event.value : editState.model;
+            bumpEdit();
+          },
+        }),
+      ]),
+      ui.row({ gap: 8, align: "center", wrap: true }, [
+        ui.text(say("edit.preset", {}, "Preset"), { size: 12, color: "text-weak" }),
+        ui.select({
+          key: "nyx-edit-preset",
+          value: effectivePreset,
+          options: presetList.map((item) => ({ value: item.id, label: presetLabel(item) })),
+          onChange: (event) => {
+            editState.preset = event && typeof event.value === "string" ? event.value : effectivePreset;
+            bumpEdit();
+          },
+        }),
+      ]),
+    ];
+    if (tooMany) {
+      children.push(
+        ui.text(
+          say(
+            "edit.tooMany",
+            { max: limit, count: editState.urls.length },
+            "This model accepts at most " + limit + " reference image(s); " + editState.urls.length + " selected.",
+          ),
+          { size: 12, color: "status-warning", wrap: true, w: "full" },
+        ),
+      );
+    }
+    if (editState.error !== "") {
+      children.push(
+        ui.text(editState.error, { size: 12, color: "status-danger", wrap: true, w: "full" }),
+      );
+    }
+    children.push(
+      ui.row({ gap: 8, justify: "end" }, [
+        ui.button({
+          text: say("edit.cancel", {}, "Cancel"),
+          variant: "ghost",
+          size: "small",
+          disabled: editState.busy,
+          onPress: () => closeEditDialog(),
+        }),
+        ui.button({
+          text: say("edit.create", {}, "Create draft"),
+          variant: "primary",
+          size: "small",
+          loading: editState.busy,
+          disabled: editState.busy || tooMany || models.length === 0,
+          onPress: () => {
+            swallow(createEditDraft());
+          },
+        }),
+      ]),
+    );
+    return ui.col({ key: "nyx-edit", gap: 10, pad: 16, w: "full" }, children);
+  }
+
   const panelView = panel.create({
     requestImage: requestImage,
     deleteFiles: deleteFiles,
     approve: approveDraft,
     cancel: cancelDraft,
+    useAsReference: useAsReference,
+    edit: openEdit,
+    repeat: repeatJob,
+    retry: retryJob,
+    recheck: recheckJob,
+    stopWatching: (job) => {
+      if (watcher && job && typeof job === "object") {
+        watcher.stopWatching(job.provider, job.jobId);
+      }
+    },
+    estimateCost: estimateCostOfJob,
+    balanceNotice: balanceNoticeOfJob,
+    nativeDetail: nativeDetail,
+    createEditor: (text) => ctx.CreateEditor(text),
     refresh: () => {
       if (changedSignal) {
         changedSignal.Fire();
@@ -743,7 +1473,7 @@ module.exports = plugin.defineWindow((ctx) => {
         out.lastError = job.lastError;
       }
     }
-    for (const field of ["folder", "files", "artifacts", "credits", "error", "downloadError"]) {
+    for (const field of ["folder", "files", "artifacts", "credits", "error", "downloadError", "favorite", "preset"]) {
       if (job[field] !== undefined) {
         out[field] = job[field];
       }
@@ -764,6 +1494,7 @@ module.exports = plugin.defineWindow((ctx) => {
         model: created.model,
         kind: args.kind,
         prompt: args.prompt,
+        options: args.options,
         aspect: watch.aspectOf(args.options),
         sessionId: sessionId,
       });
@@ -960,7 +1691,16 @@ module.exports = plugin.defineWindow((ctx) => {
             " are listed in nyx_media_pending) so the chat shows the images.",
         };
       }
-      // Approval off (or no watcher): the spend guard alone stands between the agent and the POST.
+      // Approval on but no watcher (a host without the task service): there is no card to approve with,
+      // so refuse instead of letting the agent's confirmSpend stand in for the user's approval. Turning
+      // the setting off in Settings is the user's own choice to generate directly again.
+      if (approvalOn()) {
+        throw new Error(
+          "Approve each generation is on, but the approval card is not available in this host (no background task service);" +
+            " nothing was sent. Turn off 'Approve each generation' in Settings \u203a Nyx Media to generate directly with confirmSpend.",
+        );
+      }
+      // Approval off: the spend guard alone stands between the agent and the POST.
       if (args.confirmSpend !== true) {
         throw new Error(
           "confirmSpend must be the boolean true: nyx_media_generate creates a billable job at the provider." +
@@ -1243,7 +1983,10 @@ module.exports = plugin.defineWindow((ctx) => {
     icon: "window-analytics",
     width: 380,
     mobile: { title: page.t("panel.title"), order: 50, kind: "drawer", icon: "window-analytics" },
-    render: (view, props) => panelView.render(view, props),
+    render: (view, props) => {
+      noteSession(props);
+      return panelView.render(view, props);
+    },
     onFocus: () => ensureTicker(),
   });
 
@@ -1253,12 +1996,26 @@ module.exports = plugin.defineWindow((ctx) => {
       id: "job",
       languages: ["nyx-media"],
       render: (view, props) => {
+        noteSession(props);
         // A card drawn in the chat keeps the skeleton moving even with the side panel closed.
         lastCodeRender = Date.now();
         ensureTicker();
         return panelView.renderCodeBlock(view, props);
       },
     });
+  }
+
+  if (typeof ctx.AddDialog === "function") {
+    try {
+      ctx.AddDialog({
+        id: EDIT_DIALOG_ID,
+        title: page.t("edit.title"),
+        size: "medium",
+        render: (view, props) => renderEditDialog(view, props),
+      });
+    } catch (err) {
+      // A host without dialogs keeps the gallery; Edit then only explains itself through the panel.
+    }
   }
 
   if (typeof ctx.AddCommand === "function") {
@@ -1273,6 +2030,60 @@ module.exports = plugin.defineWindow((ctx) => {
         }
       },
     });
+    // Open the panel already filtered by kind or by shape preset. These only write the panel preferences:
+    // no text is routed into the composer and nothing is generated or sent.
+    const kindCommands = [
+      ["open-images", "command.images", "image"],
+      ["open-video", "command.video", "video"],
+      ["open-music", "command.music", "music"],
+    ];
+    for (const [id, key, kind] of kindCommands) {
+      ctx.AddCommand({
+        id: id,
+        title: page.t(key),
+        keywords: "nyx media " + kind + " imagen video musica",
+        section: "general",
+        run: () => openPanelWith({ kind: kind, preset: "" }),
+      });
+    }
+    for (const presetId of ["wallpaper", "mobile", "post"]) {
+      ctx.AddCommand({
+        id: "open-preset-" + presetId,
+        title: page.t("command." + presetId),
+        keywords: "nyx media " + presetId + " preset imagen fondo movil",
+        section: "general",
+        run: () => openPanelWith({ kind: "image", preset: presetId }),
+      });
+    }
+  }
+
+  try {
+    if (typeof ctx.AddComposerPill === "function") {
+      ctx.AddComposerPill({
+        id: "nyx-media",
+        order: 40,
+        show: () => ({ icon: "window-analytics", label: page.t("panel.title"), title: page.t("panel.open") }),
+        run: () => openPanelWith({}),
+      });
+    }
+  } catch (err) {
+    // The pill is an extra way in; the commands and the panel tab remain.
+  }
+
+  try {
+    if (typeof ctx.AddMenuItem === "function") {
+      ctx.AddMenuItem({
+        menu: "session.panel",
+        id: "nyx-open",
+        order: 40,
+        title: page.t("panel.title"),
+        icon: "window-analytics",
+        opened: () => panelVisible(),
+        run: () => openPanelWith({}),
+      });
+    }
+  } catch (err) {
+    // The menu item is an extra way in; the commands and the panel tab remain.
   }
 
   ctx.AddSettingsPage({

@@ -369,6 +369,117 @@ function harness(options) {
     assert.strictEqual(h.stored().find((job) => job.jobId === "still").state, "completed");
   });
 
+  await test("retry snapshot: a failed send keeps a sanitised snapshot, and retry drafts a NEW approval that spends nothing by itself", async () => {
+    const h = harness({});
+    const draftJob = h.watcher.draft({
+      provider: "reapi", kind: "image", model: "m1", prompt: "a cat",
+      options: { size: "1024x1024", apiKey: "TEST-SECRET-123" }, sessionId: "ses_9",
+    });
+    const failedJob = await h.watcher.approve("reapi", draftJob.draftId, async () => {
+      throw new Error("the balance declined");
+    });
+    assert.strictEqual(failedJob.state, "failed");
+    assert.strictEqual(failedJob.request, undefined, "the full request is still dropped");
+    assert.deepStrictEqual(failedJob.retryRequest, { kind: "image", model: "m1", prompt: "a cat", options: { size: "1024x1024" } });
+    assert.ok(!JSON.stringify(h.stored()).includes("TEST-SECRET-123"), "the secret left with the request");
+    assert.strictEqual(h.watcher.canRetry(failedJob), true);
+    const fresh = h.watcher.retry("reapi", draftJob.draftId);
+    assert.ok(fresh);
+    assert.strictEqual(fresh.state, "approval");
+    assert.notStrictEqual(fresh.draftId, draftJob.draftId);
+    assert.strictEqual(fresh.retryOf, draftJob.draftId);
+    assert.strictEqual(fresh.sessionId, "ses_9");
+    assert.deepStrictEqual(fresh.request, { kind: "image", model: "m1", prompt: "a cat", options: { size: "1024x1024" } });
+    assert.strictEqual(h.stored().find((j) => j.draftId === draftJob.draftId).state, "failed", "the failed entry is untouched");
+    let sends = 0;
+    const approved = await h.watcher.approve("reapi", fresh.draftId, async () => { sends += 1; return { jobId: "task_again" }; });
+    assert.strictEqual(sends, 1, "retry sent nothing; only approving the new draft sends");
+    assert.strictEqual(approved.jobId, "task_again");
+    await h.settle();
+  });
+
+  await test("retry snapshot: an approved draft whose watched job then fails keeps the snapshot, findable by draftId or jobId", async () => {
+    const h = harness({ poll: () => ({ status: "failed", note: "blocked" }) });
+    const draftJob = h.watcher.draft({ provider: "reapi", kind: "image", model: "m1", prompt: "a cat", options: { size: "1024x1024" } });
+    await h.watcher.approve("reapi", draftJob.draftId, async () => ({ jobId: "task_willfail" }));
+    await h.settle();
+    const failedJob = h.stored()[0];
+    assert.strictEqual(failedJob.state, "failed");
+    assert.strictEqual(failedJob.request, undefined);
+    assert.deepStrictEqual(failedJob.retryRequest, { kind: "image", model: "m1", prompt: "a cat", options: { size: "1024x1024" } });
+    const byDraft = h.watcher.retry("reapi", draftJob.draftId);
+    assert.ok(byDraft);
+    assert.strictEqual(byDraft.retryOf, "task_willfail");
+    const byJob = h.watcher.retry("reapi", "task_willfail");
+    assert.ok(byJob);
+    assert.notStrictEqual(byJob.draftId, byDraft.draftId, "each retry is its own new draft, and none of them sent anything");
+    assert.strictEqual(h.state.polls.length, 1, "the retries made no provider call");
+  });
+
+  await test("retry snapshot: an entry left sending at shutdown keeps a sanitised snapshot for a new draft (resume still sends nothing)", async () => {
+    const h = harness({
+      initial: [{
+        provider: "reapi", jobId: "draft-send", draftId: "draft-send", model: "m", kind: "image", state: "sending", createdAt: 1,
+        prompt: "maybe sent", request: { kind: "image", model: "m", prompt: "maybe sent", options: { size: "512x512", token: "TEST-SECRET-123" } },
+      }],
+      poll: () => ({ status: "completed", artifacts: [] }),
+    });
+    h.watcher.resume();
+    await h.settle();
+    const failedJob = h.stored()[0];
+    assert.strictEqual(failedJob.state, "failed");
+    assert.strictEqual(failedJob.request, undefined);
+    assert.deepStrictEqual(failedJob.retryRequest, { kind: "image", model: "m", prompt: "maybe sent", options: { size: "512x512" } });
+    assert.ok(!JSON.stringify(h.stored()).includes("TEST-SECRET-123"));
+    const fresh = h.watcher.retry("reapi", "draft-send");
+    assert.ok(fresh);
+    assert.strictEqual(fresh.state, "approval", "a fresh draft, never an automatic resend of the interrupted POST");
+    assert.deepStrictEqual(h.state.polls, []);
+  });
+
+  await test("cancel is not retry: a cancelled draft drops its snapshot and cannot be retried or stopped", async () => {
+    const h = harness({});
+    const draftJob = h.watcher.draft({ provider: "reapi", kind: "image", model: "m1", prompt: "a cat", options: { size: "1024x1024" } });
+    assert.strictEqual(h.watcher.cancel("reapi", draftJob.draftId), true);
+    const stored = h.stored()[0];
+    assert.strictEqual(stored.state, "cancelled");
+    assert.strictEqual(stored.request, undefined);
+    assert.strictEqual(stored.retryRequest, undefined, "a deliberate pre-spend decline keeps no snapshot");
+    assert.strictEqual(h.watcher.canRetry(stored), false);
+    assert.strictEqual(h.watcher.retry("reapi", draftJob.draftId), null);
+    assert.strictEqual(h.watcher.stopWatching("reapi", draftJob.draftId), false, "stopWatching is for watched jobs, not drafts");
+    assert.strictEqual(h.stored().length, 1, "no new draft was created");
+  });
+
+  await test("draft + retry: a preset id is stored for the approval card, and retry takes validated override options", () => {
+    const h = harness({});
+    const job = h.watcher.draft({
+      provider: "reapi", kind: "image", model: "gpt-image-2.6", prompt: "a cat",
+      options: { size: "2048x1152", image_urls: ["https://cdn.example.com/cat.png"] }, preset: "wallpaper",
+    });
+    assert.strictEqual(job.preset, "wallpaper");
+    assert.strictEqual(h.stored()[0].preset, "wallpaper", "the preset persists with the draft");
+    assert.strictEqual(h.stored()[0].request.options.preset, undefined, "the preset id is not smuggled into the request options");
+    const failed = h.watcher.draft({ provider: "reapi", kind: "image", model: "gpt-image-2.6", prompt: "a cat", options: { size: "1024x1024" } });
+    h.watcher.cancel("reapi", failed.draftId);
+    const source = harness({
+      initial: [{ provider: "reapi", jobId: "fail1", kind: "image", model: "gpt-image-2.6", state: "failed", createdAt: 1, finishedAt: 2, prompt: "a cat", retryRequest: { kind: "image", model: "gpt-image-2.6", prompt: "a cat", options: { size: "1024x1024" } } }],
+    });
+    const fresh = source.watcher.retry("reapi", "fail1", { options: { size: "2160x3840" }, preset: "mobile" });
+    assert.ok(fresh);
+    assert.strictEqual(fresh.state, "approval");
+    assert.strictEqual(fresh.preset, "mobile");
+    assert.deepStrictEqual(fresh.request.options, { size: "2160x3840" }, "the override options replace the snapshot ones");
+    assert.strictEqual(source.watcher.retry("reapi", "fail1", { options: "nope", preset: 3 }).request.options.size, "1024x1024", "a malformed override falls back to the snapshot");
+    const dirty = source.watcher.retry("reapi", "fail1", {
+      options: { size: "1024x1024", apiKey: "TEST-SECRET-123", note: "Bearer abc.def" },
+    });
+    assert.ok(dirty, "an override retry still drafts");
+    assert.strictEqual(dirty.request.options.apiKey, undefined, "retry overrides are sanitised too");
+    assert.ok(!JSON.stringify(dirty.request).includes("TEST-SECRET-123"), "no secret from an override reaches the draft");
+    assert.ok(!JSON.stringify(dirty.request).includes("Bearer"), "no Bearer string from an override reaches the draft");
+  });
+
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exitCode = failed === 0 ? 0 : 1;
 })();

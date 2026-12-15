@@ -23,6 +23,13 @@
 //   ensureTicker()                                                        starts the clock while a job runs
 //   approve(job)                                                          sends an approval draft (fire-and-forget) optional
 //   cancel(job)                                                           cancels an approval draft (fire-and-forget) optional
+//   toggleFavorite(job) / isFavorite(job)                                 favorite toggle and state            optional
+//   retry(job) / recheck(job) / stopWatching(job)                         job actions; watcher.X(provider, jobId) is the fallback
+//   repeat(job) / vary(job)                                               detail actions (deps only)           optional
+//   useAsReference(jobs) / edit(jobs)                                     selection bar actions (deps only)    optional
+//   estimateCost(job) / balanceNotice(job)                                approval metadata hints              optional
+//   nativeDetail(job) -> true handled                                     host detail/lightbox, else in-panel  optional
+//   createEditor(text) / searchEditor / ctx.CreateEditor                  editor for the gallery search field  optional
 
 const PANEL_ID = "jobs";
 
@@ -87,6 +94,9 @@ const VIEW_NAME = { cards: "Cards", grid: "Grid", list: "List" };
 const KIND_FILTERS = ["all", "image", "video", "music"];
 const KIND_FILTER_NAME = { all: "Everything", image: "Images", video: "Video", music: "Music" };
 
+// The state filter: "all" plus every state a job can be in, in panel order. Only states present in scope are offered.
+const STATE_FILTERS = ["all", "watching", "approval", "sending", "completed", "failed", "timeout", "error", "cancelled", "stopped"];
+
 // One tall image used to fill the whole 380 pt panel: a card caps its media, and a chat card may be a little taller.
 const CARD_MEDIA_MAX_H = 160;
 const CODE_MEDIA_MAX_H = 220;
@@ -104,7 +114,11 @@ function prefsOf(value) {
   const view = VIEWS.includes(raw.view) ? raw.view : "cards";
   const kind = KIND_FILTERS.includes(raw.kind) ? raw.kind : "all";
   const scope = raw.scope === "session" || raw.scope === "all" ? raw.scope : "";
-  return { view: view, kind: kind, scope: scope };
+  const search = typeof raw.search === "string" ? raw.search.slice(0, 120) : "";
+  const state = STATE_FILTERS.includes(raw.state) ? raw.state : "all";
+  const favoritesOnly = raw.favoritesOnly === true;
+  const preset = typeof raw.preset === "string" && raw.preset.trim() !== "" ? raw.preset.trim().slice(0, 32) : "";
+  return { view: view, kind: kind, scope: scope, search: search, state: state, favoritesOnly: favoritesOnly, preset: preset };
 }
 
 // This session while one is known, which is the default; an explicitly picked All stays All.
@@ -131,6 +145,163 @@ function kindCounts(list) {
     counts[kind] = (counts[kind] || 0) + 1;
   }
   return counts;
+}
+
+// A job is a favorite when its stored flag says so (deps.isFavorite, when given, wins inside create()).
+function favoriteOf(job) {
+  return Boolean(job && (job.favorite === true || job.isFavorite === true));
+}
+
+// The gallery search: prompt, model, provider, job id, kind and file names, case-insensitive. Empty matches all.
+function matchesSearch(job, search) {
+  const needle = String(search || "").trim().toLowerCase();
+  if (!needle) {
+    return true;
+  }
+  const haystack = [job.prompt, job.model, job.provider, job.jobId, kindOf(job)]
+    .concat((job.files || []).map((path) => baseName(path)))
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+  return haystack.includes(needle);
+}
+
+// The public HTTPS artifact URLs of a job's images, in order, without duplicates. Providers accept only
+// public HTTPS URLs as references (lib/providers.js), so a saved local file alone cannot be selected: the
+// artifact URL the provider returned is what reference/edit actions send.
+// Mirrors lib/providers.js isPublicHttpsUrl: only public HTTPS hosts (FQDN or public IP, no userinfo,
+// loopback/private/link-local/reserved addresses or intranet names) can be references. Kept local so this
+// module stays standalone, like its other pure helpers.
+function isPublicHttpsUrl(value) {
+  if (typeof value !== "string" || value === "" || /\s/.test(value)) {
+    return false;
+  }
+  const match = /^https:\/\/([^/?#]+)/i.exec(value);
+  if (!match) {
+    return false;
+  }
+  const authority = match[1];
+  if (authority === "" || authority.indexOf("@") >= 0) {
+    return false;
+  }
+  let host = "";
+  let port = "";
+  if (authority.charAt(0) === "[") {
+    const close = authority.indexOf("]");
+    if (close < 0) {
+      return false;
+    }
+    host = authority.slice(1, close).toLowerCase();
+    const rest = authority.slice(close + 1);
+    if (rest !== "") {
+      if (!/^:\d{1,5}$/.test(rest)) {
+        return false;
+      }
+      port = rest.slice(1);
+    }
+    if (host === "" || !/^[0-9a-f:]+$/.test(host)) {
+      return false;
+    }
+    const first = host.split(":")[0];
+    const firstValue = first === "" ? 0 : parseInt(first, 16);
+    if (!(firstValue >= 0x2000 && firstValue <= 0x3fff)) {
+      return false;
+    }
+    if (host.indexOf("2001:db8:") === 0 || host.indexOf("2001:0db8:") === 0) {
+      return false;
+    }
+  } else {
+    if (authority.indexOf("[") >= 0 || authority.indexOf("]") >= 0) {
+      return false;
+    }
+    const parts = authority.split(":");
+    if (parts.length > 2) {
+      return false;
+    }
+    host = parts[0].toLowerCase().replace(/\.$/, "");
+    port = parts.length === 2 ? parts[1] : "";
+    if (port !== "" && !/^\d{1,5}$/.test(port)) {
+      return false;
+    }
+    if (
+      host === "" ||
+      host === "localhost" ||
+      /\.(localhost|local|internal|lan|home|corp|intranet|localdomain)$/.test(host)
+    ) {
+      return false;
+    }
+    const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    if (ipv4) {
+      if (ipv4.slice(1).some((part) => Number(part) > 255 || (part.length > 1 && part.charAt(0) === "0"))) {
+        return false;
+      }
+      const a = Number(ipv4[1]);
+      const b = Number(ipv4[2]);
+      const c = Number(ipv4[3]);
+      if (
+        a === 0 ||
+        a === 10 ||
+        a === 127 ||
+        a >= 224 ||
+        (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && b === 168) ||
+        (a === 169 && b === 254) ||
+        (a === 100 && b >= 64 && b <= 127) ||
+        (a === 198 && (b === 18 || b === 19)) ||
+        (a === 192 && b === 0 && c === 2) ||
+        (a === 198 && b === 51 && c === 100) ||
+        (a === 203 && b === 0 && c === 113)
+      ) {
+        return false;
+      }
+    } else {
+      if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
+        return false;
+      }
+      const labels = host.split(".");
+      if (labels.length < 2) {
+        return false;
+      }
+      if (!labels.every((label) => /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(label))) {
+        return false;
+      }
+      if (!/[a-z]/.test(labels[labels.length - 1])) {
+        return false;
+      }
+    }
+  }
+  if (port !== "") {
+    const portNumber = Number(port);
+    if (!(portNumber >= 1 && portNumber <= 65535)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function publicImageUrls(job) {
+  const seen = new Set();
+  const out = [];
+  for (const url of job && Array.isArray(job.artifacts) ? job.artifacts : []) {
+    if (!isPublicHttpsUrl(url) || !IMAGE_EXT.test(baseName(url)) || seen.has(url)) {
+      continue;
+    }
+    seen.add(url);
+    out.push(url);
+  }
+  return out;
+}
+
+function hasPublicImageUrl(job) {
+  return publicImageUrls(job).length > 0;
+}
+
+// Only a completed image with a public HTTPS artifact URL can be selected for reference/edit actions.
+function isSelectableImage(job) {
+  if (!job || job.state !== "completed" || kindOf(job) !== "image") {
+    return false;
+  }
+  return hasPublicImageUrl(job);
 }
 
 function formatDuration(ms) {
@@ -272,6 +443,13 @@ function create(deps) {
   // Jobs whose in-card delete confirmation is open, by "provider:jobId"; a redraw shows or hides the row.
   const pendingDelete = new Map();
 
+  // Local panel state that is not a saved preference: the multiple-selection of images ("provider:jobId"),
+  // the open detail job, a version bumped on every local toggle (for the memoized build), and the search editor.
+  const selectedKeys = new Set();
+  let detailKey = "";
+  let localVersion = 0;
+  let searchEditorObj = null;
+
   // Jobs whose chat card already handed their session over, by "provider:jobId": one write per job, never more.
   const adoptedSessions = new Set();
 
@@ -317,6 +495,249 @@ function create(deps) {
       // A store that refuses the write leaves the panel on its current choice.
     }
     refresh();
+  }
+
+  function bumpLocal() {
+    localVersion += 1;
+    refresh();
+  }
+
+  // Favorites: deps.isFavorite wins when given, else the job's stored flag. The toggle is deps.toggleFavorite
+  // (or watcher.toggleFavorite(provider, jobId)); without a callback the control stays disabled.
+  function isFavoriteJob(job) {
+    if (typeof deps.isFavorite === "function") {
+      try {
+        return deps.isFavorite(job) === true;
+      } catch (err) {
+        return favoriteOf(job);
+      }
+    }
+    return favoriteOf(job);
+  }
+
+  function favoriteCallback() {
+    if (typeof deps.toggleFavorite === "function") {
+      return (job) => deps.toggleFavorite(job);
+    }
+    if (typeof deps.onToggleFavorite === "function") {
+      return (job) => deps.onToggleFavorite(job);
+    }
+    const watcher = deps.watcher;
+    if (watcher && typeof watcher.toggleFavorite === "function") {
+      return (job) => watcher.toggleFavorite(job.provider, job.jobId);
+    }
+    return null;
+  }
+
+  function toggleFavoriteJob(job) {
+    const fn = favoriteCallback();
+    if (!fn) {
+      return;
+    }
+    try {
+      fn(job);
+    } catch (err) {
+      // The callback reports its own failures.
+    }
+    bumpLocal();
+  }
+
+  // Optional job callbacks: deps.X(job) wins; watcher.X(provider, jobId) is the fallback (retry, recheck and
+  // stopWatching already live on the watcher). Null means the control is rendered disabled.
+  function jobCallback(name) {
+    if (typeof deps[name] === "function") {
+      return (job) => deps[name](job);
+    }
+    const watcher = deps.watcher;
+    if (watcher && typeof watcher[name] === "function") {
+      return (job) => watcher[name](job.provider, job.jobId);
+    }
+    return null;
+  }
+
+  // Deps-only callbacks (repeat, vary, useAsReference, edit): no watcher fallback, so they stay disabled
+  // until the integration that owns them passes them in.
+  function depCallback(name) {
+    return typeof deps[name] === "function" ? deps[name] : null;
+  }
+
+  function callJobCallback(name, job) {
+    const fn = jobCallback(name);
+    if (!fn) {
+      return false;
+    }
+    try {
+      fn(job);
+    } catch (err) {
+      // The callback reports its own failures.
+    }
+    return true;
+  }
+
+  // Mirrors lib/watch.js RETRY_STATES / RECHECK_STATES gating; the watcher's own canRetry/canRecheck win when present.
+  const RETRYABLE_STATES = ["failed", "timeout", "error", "stopped"];
+  const RECHECKABLE_STATES = ["timeout", "error", "stopped"];
+
+  function canRetryJob(job) {
+    if (!job || !RETRYABLE_STATES.includes(job.state)) {
+      return false;
+    }
+    const watcher = deps.watcher;
+    if (watcher && typeof watcher.canRetry === "function") {
+      try {
+        return watcher.canRetry(job) === true;
+      } catch (err) {
+        // Fall through to the local heuristic.
+      }
+    }
+    return Boolean(job.retryRequest || job.request);
+  }
+
+  function canRecheckJob(job) {
+    if (!job || !RECHECKABLE_STATES.includes(job.state)) {
+      return false;
+    }
+    const watcher = deps.watcher;
+    if (watcher && typeof watcher.canRecheck === "function") {
+      try {
+        return watcher.canRecheck(job) === true;
+      } catch (err) {
+        // Fall through to the local heuristic.
+      }
+    }
+    return typeof job.jobId === "string" && job.jobId !== "" && job.jobId !== job.draftId;
+  }
+
+  function isSelectedJob(job) {
+    return selectedKeys.has(jobKey(job));
+  }
+
+  function toggleSelection(job) {
+    if (!isSelectableImage(job)) {
+      return;
+    }
+    const key = jobKey(job);
+    if (selectedKeys.has(key)) {
+      selectedKeys.delete(key);
+    } else {
+      selectedKeys.add(key);
+    }
+    bumpLocal();
+  }
+
+  function selectedJobs(list) {
+    return (list || []).filter((job) => selectedKeys.has(jobKey(job)) && isSelectableImage(job));
+  }
+
+  // The detail/lightbox: a host-provided nativeDetail(job) that returns true handles it; otherwise the
+  // in-panel detail view (detailView below) is the fallback.
+  function openDetail(job) {
+    if (!job) {
+      return;
+    }
+    if (typeof deps.nativeDetail === "function") {
+      try {
+        if (deps.nativeDetail(job) === true) {
+          return;
+        }
+      } catch (err) {
+        // Fall through to the in-panel detail.
+      }
+    }
+    detailKey = jobKey(job);
+    bumpLocal();
+  }
+
+  function closeDetail() {
+    detailKey = "";
+    bumpLocal();
+  }
+
+  function copyText(text, toastKey, toastFallback) {
+    if (system && typeof system.CopyText === "function") {
+      try {
+        system.CopyText(text);
+      } catch (err) {
+        return;
+      }
+    }
+    if (deps.toast && typeof deps.toast.Success === "function") {
+      deps.toast.Success(T(toastKey, {}, toastFallback), text);
+    }
+  }
+
+  // The gallery search field's editor: a host editor when deps provides a maker (createEditor, ctx.CreateEditor,
+  // or a ready searchEditor), else a plain memory editor with the same Text/SetText shape (tests, old hosts).
+  function memoryEditor(initial) {
+    const mem = {
+      text: typeof initial === "string" ? initial : "",
+      Text: () => mem.text,
+      SetText: (value) => {
+        mem.text = typeof value === "string" ? value : "";
+      },
+    };
+    return mem;
+  }
+
+  function searchEditor(prefs) {
+    if (searchEditorObj) {
+      return searchEditorObj;
+    }
+    const initial = prefs && typeof prefs.search === "string" ? prefs.search : "";
+    if (deps.searchEditor && typeof deps.searchEditor.Text === "function") {
+      searchEditorObj = deps.searchEditor;
+      return searchEditorObj;
+    }
+    const makers = [];
+    if (typeof deps.createEditor === "function") {
+      makers.push(() => deps.createEditor(initial));
+    }
+    if (deps.ctx && typeof deps.ctx.CreateEditor === "function") {
+      makers.push(() => deps.ctx.CreateEditor(initial));
+    }
+    if (typeof deps.CreateEditor === "function") {
+      makers.push(() => deps.CreateEditor(initial));
+    }
+    for (const make of makers) {
+      try {
+        const editor = make();
+        if (editor) {
+          searchEditorObj = editor;
+          return editor;
+        }
+      } catch (err) {
+        // Try the next maker, then the memory editor.
+      }
+    }
+    searchEditorObj = memoryEditor(initial);
+    return searchEditorObj;
+  }
+
+  function editorText(editor) {
+    if (!editor) {
+      return "";
+    }
+    try {
+      if (typeof editor.Text === "function") {
+        return String(editor.Text() || "");
+      }
+    } catch (err) {
+      // Fall through to the plain text field.
+    }
+    return typeof editor.text === "string" ? editor.text : "";
+  }
+
+  function searchFromEvent(event, editor) {
+    if (typeof event === "string") {
+      return event;
+    }
+    if (event && typeof event.text === "string") {
+      return event.text;
+    }
+    if (event && typeof event.value === "string") {
+      return event.value;
+    }
+    return editorText(editor);
   }
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -548,6 +969,7 @@ function create(deps) {
       approval: "Awaiting approval",
       sending: "Sending…",
       cancelled: "Cancelled",
+      stopped: "Watching stopped",
     };
     return T("panel.state." + state, {}, fallback[state] || state);
   }
@@ -676,6 +1098,99 @@ function create(deps) {
       }
     }
     return parts.join(" · ");
+  }
+
+  // Approval metadata: the preset when the draft carries one, an honest cost line (deps.estimateCost or the
+  // job's own estimate when known, "unknown" otherwise: lib/catalog.js has no deterministic pre-job price),
+  // and a balance notice only when deps provides one.
+  function presetIdOf(job) {
+    const sources = [
+      job && job.preset,
+      job && job.request && job.request.preset,
+      job && job.request && job.request.options && job.request.options.preset,
+    ];
+    for (const value of sources) {
+      if (typeof value === "string" && value.trim() !== "") {
+        return value.trim();
+      }
+    }
+    return "";
+  }
+
+  function approvalPresetLine(job) {
+    const id = presetIdOf(job);
+    if (!id) {
+      return "";
+    }
+    const word = T("preset." + id, {}, id);
+    return T("panel.approval.preset", { preset: word }, "Preset " + word);
+  }
+
+  function moneyText(amount, currency) {
+    const cur = typeof currency === "string" && currency !== "" ? currency : "USD";
+    return cur === "USD" ? "$" + (amount < 0.1 ? amount.toFixed(3) : amount.toFixed(2)) : cur + " " + amount.toFixed(2);
+  }
+
+  function estimatedCostOf(job) {
+    const fromValue = (value) => {
+      if (typeof value === "string" && value.trim() !== "") {
+        return value;
+      }
+      if (value && typeof value === "object" && value.known !== false) {
+        const amount =
+          typeof value.amountUsd === "number" ? value.amountUsd : typeof value.amount === "number" ? value.amount : typeof value.cost === "number" ? value.cost : null;
+        if (amount !== null && Number.isFinite(amount)) {
+          return moneyText(amount, value.currency);
+        }
+      }
+      return "";
+    };
+    if (typeof deps.estimateCost === "function") {
+      try {
+        const got = fromValue(deps.estimateCost(job));
+        if (got) {
+          return got;
+        }
+      } catch (err) {
+        // Fall through to the job's own estimate fields.
+      }
+    }
+    if (job && typeof job.estimatedCostUsd === "number" && Number.isFinite(job.estimatedCostUsd)) {
+      return moneyText(job.estimatedCostUsd, "USD");
+    }
+    return fromValue(job && job.estimatedCost);
+  }
+
+  function approvalCostLine(job) {
+    const est = estimatedCostOf(job);
+    if (est) {
+      return T("panel.approval.cost", { cost: est }, "Estimated cost " + est);
+    }
+    return T("panel.approval.costUnknown", {}, "Estimated cost unknown");
+  }
+
+  function balanceNoticeOf(job) {
+    for (const make of [deps.balanceNotice, deps.balanceWarning]) {
+      if (typeof make !== "function") {
+        continue;
+      }
+      let value = null;
+      try {
+        value = make(job);
+      } catch (err) {
+        continue;
+      }
+      if (typeof value === "string" && value.trim() !== "") {
+        return value;
+      }
+      if (value === true) {
+        return T("panel.approval.lowBalance", {}, "Low balance for this provider");
+      }
+    }
+    if (job && typeof job.balanceNotice === "string" && job.balanceNotice.trim() !== "") {
+      return job.balanceNotice;
+    }
+    return "";
   }
 
   // An approval draft's still picture: the job's shape and its kind's icon, with no animation at all.
@@ -1020,9 +1535,127 @@ function create(deps) {
     ]);
   }
 
-  function actions(job) {
+  function actions(job, opts) {
+    const options = opts || {};
     const out = [];
     const firstFile = Array.isArray(job.files) && job.files.length > 0 ? job.files[0] : "";
+    // Finished jobs can be marked as favorites (the host theme has no star icon, so the pressed
+    // circled-check is the toggle; its label carries the meaning). Completed images can also be
+    // selected; in the grid the tile's own check box is that toggle, so the compact row omits it.
+    const finished = job.state !== "watching" && job.state !== "approval" && job.state !== "sending";
+    if (finished) {
+      const fav = isFavoriteJob(job);
+      const favWord = fav ? T("panel.action.unfavorite", {}, "Remove from favorites") : T("panel.action.favorite", {}, "Mark as favorite");
+      out.push(
+        ui.iconButton(
+          clean({
+            icon: "circle-check",
+            variant: "ghost",
+            size: "small",
+            pressed: fav,
+            disabled: !favoriteCallback(),
+            label: favWord,
+            help: favWord,
+            onPress: () => toggleFavoriteJob(job),
+          }),
+        ),
+      );
+    }
+    if (!options.compact && job.state === "completed" && kindOf(job) === "image") {
+      if (isSelectableImage(job)) {
+        const sel = isSelectedJob(job);
+        const selWord = sel ? T("panel.action.deselect", {}, "Deselect image") : T("panel.action.select", {}, "Select image");
+        out.push(
+          ui.iconButton({
+            icon: "check",
+            variant: "ghost",
+            size: "small",
+            pressed: sel,
+            label: selWord,
+            help: selWord,
+            onPress: () => toggleSelection(job),
+          }),
+        );
+      } else {
+        // A completed image without a public URL stays explained instead of selectable: providers only
+        // accept public HTTPS references, so there is nothing honest to send for this one.
+        const word = T("panel.selection.noPublicUrl", {}, "No public image URL; this image cannot be used as a reference");
+        out.push(
+          ui.iconButton(
+            clean({
+              icon: "check",
+              variant: "ghost",
+              size: "small",
+              disabled: true,
+              label: word,
+              help: word,
+              onPress: () => {},
+            }),
+          ),
+        );
+      }
+    }
+    if (options.detail) {
+      const detailWord = T("panel.action.detail", {}, "Details");
+      out.push(
+        ui.iconButton({
+          icon: "outline-expand",
+          variant: "ghost",
+          size: "small",
+          label: detailWord,
+          help: detailWord,
+          onPress: () => openDetail(job),
+        }),
+      );
+    }
+    if (job.state === "watching") {
+      const word = T("panel.action.stopWatching", {}, "Stop watching");
+      out.push(
+        ui.iconButton(
+          clean({
+            icon: "stop",
+            variant: "ghost",
+            size: "small",
+            disabled: !jobCallback("stopWatching"),
+            label: word,
+            help: word,
+            onPress: () => callJobCallback("stopWatching", job),
+          }),
+        ),
+      );
+    }
+    if (canRetryJob(job)) {
+      const word = T("panel.action.retry", {}, "Retry generation");
+      out.push(
+        ui.iconButton(
+          clean({
+            icon: "refresh",
+            variant: "ghost",
+            size: "small",
+            disabled: !jobCallback("retry"),
+            label: word,
+            help: word,
+            onPress: () => callJobCallback("retry", job),
+          }),
+        ),
+      );
+    }
+    if (canRecheckJob(job)) {
+      const word = T("panel.action.recheck", {}, "Check again");
+      out.push(
+        ui.iconButton(
+          clean({
+            icon: "magnifying-glass",
+            variant: "ghost",
+            size: "small",
+            disabled: !jobCallback("recheck"),
+            label: word,
+            help: word,
+            onPress: () => callJobCallback("recheck", job),
+          }),
+        ),
+      );
+    }
     if (firstFile || job.folder) {
       out.push(
         ui.iconButton({
@@ -1083,7 +1716,22 @@ function create(deps) {
     return ui.row({ gap: 2, align: "center", revealOnHover: true }, out);
   }
 
-  function card(job, cardW, maxMediaH) {
+  // The discreet mark of a selected image over its thumbnail: an accent chip with the host's check.
+  function selectionBadge(pin, size) {
+    return ui.box({ pin: pin, w: size, h: size, radius: Math.round(size * 0.36), fill: "accent", center: true }, [
+      ui.icon("check", { size: Math.max(10, Math.round(size * 0.55)), color: "icon-on-accent" }),
+    ]);
+  }
+
+  function cardMedia(job, inner, maxMediaH) {
+    const node = media(job, inner, maxMediaH);
+    if (!isSelectedJob(job)) {
+      return node;
+    }
+    return ui.box({ w: inner, radius: 12, clip: true }, [node, selectionBadge({ right: 8, bottom: 8 }, 22)]);
+  }
+
+  function card(job, cardW, maxMediaH, inPanel) {
     const inner = cardW - CARD_PAD * 2;
     const kind = kindOf(job);
     const kindWord = T("panel.kind." + kind, {}, { image: "Image", video: "Video", music: "Song" }[kind]);
@@ -1119,6 +1767,19 @@ function create(deps) {
       const optionsLine = approvalOptionsLine(job);
       if (optionsLine) {
         info.push(ui.text("{1}", { size: 11, color: "text-weaker", wrap: true, w: "full", tabular: true }, optionsLine));
+      }
+      const presetLine = approvalPresetLine(job);
+      if (presetLine) {
+        info.push(ui.text("{1}", { size: 11, color: "text-weaker", wrap: true, w: "full" }, presetLine));
+      }
+      info.push(
+        ui.text("{1}", { size: 11, color: "text-weaker", wrap: true, w: "full", tabular: true }, approvalCostLine(job)),
+      );
+      const balanceNotice = balanceNoticeOf(job);
+      if (balanceNotice) {
+        info.push(
+          ui.text("{1}", { size: 11, weight: "medium", color: "status-warning", wrap: true, w: "full" }, balanceNotice),
+        );
       }
       info.push(
         ui.text(
@@ -1162,6 +1823,27 @@ function create(deps) {
         ),
       );
     }
+    if (job.state === "stopped") {
+      info.push(
+        ui.text(
+          "{1}",
+          { size: 11, color: "text-weaker", wrap: true, w: "full" },
+          T(
+            "panel.stopped.note",
+            {},
+            "Watching stopped here only. The provider job was not cancelled and may still finish or be charged; check it again, or retry as a new draft.",
+          ),
+        ),
+      );
+    } else if (canRetryJob(job)) {
+      info.push(
+        ui.text(
+          "{1}",
+          { size: 11, color: "text-weaker", wrap: true, w: "full" },
+          T("panel.retry.note", {}, "Retry creates a new draft. Nothing is charged until you press Generate."),
+        ),
+      );
+    }
     if (pendingDelete.has(jobKey(job))) {
       info.push(deleteRow(job));
     }
@@ -1174,7 +1856,7 @@ function create(deps) {
       );
     }
     foot.push(ui.spacer());
-    foot.push(actions(job));
+    foot.push(actions(job, { detail: inPanel === true }));
     info.push(ui.row({ w: "full", h: 24, gap: 8, align: "center" }, foot));
     return ui.col(
       {
@@ -1189,7 +1871,7 @@ function create(deps) {
         hoverGroup: true,
         clip: true,
       },
-      [media(job, inner, maxMediaH), ui.col({ w: "full", gap: 5, px: 2 }, info)],
+      [cardMedia(job, inner, maxMediaH), ui.col({ w: "full", gap: 5, px: 2 }, info)],
     );
   }
 
@@ -1276,6 +1958,71 @@ function create(deps) {
     });
   }
 
+  // The discreet gallery search: one field over the chips, with a clear button only while text is in it.
+  function searchRow(choice) {
+    const editor = searchEditor(choice);
+    const cells = [
+      ui.box({ grow: 1, shrink: true, minW: 0, clip: true }, [
+        ui.field({
+          key: "nyx-search",
+          editor: editor,
+          placeholder: T("panel.search.placeholder", {}, "Search prompt or model…"),
+          onChange: (event) => writePrefs({ search: searchFromEvent(event, editor) }),
+          onSubmit: () => writePrefs({ search: editorText(editor) }),
+        }),
+      ]),
+    ];
+    if (choice.search) {
+      cells.push(
+        ui.button({
+          text: T("panel.search.clear", {}, "Clear search"),
+          variant: "ghost",
+          size: "small",
+          onPress: () => {
+            try {
+              if (editor && typeof editor.SetText === "function") {
+                editor.SetText("");
+              }
+            } catch (err) {
+              // The preference below still clears the filter.
+            }
+            writePrefs({ search: "" });
+          },
+        }),
+      );
+    }
+    return ui.row({ w: "full", gap: 6, align: "center" }, cells);
+  }
+
+  // The state filter (a select, so the header stays one line) and the favorites chip, beside it.
+  function stateFilterRow(list, choice) {
+    const counts = {};
+    for (const job of list) {
+      counts[job.state] = (counts[job.state] || 0) + 1;
+    }
+    const present = STATE_FILTERS.filter((state) => state === "all" || counts[state] > 0);
+    const current = STATE_FILTERS.includes(choice.state) ? choice.state : "all";
+    if (!present.includes(current)) {
+      present.push(current);
+    }
+    const options = present.map((state) => ({
+      value: state,
+      label: state === "all" ? T("panel.filter.stateAll", {}, "All states") : stateWord(state) + " " + (counts[state] || 0),
+    }));
+    return ui.row({ w: "full", gap: 6, align: "center", wrap: true }, [
+      ui.select({
+        key: "nyx-state-filter",
+        value: current,
+        options: options,
+        onChange: (event) =>
+          writePrefs({ state: event && typeof event.value === "string" ? event.value : current }),
+      }),
+      chip(T("panel.filter.favorites", {}, "Favorites"), choice.favoritesOnly === true, () =>
+        writePrefs({ favoritesOnly: choice.favoritesOnly !== true }),
+      ),
+    ]);
+  }
+
   function header(list, choice, scope, counts, sessionId) {
     // A draft awaiting its click and one whose POST is leaving both count as in progress, like a watched job.
     const watching = list.filter((job) => job.state === "watching" || job.state === "approval" || job.state === "sending").length;
@@ -1328,6 +2075,8 @@ function create(deps) {
     // Nothing in scope means nothing to filter: the kind chips would only repeat "Everything 0".
     if (list.length > 0) {
       children.push(ui.row({ w: "full", gap: 6, align: "center", wrap: true }, kinds));
+      children.push(searchRow(choice));
+      children.push(stateFilterRow(list, choice));
     }
     return ui.col({ w: "full", px: 12, pt: 12, pb: 8, gap: 8 }, children);
   }
@@ -1490,9 +2239,30 @@ function create(deps) {
       );
       overlays.push(ui.box({ pin: { right: 6, top: 6 }, w: 8, h: 8, radius: 4, fill: stateDot(job.state) }));
     }
+    if (isSelectableImage(job)) {
+      const sel = isSelectedJob(job);
+      const selWord = sel ? T("panel.action.deselect", {}, "Deselect image") : T("panel.action.select", {}, "Select image");
+      overlays.push(
+        ui.box(
+          clean({
+            pin: { right: 6, top: 22 },
+            w: 20,
+            h: 20,
+            radius: 7,
+            fill: sel ? "accent" : "surface-1",
+            center: true,
+            role: "button",
+            label: selWord,
+            help: selWord,
+            onPress: () => toggleSelection(job),
+          }),
+          [ui.icon("check", { size: 12, color: sel ? "icon-on-accent" : "icon-weak" })],
+        ),
+      );
+    }
     overlays.push(
       ui.box({ pin: { left: 0, right: 0, bottom: 0 }, h: 28, px: 4, py: 2, fill: "surface-1", revealOnHover: true }, [
-        actions(job),
+        actions(job, { detail: true, compact: true }),
       ]),
     );
     const tile = ui.box(
@@ -1504,7 +2274,9 @@ function create(deps) {
         fill: "surface-2",
         clip: true,
         border:
-          job.state === "watching" || job.state === "approval" || job.state === "sending" ? "border-base" : "border-weak",
+          job.state === "watching" || job.state === "approval" || job.state === "sending" || isSelectedJob(job)
+            ? "border-base"
+            : "border-weak",
         hoverGroup: true,
         hover: play && job.state === "completed" ? "surface-hover" : undefined,
         role: play && job.state === "completed" ? "button" : undefined,
@@ -1575,7 +2347,12 @@ function create(deps) {
         hoverGroup: true,
       },
       [
-        listThumb(job, kind),
+        isSelectedJob(job)
+          ? ui.box({ w: 48, h: 48, radius: 10, clip: true }, [
+              listThumb(job, kind),
+              selectionBadge({ right: 2, bottom: 2 }, 16),
+            ])
+          : listThumb(job, kind),
         ui.col({ grow: 1, shrink: true, minW: 0, gap: 2 }, [
           heading,
           ui.text("{1}", { size: 11, color: "text-weak", truncate: true, w: "full" }, job.prompt || word),
@@ -1594,7 +2371,7 @@ function create(deps) {
           ),
         ]),
         statePill(job),
-        actions(job),
+        actions(job, { detail: true }),
       ],
     );
   }
@@ -1619,9 +2396,9 @@ function create(deps) {
             jobs,
             (job) => "job:" + job.provider + ":" + job.jobId,
             (job) => cardVersion(job, width),
-            (job) => card(job, cardW, CARD_MEDIA_MAX_H),
+            (job) => card(job, cardW, CARD_MEDIA_MAX_H, true),
           )
-        : jobs.map((job) => card(job, cardW, CARD_MEDIA_MAX_H)),
+        : jobs.map((job) => card(job, cardW, CARD_MEDIA_MAX_H, true)),
     );
   }
 
@@ -1660,15 +2437,200 @@ function create(deps) {
     const scope = scopeOf(prefs, sessionId);
     const scoped = list.filter((job) => inScope(job, scope, sessionId));
 
-    const jobs = (prefs.kind === "all" ? scoped : scoped.filter((job) => kindOf(job) === prefs.kind)).slice().reverse();
+    let jobs = prefs.kind === "all" ? scoped.slice() : scoped.filter((job) => kindOf(job) === prefs.kind);
+    if (prefs.state && prefs.state !== "all") {
+      jobs = jobs.filter((job) => job.state === prefs.state);
+    }
+    if (prefs.favoritesOnly === true) {
+      jobs = jobs.filter((job) => isFavoriteJob(job));
+    }
+    jobs = jobs.filter((job) => matchesSearch(job, prefs.search));
+    jobs.reverse();
     return { prefs, scope, scoped, jobs };
+  }
+
+  function dateText(ms) {
+    const value = Number(ms);
+    if (!Number.isFinite(value) || value <= 0) {
+      return "";
+    }
+    try {
+      return new Date(value).toISOString().slice(0, 19).replace("T", " ");
+    } catch (err) {
+      return "";
+    }
+  }
+
+  // The in-panel detail/lightbox fallback: a large preview, the full prompt, provider/model, date, size and
+  // path when known, and the job's actions. Repeat/Vary/Use as reference are deps-only and stay disabled
+  // until the integration that owns them passes them in.
+  function detailView(job, width) {
+    const inner = Math.max(220, width - 24);
+    const kind = kindOf(job);
+    const kindWord = T("panel.kind." + kind, {}, { image: "Image", video: "Video", music: "Song" }[kind]);
+    const filePath = (job.files || []).find((path) => typeof path === "string" && path !== "") || "";
+    const folderPath = filePath || job.folder || "";
+    const providerModel = [PROVIDER_NAME[job.provider] || job.provider, job.model || kindWord].filter(Boolean).join(" · ");
+    const metaLines = [providerModel];
+    const created = dateText(job.createdAt);
+    if (created) {
+      metaLines.push(T("panel.detail.created", { date: created }, "Created: " + created));
+    }
+    const finished = dateText(job.finishedAt);
+    if (finished && finished !== created) {
+      metaLines.push(T("panel.detail.finished", { date: finished }, "Finished: " + finished));
+    }
+    const imagePath = firstFile(job, IMAGE_EXT);
+    if (imagePath) {
+      const got = imageFor(imagePath);
+      if (got && got.state && got.state.width > 0 && got.state.height > 0) {
+        const size = got.state.width + "×" + got.state.height;
+        metaLines.push(T("panel.detail.size", { size: size }, "Size: " + size));
+      }
+    }
+    if (folderPath) {
+      metaLines.push(T("panel.detail.path", { path: folderPath }, "Path: " + folderPath));
+    }
+    const cost = costOf(job);
+    if (cost) {
+      metaLines.push(cost);
+    }
+    if (job.state === "completed" && kind === "image" && !hasPublicImageUrl(job)) {
+      metaLines.push(T("panel.selection.noPublicUrl", {}, "No public image URL; this image cannot be used as a reference"));
+    }
+    const meta = metaLines
+      .filter(Boolean)
+      .map((line) => ui.text("{1}", { size: 11, color: "text-weaker", wrap: true, w: "full", tabular: true }, line));
+    const repeatFn = depCallback("repeat");
+    const varyFn = depCallback("vary");
+    const referenceFn = depCallback("useAsReference");
+    const actionBtn = (word, enabled, onPress) =>
+      ui.button(clean({ text: word, variant: "ghost", size: "small", disabled: !enabled, onPress: onPress }));
+    const callDep = (fn, arg) => () => {
+      try {
+        fn(arg);
+      } catch (err) {
+        // The callback reports its own failures.
+      }
+    };
+    const actionsRow = [
+      actionBtn(T("panel.detail.open", {}, "Open"), Boolean(filePath), () => openFile(filePath)),
+      actionBtn(T("panel.action.reveal", {}, "Show in folder"), Boolean(folderPath), () => reveal(folderPath)),
+      actionBtn(T("panel.detail.copyPrompt", {}, "Copy prompt"), Boolean(job.prompt), () =>
+        copyText(job.prompt, "panel.copiedPrompt", "Prompt copied"),
+      ),
+      actionBtn(T("panel.detail.copyPath", {}, "Copy path"), Boolean(folderPath), () =>
+        copyText(folderPath, "panel.copiedPath", "Path copied"),
+      ),
+      // Repeat needs the original request: a completed job keeps no snapshot (lib/watch.js drops it, and
+      // the prompt alone is truncated for display), so without one the button stays disabled instead of
+      // promising a repeat it cannot faithfully build.
+      actionBtn(
+        T("panel.detail.repeat", {}, "Repeat"),
+        Boolean(repeatFn && job.prompt && (job.retryRequest || job.request)),
+        repeatFn ? callDep(repeatFn, job) : () => {},
+      ),
+      actionBtn(
+        T("panel.detail.vary", {}, "Vary"),
+        Boolean(varyFn && job.state === "completed"),
+        varyFn ? callDep(varyFn, job) : () => {},
+      ),
+      actionBtn(
+        T("panel.detail.useReference", {}, "Use as reference"),
+        Boolean(referenceFn && isSelectableImage(job)),
+        referenceFn ? callDep(referenceFn, [job]) : () => {},
+      ),
+    ];
+    const children = [
+      ui.row({ w: "full", gap: 8, align: "center" }, [
+        ui.button({
+          text: T("panel.detail.back", {}, "Back"),
+          variant: "ghost",
+          size: "small",
+          onPress: () => closeDetail(),
+        }),
+        ui.spacer(),
+        statePill(job),
+      ]),
+      media(job, inner, 320),
+    ];
+    if (job.prompt) {
+      children.push(ui.text("{1}", { size: 12, color: "text-base", wrap: true, w: "full" }, job.prompt));
+    }
+    children.push(ui.col({ w: "full", gap: 2 }, meta));
+    children.push(ui.row({ w: "full", gap: 6, align: "center", wrap: true }, actionsRow));
+    return ui.col({ w: "full", grow: 1, minH: 0, scrollY: true, px: 12, pb: 16, gap: 10, key: "detail" }, children);
+  }
+
+  // The discreet bar shown while images are selected: how many, and the deps-only reference/edit actions
+  // (disabled until the integration passes useAsReference(jobs) / edit(jobs) in), plus clearing the selection.
+  function selectionBar(list) {
+    const jobs = selectedJobs(list);
+    const referenceFn = depCallback("useAsReference");
+    const editFn = depCallback("edit");
+    const callList = (fn) => () => {
+      try {
+        fn(jobs);
+      } catch (err) {
+        // The callback reports its own failures.
+      }
+    };
+    const row = [
+      ui.text(
+        "{1}",
+        { size: 11, weight: "medium", color: "text-strong", noWrap: true },
+        T("panel.selection.count", { count: jobs.length }, jobs.length + " selected"),
+      ),
+      ui.spacer(),
+      ui.button(
+        clean({
+          text: T("panel.detail.useReference", {}, "Use as reference"),
+          variant: "ghost",
+          size: "small",
+          disabled: !referenceFn || jobs.length === 0,
+          onPress: referenceFn ? callList(referenceFn) : () => {},
+        }),
+      ),
+      ui.button(
+        clean({
+          text: T("panel.selection.edit", {}, "Edit"),
+          variant: "ghost",
+          size: "small",
+          disabled: !editFn || jobs.length === 0,
+          onPress: editFn ? callList(editFn) : () => {},
+        }),
+      ),
+      ui.button({
+        text: T("panel.selection.clear", {}, "Clear selection"),
+        variant: "ghost",
+        size: "small",
+        onPress: () => {
+          selectedKeys.clear();
+          bumpLocal();
+        },
+      }),
+    ];
+    return ui.row({ w: "full", px: 12, pb: 8, gap: 6, align: "center", wrap: true }, row);
   }
 
   function build(list, width, sessionId, choice, selected) {
     const { prefs, scope, scoped, jobs } = selected || selectJobs(list, sessionId, choice);
     const counts = kindCounts(scoped);
+    // A selection cannot outlive its job (or its public URL); prune it here so the bar never counts it.
+    for (const key of Array.from(selectedKeys)) {
+      const job = list.find((entry) => jobKey(entry) === key);
+      if (!job || !isSelectableImage(job)) {
+        selectedKeys.delete(key);
+      }
+    }
+    const detailJob = detailKey ? list.find((job) => jobKey(job) === detailKey) || null : null;
+    if (detailKey && !detailJob) {
+      detailKey = "";
+    }
     let body;
-    if (list.length === 0) {
+    if (detailJob) {
+      body = detailView(detailJob, width);
+    } else if (list.length === 0) {
       body = emptyState();
     } else if (scoped.length === 0) {
       body = sessionEmpty(list.length);
@@ -1681,7 +2643,12 @@ function create(deps) {
     } else {
       body = cardsBody(jobs, width);
     }
-    return ui.col({ w: "full", h: "full", fill: "bg-base" }, [header(scoped, prefs, scope, counts, sessionId), body]);
+    const children = [header(scoped, prefs, scope, counts, sessionId)];
+    if (!detailJob && selectedKeys.size > 0) {
+      children.push(selectionBar(list));
+    }
+    children.push(body);
+    return ui.col({ w: "full", h: "full", fill: "bg-base" }, children);
   }
 
   function imageKey(job, limit) {
@@ -1713,6 +2680,8 @@ function create(deps) {
       job.state === "watching" ? Math.floor(now() / 50) : 0,
       imageKey(job),
       pendingDelete.has(jobKey(job)) ? "delete" : "",
+      isFavoriteJob(job) ? "fav" : "",
+      isSelectedJob(job) ? "sel" : "",
       width,
     ].join("|");
   }
@@ -1756,7 +2725,9 @@ function create(deps) {
       width,
       themeKey(),
       images,
-      choice.view + "/" + choice.kind + "/" + choice.scope,
+      choice.view + "/" + choice.kind + "/" + choice.scope + "/" + choice.state + "/" + (choice.favoritesOnly ? "fav" : "") + "/" + choice.search,
+      detailKey,
+      localVersion,
       sessionId,
     ].join("|");
     if (view && typeof view.Memo === "function") {
@@ -1881,6 +2852,13 @@ module.exports = {
   VIEWS,
   VIEW_ICON,
   KIND_FILTERS,
+  STATE_FILTERS,
+  favoriteOf,
+  matchesSearch,
+  isSelectableImage,
+  publicImageUrls,
+  isPublicHttpsUrl,
+  hasPublicImageUrl,
   parseJobRef,
   cardBlock,
   prefsOf,

@@ -311,6 +311,33 @@ test("errors: unknown provider, kind, model, option and a missing prompt", () =>
   assert.throws(() => build("openai", "video", "sora", "x"), /images only/);
 });
 
+test("references: only public HTTPS hosts pass, private or credentialed hosts are refused", () => {
+  const bad = [
+    "https://localhost/x.png",
+    "https://127.0.0.1/x.png",
+    "https://192.168.1.9/x.png",
+    "https://10.0.0.5/x.png",
+    "https://172.16.0.9/x.png",
+    "https://user:pass@cdn.example.com/x.png",
+    "https://[::1]/x.png",
+    "https://[fe80::1]/x.png",
+    "https://nas.local/x.png",
+    "https://printer/x.png",
+    "http://cdn.example.com/x.png",
+    "https://cdn.example.com/x .png",
+  ];
+  for (const url of bad) {
+    assert.throws(
+      () => build("reapi", "image", "gpt-image-2.6-flare", "x", { image_urls: [url] }),
+      /only public HTTPS/,
+      url,
+    );
+  }
+  for (const url of ["https://cdn.example.com/x.png", "https://93.184.216.34/x.png", "https://file.deepytb.com/a/b.png?q=1"]) {
+    assert.doesNotThrow(() => build("reapi", "image", "gpt-image-2.6-flare", "x", { image_urls: [url] }), url);
+  }
+});
+
 test("redaction: no builder result carries a key, only the placeholder", () => {
   const results = [
     build("reapi", "image", "nano-banana-2.1", "x"),

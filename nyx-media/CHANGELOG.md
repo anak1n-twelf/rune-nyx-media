@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.10.0
+
+- **Gallery selection:** a completed image with a public HTTPS artifact URL can be selected for reuse.
+  **Use as reference** inserts the URLs into the composer when the host offers one (clipboard fallback,
+  at most 16 references); **Edit** opens a dialog that creates an approval draft with `image_urls` —
+  never a direct POST. Images saved only to disk explain why they cannot be selected.
+- **Detail view, search, favorites, state filter:** an in-panel detail (prompt, meta, actions) with a
+  host-detail fallback, header search over prompt/model/provider/job/files, a persisted favorite toggle
+  that survives the history limit, and a state filter. Repeat in the detail is only enabled while the
+  job still carries its original request.
+- **Honest retry, recheck and stop:** retry creates a *new* approval draft from a sanitised snapshot and
+  sends nothing by itself (long reference URLs are kept whole up to 4096 chars instead of being truncated
+  mid-token, and caller-supplied retry options are sanitised too); check-again spends one free status GET;
+  stop-watching only stops local polling — no verified provider cancel endpoint exists, so none is called
+  or claimed. Cancel stays reserved for drafts that have not been sent.
+- **Catalog and shape presets:** `lib/catalog.js` mirrors every builder (models, controls, reference
+  limits; cost estimates stay honestly unknown) and `lib/presets.js` translates wallpaper/mobile/post
+  shapes per model with builder validation. Commands, a composer pill and a menu item open the panel
+  pre-filtered without routing text or generating. The approval card shows the preset, the honest unknown
+  cost and a low-balance notice only when a balance was actually read.
+- **Reference and approval hardening:** builders and gallery selection now accept only public HTTPS hosts
+  (localhost, private/link-local/reserved IPs, intranet names and credentialed URLs are refused, not just
+  non-HTTPS schemes). With approval on but no background task service in the host, generation is refused
+  with nothing sent instead of falling back to `confirmSpend`.
+
 ## 0.9.4
 
 - **Preview reader quoting:** the Windows batched reader now passes its PowerShell script with

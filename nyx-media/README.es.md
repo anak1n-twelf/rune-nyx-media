@@ -62,6 +62,34 @@ Si Rune no puede leer un archivo directamente, el panel puede reducir la vista p
 a 640 píxeles en el lado mayor. Al ampliarla verás esa misma versión. Abre el archivo desde su carpeta
 para verlo a resolución completa. Rune gestiona por separado la galería del chat.
 
+### Galería: reutilizar, repetir y reintentar sin sorpresas
+
+Una imagen terminada cuya URL pública HTTPS conserva el proveedor puede **seleccionarse** en el panel. La barra
+de selección ofrece **Use as reference** (inserta las URL en el composer si el host lo permite, o las copia al
+portapapeles; máximo 16 referencias, porque ningún modelo acepta más en una generación) y **Edit**: un diálogo
+con prompt, proveedor, modelo y preset de forma que crea un **borrador de aprobación** con esas imágenes como
+referencia. Nada se envía ni se cobra hasta pulsar **Generate** en la tarjeta, igual que con cualquier otra
+generación. Una imagen guardada solo en disco, sin URL pública, explica por qué no puede seleccionarse.
+
+El botón **Details** abre un detalle con la vista ampliada, el prompt completo, el modelo, las fechas y las
+acciones habituales; **Repeat** solo está activo mientras el trabajo conserva su solicitud original. En la
+cabecera puedes **buscar** por prompt, modelo, proveedor o id, marcar **favoritos** (persistentes) y filtrar
+por estado.
+
+Tres acciones distintas y honestas para trabajos que no salieron bien: **Retry generation** crea un *nuevo*
+borrador de aprobación desde una copia saneada de la solicitud (nunca envía nada por sí solo),
+**Check again** hace una única consulta gratuita de estado, y **Stop watching** solo deja de vigilar el trabajo
+en este plugin: no existe un endpoint de cancelación verificado en ningún proveedor, así que tampoco se afirma
+que el proveedor haya cancelado nada. **Cancel** queda para el borrador aún no enviado.
+
+Los **presets de forma** (fondo de pantalla 16:9, móvil 9:16, publicación 1:1 y personalizado) se traducen a
+las opciones que cada modelo acepta de verdad y se validan antes de crear el borrador; la tarjeta de aprobación
+muestra el preset aplicado y mantiene el coste estimado como desconocido cuando nadie lo conoce. Comandos,
+pastilla del composer y menú abren el panel ya filtrado sin escribir nada por ti.
+
+Solo se aceptan referencias en **HTTPS públicas**: el generador y la galería rechazan `localhost`, direcciones
+privadas o reservadas, nombres de red interna y URL con credenciales incrustadas, no solo los esquemas no HTTPS.
+
 ### Música con Suno
 
 ![Una canción de Suno en el panel](docs/images/music.png)

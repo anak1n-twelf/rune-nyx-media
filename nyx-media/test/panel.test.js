@@ -1128,5 +1128,383 @@ test("a filtered running job starts no panel animation", () => {
   renderIn(p, { sessionId: "other" });
   assert(ticks === 1);
 });
+
+test("filters: search (prompt/model), the state select and the favorites chip filter the gallery", () => {
+  const j1 = { provider: "reapi", jobId: "s-blue", kind: "image", model: "gpt-image-2.6", prompt: "a blue apple", state: "completed", createdAt: NOW, finishedAt: NOW, favorite: true, files: ["D:\\out\\blue.png"] };
+  const j2 = { provider: "reapi", jobId: "s-fox", kind: "image", model: "flux-1", prompt: "a red fox", state: "completed", createdAt: NOW, finishedAt: NOW, files: ["D:\\out\\fox.png"] };
+  const j3 = { provider: "reapi", jobId: "s-wave", kind: "video", model: "veo3.1-fast", prompt: "a blue wave", state: "failed", createdAt: NOW, finishedAt: NOW, error: "nope" };
+  const jobs = [j1, j2, j3];
+  const keysOf = (tree) => find(tree, (n) => n.props.key && String(n.props.key).startsWith("job:")).map((n) => n.props.key);
+  // Pure helpers.
+  assert(panel.prefsOf({}).search === "" && panel.prefsOf({}).state === "all" && panel.prefsOf({}).favoritesOnly === false, "filter defaults");
+  assert(panel.prefsOf({ state: "bogus", favoritesOnly: true }).state === "all", "an unknown state falls back to all");
+  assert(panel.prefsOf({ state: "failed", favoritesOnly: true }).favoritesOnly === true, "saved filters survive");
+  assert(panel.matchesSearch(j1, "BLUE") && !panel.matchesSearch(j1, "fox"), "search is case-insensitive over prompt/model");
+  assert(panel.favoriteOf(j1) && !panel.favoriteOf(j2), "favoriteOf reads the stored flag");
+  // Saved prefs drive the filter before any image is read.
+  let tree = render(makePanel(jobs, { prefs: prefsStore({ search: "blue" }).prefs }));
+  assert(keysOf(tree).sort().join(",") === "job:reapi:s-blue,job:reapi:s-wave", keysOf(tree).join(","));
+  tree = render(makePanel(jobs, { prefs: prefsStore({ search: "flux" }).prefs }));
+  assert(keysOf(tree).join(",") === "job:reapi:s-fox", keysOf(tree).join(","));
+  tree = render(makePanel(jobs, { prefs: prefsStore({ favoritesOnly: true }).prefs }));
+  assert(keysOf(tree).join(",") === "job:reapi:s-blue", keysOf(tree).join(","));
+  // The state select writes the pref and filters.
+  const store = prefsStore();
+  const p = makePanel(jobs, { prefs: store.prefs });
+  tree = render(p);
+  assert(keysOf(tree).length === 3, "everything before filtering");
+  const select = find(tree, (n) => n.type === "select" && n.props.key === "nyx-state-filter");
+  assert(select.length === 1, "one state select");
+  const values = select[0].props.options.map((o) => o.value);
+  assert(values.includes("all") && values.includes("failed") && values.includes("completed"), "present states are offered: " + values.join(","));
+  assert(!values.includes("timeout"), "absent states are not offered");
+  select[0].props.onChange({ value: "failed" });
+  assert(store.state.value.state === "failed", JSON.stringify(store.state.value));
+  tree = render(p);
+  assert(keysOf(tree).join(",") === "job:reapi:s-wave", keysOf(tree).join(","));
+  // The favorites chip toggles.
+  const favChip = find(tree, (n) => n.props.label === "Favorites");
+  assert(favChip.length === 1, "the favorites chip");
+  // The search field: event text, then the editor fallback, then clear.
+  const store2 = prefsStore();
+  const p2 = makePanel(jobs, { prefs: store2.prefs });
+  let tree2 = render(p2);
+  const field = find(tree2, (n) => n.type === "field" && n.props.key === "nyx-search");
+  assert(field.length === 1, "the search field");
+  field[0].props.onChange({ text: "fox" });
+  assert(store2.state.value.search === "fox", JSON.stringify(store2.state.value));
+  tree2 = render(p2);
+  assert(keysOf(tree2).join(",") === "job:reapi:s-fox", keysOf(tree2).join(","));
+  const field2 = find(tree2, (n) => n.type === "field" && n.props.key === "nyx-search")[0];
+  field2.props.editor.SetText("blue");
+  field2.props.onChange({});
+  assert(store2.state.value.search === "blue", "the editor text is the fallback: " + JSON.stringify(store2.state.value));
+  tree2 = render(p2);
+  const clear = find(tree2, (n) => n.type === "button" && n.props.text === "Clear search");
+  assert(clear.length === 1, "clear appears while searching");
+  clear[0].props.onPress();
+  assert(store2.state.value.search === "", "clear empties the search");
+  tree2 = render(p2);
+  assert(keysOf(tree2).length === 3, "everything again after clearing");
+  noUndefinedProps(tree2);
+});
+
+test("favorites: the pressed circled-check in the actions calls deps.toggleFavorite, disabled without it", () => {
+  const job = { provider: "reapi", jobId: "fav1", kind: "image", model: "gpt-image-2.6", state: "completed", createdAt: NOW, finishedAt: NOW, favorite: false, files: ["D:\\out\\fav1.png"] };
+  const calls = [];
+  const p = makePanel([job], {
+    toggleFavorite: (one) => {
+      calls.push(one);
+      one.favorite = !one.favorite;
+    },
+  });
+  let tree = render(p);
+  const btn = find(tree, (n) => n.type === "iconButton" && n.props.label === "Mark as favorite");
+  assert(btn.length === 1 && btn[0].props.icon === "circle-check" && btn[0].props.pressed === false, JSON.stringify(btn.map((n) => n.props.icon)));
+  assert(btn[0].props.disabled !== true, "enabled with a callback");
+  btn[0].props.onPress();
+  assert(calls.length === 1 && calls[0] === job, "the toggle receives the job");
+  tree = render(p);
+  const on = find(tree, (n) => n.type === "iconButton" && n.props.label === "Remove from favorites");
+  assert(on.length === 1 && on[0].props.pressed === true, "pressed once favorite");
+  noUndefinedProps(tree);
+  // Without a callback: rendered, pressed from the flag, disabled.
+  const bare = render(makePanel([{ provider: "reapi", jobId: "fav2", kind: "image", state: "completed", createdAt: NOW, finishedAt: NOW, favorite: true, files: ["D:\\out\\fav2.png"] }]));
+  const off = find(bare, (n) => n.type === "iconButton" && n.props.label === "Remove from favorites");
+  assert(off.length === 1 && off[0].props.disabled === true && off[0].props.pressed === true, "disabled fallback keeps the state");
+  noUndefinedProps(bare);
+});
+
+test("detail: Details opens the in-panel detail (prompt, meta, actions) and Back returns; nativeDetail wins when it handles it", () => {
+  const job = {
+    provider: "reapi",
+    jobId: "det1",
+    kind: "image",
+    model: "gpt-image-2.6",
+    prompt: "a blue apple orchard at dawn",
+    state: "completed",
+    createdAt: NOW - 50000,
+    finishedAt: NOW - 10000,
+    credits: 10,
+    folder: "D:\\out",
+    files: ["D:\\out\\blue.png"],
+    artifacts: ["https://cdn.example.com/blue.png"],
+  };
+  const copied = [];
+  const revealed = [];
+  const opened = [];
+  const repeated = [];
+  const varied = [];
+  const referenced = [];
+  const p = makePanel([job], {
+    system: { Reveal: (path) => revealed.push(path), OpenExternal: (url) => opened.push(url), CopyText: (t) => copied.push(t) },
+    repeat: (one) => repeated.push(one),
+    vary: (one) => varied.push(one),
+    useAsReference: (list) => referenced.push(list),
+  });
+  let tree = render(p);
+  const details = find(tree, (n) => n.type === "iconButton" && n.props.label === "Details");
+  assert(details.length === 1 && details[0].props.icon === "outline-expand", "the details action");
+  details[0].props.onPress();
+  tree = render(p);
+  const words = texts(tree);
+  assert(words.includes("a blue apple orchard at dawn"), "the full prompt: " + words.join(" | "));
+  assert(words.some((t) => t.includes("reAPI · gpt-image-2.6")), "provider/model: " + words.join(" | "));
+  assert(words.some((t) => t.includes("D:\\out\\blue.png")), "the path: " + words.join(" | "));
+  const createdStr = new Date(job.createdAt).toISOString().slice(0, 19).replace("T", " ");
+  assert(words.some((t) => t.includes(createdStr)), "the date " + createdStr + ": " + words.join(" | "));
+  assert(words.some((t) => t.includes("1024×1536")), "the known size: " + words.join(" | "));
+  const btn = (txt) => find(tree, (n) => n.type === "button" && n.props.text === txt);
+  for (const txt of ["Open", "Show in folder", "Copy prompt", "Copy path", "Repeat", "Vary", "Use as reference"]) {
+    assert(btn(txt).length === 1, "detail button " + txt);
+  }
+  btn("Copy prompt")[0].props.onPress();
+  btn("Copy path")[0].props.onPress();
+  assert(copied.includes("a blue apple orchard at dawn") && copied.includes("D:\\out\\blue.png"), "copied: " + copied.join(" | "));
+  btn("Open")[0].props.onPress();
+  assert(opened.length === 1 && opened[0].includes("blue.png"), "opened: " + opened.join(" | "));
+  btn("Show in folder")[0].props.onPress();
+  assert(revealed[0] === "D:\\out\\blue.png", "revealed: " + revealed.join(" | "));
+  btn("Repeat")[0].props.onPress();
+  btn("Vary")[0].props.onPress();
+  btn("Use as reference")[0].props.onPress();
+  assert(repeated[0] === job && varied[0] === job, "repeat/vary receive the job");
+  assert(referenced.length === 1 && referenced[0].length === 1 && referenced[0][0] === job, "use as reference receives [job]");
+  btn("Back")[0].props.onPress();
+  tree = render(p);
+  assert(find(tree, (n) => n.type === "button" && n.props.text === "Repeat").length === 0, "back to the gallery");
+  noUndefinedProps(tree);
+  // A host native detail that handles the job replaces the in-panel one.
+  const native = [];
+  const p2 = makePanel([job], { nativeDetail: (one) => { native.push(one); return true; } });
+  let tree2 = render(p2);
+  find(tree2, (n) => n.type === "iconButton" && n.props.label === "Details")[0].props.onPress();
+  assert(native[0] === job, "nativeDetail received the job");
+  tree2 = render(p2);
+  assert(find(tree2, (n) => n.type === "button" && n.props.text === "Repeat").length === 0, "no in-panel detail when the host handles it");
+  // Without repeat/vary/reference callbacks, those detail buttons are disabled.
+  const p3 = makePanel([job]);
+  let tree3 = render(p3);
+  find(tree3, (n) => n.type === "iconButton" && n.props.label === "Details")[0].props.onPress();
+  tree3 = render(p3);
+  const repeatBtn = find(tree3, (n) => n.type === "button" && n.props.text === "Repeat");
+  assert(repeatBtn.length === 1 && repeatBtn[0].props.disabled === true, "repeat disabled without a callback");
+  noUndefinedProps(tree3);
+  // With a callback but no request snapshot (a completed job keeps none), Repeat stays disabled: the
+  // truncated display prompt alone cannot faithfully repeat the original request.
+  const bare = Object.assign({}, job, { retryRequest: undefined, request: undefined });
+  const p4 = makePanel([bare], { repeat: () => {} });
+  let tree4 = render(p4);
+  find(tree4, (n) => n.type === "iconButton" && n.props.label === "Details")[0].props.onPress();
+  tree4 = render(p4);
+  const bareRepeat = find(tree4, (n) => n.type === "button" && n.props.text === "Repeat");
+  assert(bareRepeat.length === 1 && bareRepeat[0].props.disabled === true, "repeat disabled without a request snapshot");
+  noUndefinedProps(tree4);
+});
+
+test("approval metadata: preset when present, honest unknown cost, known estimate and balance notice; buttons unchanged", () => {
+  const job = {
+    provider: "reapi",
+    jobId: "draft-meta1",
+    draftId: "draft-meta1",
+    model: "gpt-image-2.6",
+    kind: "image",
+    state: "approval",
+    createdAt: NOW - 1000,
+    prompt: "a blue apple",
+    aspect: 1,
+    preset: "wallpaper",
+    request: { kind: "image", model: "gpt-image-2.6", prompt: "a blue apple", options: { size: "2048x1152" } },
+  };
+  let tree = render(makePanel([job], { approve: () => {}, cancel: () => {} }));
+  let words = texts(tree);
+  assert(words.includes("Preset wallpaper"), "the preset line: " + words.join(" | "));
+  assert(words.includes("Estimated cost unknown"), "no price is invented: " + words.join(" | "));
+  assert(find(tree, (n) => n.type === "button").length === 2, "still exactly Cancel and Generate");
+  noUndefinedProps(tree);
+  // Known estimate from deps plus a balance notice.
+  tree = render(
+    makePanel([job], {
+      approve: () => {},
+      cancel: () => {},
+      estimateCost: () => ({ known: true, amountUsd: 0.66, currency: "USD" }),
+      balanceNotice: () => "Balance too low for reAPI",
+    }),
+  );
+  words = texts(tree);
+  assert(words.includes("Estimated cost $0.66"), "the known estimate: " + words.join(" | "));
+  assert(words.includes("Balance too low for reAPI"), "the balance notice: " + words.join(" | "));
+  assert(find(tree, (n) => n.type === "button").length === 2, "the buttons do not change");
+  noUndefinedProps(tree);
+  // A preset carried in the request options is named too.
+  const job2 = Object.assign({}, job, { jobId: "draft-meta2", draftId: "draft-meta2", preset: undefined, request: { kind: "image", model: "gpt-image-2.6", prompt: "p", options: { preset: "mobile" } } });
+  tree = render(makePanel([job2], { approve: () => {}, cancel: () => {} }));
+  assert(texts(tree).includes("Preset mobile"), "options preset: " + texts(tree).join(" | "));
+});
+
+test("retry, recheck and stop watching: gated by state, disabled without callbacks, wired with them", () => {
+  const snap = { kind: "image", model: "gpt-image-2.6", prompt: "p", options: {} };
+  const jobs = [
+    { provider: "reapi", jobId: "w1", kind: "image", model: "m", state: "watching", createdAt: NOW },
+    { provider: "reapi", jobId: "f1", kind: "image", model: "m", state: "failed", createdAt: NOW, finishedAt: NOW, error: "boom", retryRequest: snap },
+    { provider: "reapi", jobId: "t1", kind: "image", model: "m", state: "timeout", createdAt: NOW, finishedAt: NOW, error: "slow", retryRequest: snap },
+    { provider: "reapi", jobId: "s1", kind: "image", model: "m", state: "stopped", createdAt: NOW, finishedAt: NOW, error: "", retryRequest: snap },
+    { provider: "reapi", jobId: "c1", kind: "image", model: "m", state: "completed", createdAt: NOW, finishedAt: NOW, files: ["D:\\out\\c1.png"] },
+  ];
+  let tree = render(makePanel(jobs));
+  const stops = find(tree, (n) => n.type === "iconButton" && n.props.label === "Stop watching");
+  assert(stops.length === 1 && stops[0].props.icon === "stop" && stops[0].props.disabled === true, "stop only while watching, disabled without a callback");
+  const retries = find(tree, (n) => n.type === "iconButton" && n.props.label === "Retry generation");
+  assert(retries.length === 3 && retries.every((b) => b.props.icon === "refresh" && b.props.disabled === true), "retry on failed/timeout/stopped");
+  const rechecks = find(tree, (n) => n.type === "iconButton" && n.props.label === "Check again");
+  assert(rechecks.length === 2 && rechecks.every((b) => b.props.icon === "magnifying-glass" && b.props.disabled === true), "recheck on timeout/stopped");
+  assert(texts(tree).some((t) => t.includes("Watching stopped")), "the stopped pill: " + texts(tree).join(" | "));
+  assert(texts(tree).some((t) => t.includes("Watching stopped here only")), "the stopped note: " + texts(tree).join(" | "));
+  noUndefinedProps(tree);
+  const calls = { stop: [], retry: [], recheck: [] };
+  const p = makePanel(jobs, {
+    stopWatching: (job) => calls.stop.push(job.jobId),
+    retry: (job) => calls.retry.push(job.jobId),
+    recheck: (job) => calls.recheck.push(job.jobId),
+  });
+  tree = render(p);
+  find(tree, (n) => n.type === "iconButton" && n.props.label === "Stop watching")[0].props.onPress();
+  find(tree, (n) => n.type === "iconButton" && n.props.label === "Retry generation").forEach((b) => b.props.onPress());
+  find(tree, (n) => n.type === "iconButton" && n.props.label === "Check again").forEach((b) => b.props.onPress());
+  assert(calls.stop.join(",") === "w1", "stop: " + calls.stop.join(","));
+  assert(calls.retry.slice().sort().join(",") === "f1,s1,t1", "retry: " + calls.retry.join(","));
+  assert(calls.recheck.slice().sort().join(",") === "s1,t1", "recheck: " + calls.recheck.join(","));
+});
+
+test("selection: the check toggle, the badge over thumbnails, and the bar with reference/edit callbacks", () => {
+  const img1 = { provider: "reapi", jobId: "sel1", kind: "image", model: "gpt-image-2.6", state: "completed", createdAt: NOW, finishedAt: NOW, files: ["D:\\out\\s1.png"], artifacts: ["https://cdn.example.com/s1.png"] };
+  const img2 = { provider: "reapi", jobId: "sel2", kind: "image", model: "gpt-image-2.6", state: "completed", createdAt: NOW, finishedAt: NOW, files: ["D:\\out\\s2.png"], artifacts: ["https://cdn.example.com/s2.png"] };
+  const vid = { provider: "reapi", jobId: "sel3", kind: "video", model: "veo3.1-fast", state: "completed", createdAt: NOW, finishedAt: NOW, files: ["D:\\out\\s3.mp4"] };
+  const jobs = [img1, img2, vid];
+  const referenced = [];
+  const edited = [];
+  const store = prefsStore();
+  const p = makePanel(jobs, {
+    prefs: store.prefs,
+    useAsReference: (list) => referenced.push(list),
+    edit: (list) => edited.push(list),
+  });
+  let tree = render(p);
+  const selects = find(tree, (n) => n.type === "iconButton" && n.props.label === "Select image");
+  assert(selects.length === 2 && selects.every((b) => b.props.icon === "check" && b.props.pressed === false), "only the images can be selected");
+  selects.slice().forEach((b) => b.props.onPress());
+  tree = render(p);
+  assert(texts(tree).includes("2 selected"), "the bar counts the selection: " + texts(tree).join(" | "));
+  const badges = find(tree, (n) => n.type === "icon" && n.props.name === "check" && n.props.color === "icon-on-accent");
+  assert(badges.length === 2, "a badge over each selected card, got " + badges.length);
+  const refBtn = find(tree, (n) => n.type === "button" && n.props.text === "Use as reference");
+  const editBtn = find(tree, (n) => n.type === "button" && n.props.text === "Edit");
+  assert(refBtn.length === 1 && editBtn.length === 1, "the bar actions");
+  refBtn[0].props.onPress();
+  editBtn[0].props.onPress();
+  const ids = (list) => list.map((j) => j.jobId).sort().join(",");
+  assert(referenced.length === 1 && ids(referenced[0]) === "sel1,sel2", "reference receives the selected jobs");
+  assert(edited.length === 1 && ids(edited[0]) === "sel1,sel2", "edit receives the selected jobs");
+  noUndefinedProps(tree);
+  // In the grid the tile's own check box is the toggle and the mark.
+  find(tree, (n) => n.type === "iconButton" && n.props.icon === "playground-grid")[0].props.onPress();
+  tree = render(p);
+  const toggles = find(tree, (n) => n.type === "box" && n.props.label === "Deselect image");
+  assert(toggles.length === 2 && toggles.every((b) => b.props.fill === "accent"), "accent toggles on selected tiles");
+  assert(find(tree, (n) => n.type === "box" && n.props.revealOnHover === true).length === 3, "the hover actions stay");
+  noUndefinedProps(tree);
+  // Clearing empties the selection; without the deps callbacks the bar actions are disabled.
+  const clear = find(tree, (n) => n.type === "button" && n.props.text === "Clear selection");
+  assert(clear.length === 1, "clear selection");
+  clear[0].props.onPress();
+  tree = render(p);
+  assert(!texts(tree).includes("2 selected"), "the bar is gone after clearing");
+  const p2 = makePanel(jobs, { prefs: prefsStore().prefs });
+  let tree2 = render(p2);
+  find(tree2, (n) => n.type === "iconButton" && n.props.label === "Select image")[0].props.onPress();
+  tree2 = render(p2);
+  const refOff = find(tree2, (n) => n.type === "button" && n.props.text === "Use as reference");
+  const editOff = find(tree2, (n) => n.type === "button" && n.props.text === "Edit");
+  assert(refOff.length === 1 && refOff[0].props.disabled === true, "reference disabled without a callback");
+  assert(editOff.length === 1 && editOff[0].props.disabled === true, "edit disabled without a callback");
+  noUndefinedProps(tree2);
+});
+
+test("locales: the new panel keys exist in en and es in the same order", () => {
+  const en = require("../locales/en.json");
+  const es = require("../locales/es.json");
+  assert(JSON.stringify(Object.keys(en)) === JSON.stringify(Object.keys(es)), "en and es carry the same keys in the same order");
+  const keys = [
+    "panel.search.placeholder", "panel.search.clear", "panel.filter.stateAll", "panel.filter.favorites",
+    "panel.action.favorite", "panel.action.unfavorite", "panel.action.detail", "panel.action.select", "panel.action.deselect",
+    "panel.detail.back", "panel.detail.open", "panel.detail.repeat", "panel.detail.vary", "panel.detail.useReference",
+    "panel.detail.copyPrompt", "panel.detail.copyPath", "panel.detail.created", "panel.detail.finished", "panel.detail.size",
+    "panel.detail.path", "panel.copiedPrompt", "panel.copiedPath", "panel.approval.preset", "panel.approval.cost",
+    "panel.approval.costUnknown", "panel.approval.lowBalance", "panel.selection.count", "panel.selection.edit", "panel.selection.clear",
+    "panel.selection.noPublicUrl", "reference.insert", "reference.inserted", "reference.copied", "reference.copyFailed",
+    "edit.title", "edit.prompt", "edit.promptPlaceholder", "edit.provider", "edit.model", "edit.preset", "edit.create",
+    "edit.cancel", "edit.selected", "edit.noKey", "edit.tooMany", "edit.invalidPrompt", "edit.unsupportedModel",
+    "edit.created", "edit.unavailable", "edit.noModels", "panel.repeat.created", "panel.repeat.unavailable",
+    "command.images", "command.video", "command.music", "command.wallpaper", "command.mobile", "command.post",
+  ];
+  for (const key of keys) {
+    assert(typeof en[key] === "string" && en[key] !== "", "en " + key);
+    assert(typeof es[key] === "string" && es[key] !== "", "es " + key);
+  }
+  assert(en["panel.search.placeholder"] === "Search prompt or model…", "en placeholder");
+  assert(es["panel.selection.clear"] === "Borrar selección", "es clear");
+  assert(en["panel.approval.costUnknown"] === "Estimated cost unknown", "en unknown cost");
+  assert(en["reference.insert"].includes("image_urls") && en["reference.insert"].includes("{{urls}}"), "en reference insert names image_urls and the urls placeholder");
+  assert(es["edit.create"] === "Crear borrador", "es edit create");
+  assert(es["panel.selection.noPublicUrl"].length > 0 && en["panel.selection.noPublicUrl"].includes("public"), "no-public-url explained in both");
+});
+
+test("selection: only a completed image with a public HTTPS artifact URL selects; without one it is explained", () => {
+  const withUrl = {
+    provider: "reapi", jobId: "u1", kind: "image", model: "gpt-image-2.6", prompt: "with url",
+    state: "completed", createdAt: NOW, finishedAt: NOW, files: ["D:\\out\\u1.png"],
+    artifacts: [
+      "https://cdn.example.com/u1.png",
+      "https://cdn.example.com/u1.png",
+      "http://insecure.example.com/u2.png",
+      "not-a-url",
+      "https://127.0.0.1/u2.png",
+      "https://192.168.1.4/u3.png",
+      "https://user:pass@cdn.example.com/u4.png",
+      "https://nas.local/u5.png",
+    ],
+  };
+  const noUrl = {
+    provider: "reapi", jobId: "u2", kind: "image", model: "gpt-image-2.6", prompt: "without url",
+    state: "completed", createdAt: NOW, finishedAt: NOW, files: ["D:\\out\\u2.png"],
+  };
+  const video = {
+    provider: "reapi", jobId: "u3", kind: "video", model: "veo3.1-fast",
+    state: "completed", createdAt: NOW, finishedAt: NOW, files: ["D:\\out\\u3.mp4"], artifacts: ["https://cdn.example.com/u3.mp4"],
+  };
+  assert(JSON.stringify(panel.publicImageUrls(withUrl)) === JSON.stringify(["https://cdn.example.com/u1.png"]), "public urls: https only, deduped, images only: " + panel.publicImageUrls(withUrl).join(","));
+  assert(panel.hasPublicImageUrl(withUrl) && !panel.hasPublicImageUrl(noUrl), "hasPublicImageUrl");
+  assert(panel.isSelectableImage(withUrl), "a completed image with a public url selects");
+  assert(!panel.isSelectableImage(noUrl), "a saved file alone does not select");
+  assert(!panel.isSelectableImage(video) && !panel.isSelectableImage(Object.assign({}, withUrl, { state: "failed" })), "only completed images select");
+  assert(panel.prefsOf({ preset: " wallpaper " }).preset === "wallpaper" && panel.prefsOf({}).preset === "", "the preset pref survives, trimmed");
+  const p = makePanel([withUrl, noUrl], { useAsReference: () => {}, edit: () => {} });
+  let tree = render(p);
+  const selects = find(tree, (n) => n.type === "iconButton" && n.props.label === "Select image");
+  assert(selects.length === 1, "only the public-url image shows an enabled select: " + selects.length);
+  const explained = find(tree, (n) => n.type === "iconButton" && n.props.disabled === true && String(n.props.label || "").includes("public image URL"));
+  assert(explained.length === 1, "the image without a public url shows the disabled explanation");
+  noUndefinedProps(tree);
+  // In the detail, the same image explains why and its reference action stays disabled.
+  const solo = makePanel([noUrl], { useAsReference: () => {}, edit: () => {} });
+  let soloTree = render(solo);
+  find(soloTree, (n) => n.type === "iconButton" && n.props.label === "Details")[0].props.onPress();
+  soloTree = render(solo);
+  assert(texts(soloTree).some((t) => t.includes("No public image URL")), "the detail explains the missing public url: " + texts(soloTree).join(" | "));
+  const refBtn = find(soloTree, (n) => n.type === "button" && n.props.text === "Use as reference");
+  assert(refBtn.length === 1 && refBtn[0].props.disabled === true, "use as reference disabled without a public url");
+  noUndefinedProps(soloTree);
+});
+
 console.log(`${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

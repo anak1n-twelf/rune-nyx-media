@@ -100,13 +100,126 @@ function str(name, value, where) {
   }
 }
 
+// A reference URL is public only when it is HTTPS with a public host: FQDN or public IP literal, no
+// userinfo, no loopback/private/link-local/reserved address and no intranet name. Providers fetch these
+// server-side, so "https://" alone is not enough (https://127.0.0.1/... or https://user:pass@host/... pass a
+// scheme check but are not public references). Parsed by hand so the check does not depend on a URL global.
+function isPublicHttpsUrl(value) {
+  if (typeof value !== "string" || value === "" || /\s/.test(value)) {
+    return false;
+  }
+  const match = /^https:\/\/([^/?#]+)/i.exec(value);
+  if (!match) {
+    return false;
+  }
+  const authority = match[1];
+  if (authority === "" || authority.indexOf("@") >= 0) {
+    return false;
+  }
+  let host = "";
+  let port = "";
+  if (authority.charAt(0) === "[") {
+    const close = authority.indexOf("]");
+    if (close < 0) {
+      return false;
+    }
+    host = authority.slice(1, close).toLowerCase();
+    const rest = authority.slice(close + 1);
+    if (rest !== "") {
+      if (!/^:\d{1,5}$/.test(rest)) {
+        return false;
+      }
+      port = rest.slice(1);
+    }
+    if (host === "" || !/^[0-9a-f:]+$/.test(host)) {
+      return false;
+    }
+    const first = host.split(":")[0];
+    const firstValue = first === "" ? 0 : parseInt(first, 16);
+    // Only global unicast (2000::/3) is public; loopback, link-local, unique-local and the documentation
+    // range 2001:db8::/32 are not.
+    if (!(firstValue >= 0x2000 && firstValue <= 0x3fff)) {
+      return false;
+    }
+    if (host.indexOf("2001:db8:") === 0 || host.indexOf("2001:0db8:") === 0) {
+      return false;
+    }
+  } else {
+    if (authority.indexOf("[") >= 0 || authority.indexOf("]") >= 0) {
+      return false;
+    }
+    const parts = authority.split(":");
+    if (parts.length > 2) {
+      return false;
+    }
+    host = parts[0].toLowerCase().replace(/\.$/, "");
+    port = parts.length === 2 ? parts[1] : "";
+    if (port !== "" && !/^\d{1,5}$/.test(port)) {
+      return false;
+    }
+    if (
+      host === "" ||
+      host === "localhost" ||
+      /\.(localhost|local|internal|lan|home|corp|intranet|localdomain)$/.test(host)
+    ) {
+      return false;
+    }
+    const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    if (ipv4) {
+      if (ipv4.slice(1).some((part) => Number(part) > 255 || (part.length > 1 && part.charAt(0) === "0"))) {
+        return false;
+      }
+      const a = Number(ipv4[1]);
+      const b = Number(ipv4[2]);
+      const c = Number(ipv4[3]);
+      if (
+        a === 0 ||
+        a === 10 ||
+        a === 127 ||
+        a >= 224 ||
+        (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && b === 168) ||
+        (a === 169 && b === 254) ||
+        (a === 100 && b >= 64 && b <= 127) ||
+        (a === 198 && (b === 18 || b === 19)) ||
+        (a === 192 && b === 0 && c === 2) ||
+        (a === 198 && b === 51 && c === 100) ||
+        (a === 203 && b === 0 && c === 113)
+      ) {
+        return false;
+      }
+    } else {
+      if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
+        return false;
+      }
+      const labels = host.split(".");
+      if (labels.length < 2) {
+        return false;
+      }
+      if (!labels.every((label) => /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(label))) {
+        return false;
+      }
+      if (!/[a-z]/.test(labels[labels.length - 1])) {
+        return false;
+      }
+    }
+  }
+  if (port !== "") {
+    const portNumber = Number(port);
+    if (!(portNumber >= 1 && portNumber <= 65535)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // reAPI accepts only public HTTPS URLs as references: no uploads, and data: URLs are refused.
 function urls(name, value, max, where) {
   if (!Array.isArray(value) || value.length === 0 || value.length > max) {
     fail(`option ${name} must be an array of 1 to ${max} public HTTPS URLs for ${where}`);
   }
   for (const url of value) {
-    if (typeof url !== "string" || !/^https:\/\//i.test(url)) {
+    if (!isPublicHttpsUrl(url)) {
       fail(`option ${name} accepts only public HTTPS URLs for ${where}; data: URLs and local paths are refused`);
     }
   }
@@ -969,6 +1082,7 @@ function buildRequest(input) {
 module.exports = {
   buildRequest,
   pollUrlFor,
+  isPublicHttpsUrl,
   PROVIDERS,
   KINDS,
   REDACTED,
