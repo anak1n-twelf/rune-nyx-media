@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.10.1
+
+- **Rune 1.1 capabilities:** `plugin.toml` now declares `capabilities = ["network", "process", "secrets"]`.
+  Rune 1.1.1 denies privileged host services to third-party plugins unless they are declared, so
+  provider requests (`Http`), the OS keyring (`Secrets`), and the `Process` helpers for downloads,
+  previews and the Recycle Bin are refused at runtime even while the plugin shows as enabled.
+
 ## 0.10.0
 
 - **Gallery selection:** a completed image with a public HTTPS artifact URL can be selected for reuse.
