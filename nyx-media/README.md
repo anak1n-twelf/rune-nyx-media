@@ -8,7 +8,7 @@ that spends money. By default nothing is spent until the user presses **Generate
 returns, refusing the call unless it passes `confirmSpend: true`.
 
 **Platform:** Windows only (downloads use `curl.exe` and `nyx-fetch.exe`, deleting uses the Windows Recycle
-Bin), on the official OpenCode Rune app with JavaScript plugins (contract 1.15). Current version: **0.10.0**
+Bin), on the official OpenCode Rune app with JavaScript plugins (contract 1.15). Current version: **0.10.1**
 (see [CHANGELOG.md](CHANGELOG.md)).
 
 ## Installation
