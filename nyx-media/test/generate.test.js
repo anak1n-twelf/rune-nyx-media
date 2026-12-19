@@ -86,6 +86,26 @@ function handle(res, path, method, body) {
       },
     });
   }
+  // The Kling model-routes shapes: the id travels in the POST path, the poll wraps the job in a data array.
+  if (method === "POST" && path === "/cometapi/text-to-video/kling-4.5") {
+    return json(res, 200, { code: 0, message: "SUCCEED", data: { id: "kling-job-1", status: "submitted" } });
+  }
+  if (method === "GET" && path.startsWith("/cometapi/tasks?task_ids=")) {
+    if (state.job === "processing") {
+      return json(res, 200, { code: 0, message: "SUCCEED", data: [{ id: "kling-job-1", status: "processing" }] });
+    }
+    return json(res, 200, {
+      code: 0,
+      message: "SUCCEED",
+      data: [
+        {
+          id: "kling-job-1",
+          status: "succeeded",
+          outputs: [{ type: "video", url: "https://cdn.example/kling.mp4", duration: 5 }],
+        },
+      ],
+    });
+  }
   return json(res, 404, { error: "no such route" });
 }
 
@@ -309,6 +329,47 @@ server.listen(0, "127.0.0.1", async () => {
     assert.strictEqual(state.seen[0].path, "/cometapi/v1/images/generations");
     assert.strictEqual(r.jobId, "comet-job-1");
     assert.strictEqual(r.provider, "cometapi");
+  });
+
+  await test("cometapi kling 4.5: model-routes create, poll and data[0].outputs parsing", async () => {
+    reset();
+    const created = await generate.createJob(
+      { provider: "cometapi", kind: "video", model: "kling-4.5", prompt: "a paper boat", confirmSpend: true },
+      KEY,
+    );
+    results.push(created);
+    assert.strictEqual(state.posts, 1);
+    assert.strictEqual(state.seen[0].path, "/cometapi/text-to-video/kling-4.5");
+    // The model id travels in the URL path, the draft default in settings, and nothing else.
+    const sent = JSON.parse(state.seen[0].body);
+    assert.strictEqual(sent.prompt, "a paper boat");
+    assert.deepStrictEqual(sent.settings, { resolution: "480p" });
+    assert.ok(!("model" in sent) && !("model_name" in sent), "the body carries no model field");
+    assert.strictEqual(created.jobId, "kling-job-1");
+    // "submitted" maps to queued.
+    assert.strictEqual(created.status, "queued");
+
+    // The poll wraps the job in a data array: processing first, then succeeded.
+    state.job = "processing";
+    const running = await generate.jobStatus(
+      { provider: "cometapi", kind: "video", model: "kling-4.5", jobId: "kling-job-1" },
+      KEY,
+    );
+    results.push(running);
+    assert.strictEqual(running.status, "processing");
+    assert.strictEqual(running.providerStatus, "processing");
+
+    state.job = "completed";
+    const done = await generate.jobStatus(
+      { provider: "cometapi", kind: "video", model: "kling-4.5", jobId: "kling-job-1" },
+      KEY,
+    );
+    results.push(done);
+    assert.strictEqual(done.status, "completed");
+    assert.deepStrictEqual(done.artifacts, ["https://cdn.example/kling.mp4"]);
+    const last = state.seen[state.seen.length - 1];
+    assert.strictEqual(last.path, "/cometapi/tasks?task_ids=kling-job-1");
+    assert.ok(!JSON.stringify(done).includes(KEY));
   });
 
   await test("500: the POST is not retried, and the error carries the status only", async () => {

@@ -265,6 +265,58 @@ const DEFS = [
     notes: ["duration -1 is also accepted by the builder; otherwise an integer from 4 to 30", "image_urls takes at most 1 reference"],
   },
   {
+    provider: "reapi", kind: "video", family: "seedance-2-6",
+    examples: ["seedance-2-6"], openEnded: false, required: [],
+    controls: {
+      duration: ctlInt(4, 30, 5),
+      resolution: ctlEnum(["720p", "1080p", "4k"], "720p"),
+      size: ctlEnum(["adaptive", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9"], "16:9"),
+      generate_audio: ctlBool(false),
+      image_urls: ctlUrlList(30),
+      video_urls: ctlUrlList(10),
+      audio_urls: ctlUrlList(10),
+      omni_reference_task_type: ctlEnum(["auto", "reference", "edit", "extend"]),
+    },
+    notes: [
+      "generate_audio defaults to true upstream; duration defaults to 5, resolution to 720p and size to 16:9",
+      "image_urls takes up to 30 references, video_urls up to 10 and audio_urls up to 10",
+    ],
+  },
+  {
+    provider: "reapi", kind: "video", family: "seedance-2-6-flash",
+    examples: ["seedance-2-6-flash"], openEnded: false, required: [],
+    controls: {
+      duration: ctlInt(4, 30, 5),
+      resolution: ctlEnum(["720p", "1080p"], "720p"),
+      size: ctlEnum(["adaptive", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9"], "16:9"),
+      generate_audio: ctlBool(false),
+      image_urls: ctlUrlList(10),
+      video_urls: ctlUrlList(5),
+      audio_urls: ctlUrlList(5),
+      omni_reference_task_type: ctlEnum(["auto", "reference", "edit", "extend"]),
+    },
+    notes: [
+      "same contract as seedance-2-6 but without 4k and with lower reference caps (10 images, 5 videos, 5 audio)",
+      "generate_audio defaults to true upstream; duration defaults to 5, resolution to 720p and size to 16:9",
+    ],
+  },
+  {
+    provider: "reapi", kind: "video", family: "muse-video-2",
+    examples: ["muse-video-2"], openEnded: false, required: [],
+    controls: {
+      duration: ctlInt(4, 30, 10),
+      resolution: ctlEnum(["720p", "auto"], "720p"),
+      aspect_ratio: ctlEnum(["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9", "auto"], "16:9"),
+      image_urls: ctlUrlList(10),
+      generation_type: ctlEnum(["frame", "first_frame", "reference", "r2v"]),
+      audio: ctlBool(false),
+    },
+    notes: [
+      "muse-video without -2 is a different model and is not mapped to this family",
+      "audio defaults to on upstream; duration defaults to 10",
+    ],
+  },
+  {
     provider: "reapi", kind: "video", family: "veo3.1",
     pattern: "veo3.1* except *-official", examples: ["veo3.1-fast"], openEnded: true, required: [],
     controls: {
@@ -285,6 +337,24 @@ const DEFS = [
     notes: ["audio exists only on these -official channels; generate_audio defaults to false upstream"],
   },
   {
+    provider: "reapi", kind: "video", family: "kling-4-5-preview",
+    examples: ["kling-4-5-preview"], openEnded: false, required: [],
+    controls: {
+      aspect_ratio: ctlEnum(["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"], "16:9"),
+      duration: ctlInt(3, 45, 5),
+      resolution: ctlEnum(["480p", "1080p"], "480p"),
+      image_urls: ctlUrlList(2),
+      first_frame_image: ctlUrl(),
+      last_frame_image: ctlUrl(),
+    },
+    notes: [
+      "the builder sends resolution 480p (draft) unless another is asked; 720p and 4k are refused upstream",
+      "aspect_ratio is text-to-video only: the provider refuses it with any image input",
+      "image_urls (1-2) is mutually exclusive with first_frame_image and last_frame_image; last_frame_image needs first_frame_image",
+      "stereo audio is always included and cannot be turned off; image_with_roles exists upstream but is not wired",
+    ],
+  },
+  {
     provider: "reapi", kind: "video", family: "kling-3-0",
     examples: ["kling-3-0"], openEnded: false, required: [],
     controls: {
@@ -296,6 +366,23 @@ const DEFS = [
     notes: [],
   },
   // ---- CometAPI video ----
+  {
+    provider: "cometapi", kind: "video", family: "kling-4x",
+    examples: ["kling-4.5"], openEnded: false, required: [],
+    controls: {
+      image: ctlUrl(),
+      aspect_ratio: Object.assign(ctlEnum(["21:9", "16:9", "9:16", "1:1"], "16:9"), { unverified: true }),
+      duration: Object.assign(ctlInt(3, 45, 5), { unverified: true }),
+      resolution: Object.assign(ctlEnum(["480p", "720p", "1080p"], "480p"), { unverified: true }),
+    },
+    notes: [
+      "model-routes: the model id rides in the URL path (/text-to-video/ or /image-to-video/), never in the body; kling-4-5 is an accepted alias",
+      "UNVERIFIED: the docs stop at kling-4.0, so the value sets mirror the 4.0 schema and the reAPI 4.5 contract; if 480p is refused, retry at 720p",
+      "the builder sends resolution 480p (draft) unless another is asked; duration travels as a JSON number",
+      "aspect_ratio is text-to-video only; image is the first frame (public HTTPS URL) and routes to /image-to-video/",
+      "poll is GET /tasks?task_ids={id}; the video url sits in data[0].outputs[].url",
+    ],
+  },
   {
     provider: "cometapi", kind: "video", family: "kling",
     pattern: "kling*", examples: ["kling-v3"], openEnded: true, required: [],
@@ -309,6 +396,20 @@ const DEFS = [
       "duration and sound travel as text (on/off), not as a number/boolean",
       "image is refused: image-to-video is the separate Kling endpoint, not supported yet",
       "duration allowed set is UNVERIFIED: any whole number of seconds passes the builder",
+    ],
+  },
+  {
+    provider: "cometapi", kind: "video", family: "seedance-2.6",
+    pattern: "seedance-2[.-]6", examples: ["seedance-2.6"], openEnded: false, required: [],
+    controls: {
+      seconds: Object.assign(ctlInt(4, 30, 5), { unverified: true }),
+      size: Object.assign(ctlString("1280x720", { pattern: "WIDTHxHEIGHT" }), { unverified: true }),
+    },
+    notes: [
+      "UNVERIFIED: CometAPI's public model catalog lists seedance-2.6 as upcoming (catalog id seedance-2.6, code seedance-2-6) with no endpoint or API doc yet; the builder mirrors the Seedance 2.5 multipart /v1/videos branch",
+      "seedance-2-6 is the dash alias for the wire id seedance-2.6, like kling-4-5 for kling-4.5",
+      "sent as multipart form fields, not JSON; audio cannot be switched off, and a first frame (image_url/input_reference) is not supported",
+      "launch specs drop 480p: 720p, 1080p and native 4K (size such as 1280x720, 1920x1080, 3840x2160), 24 fps; seconds mirrors 2.5 until CometAPI publishes its table",
     ],
   },
   {
@@ -426,10 +527,14 @@ function branchFor(provider, kind, rawModel) {
     }
     if (kind === "video") {
       if (model === "doubao-seedance-2.5-face") return { def: defOf("doubao-seedance-2.5-face", provider, kind), wireModel: model };
+      if (model === "seedance-2-6") return { def: defOf("seedance-2-6", provider, kind), wireModel: model };
+      if (model === "seedance-2-6-flash") return { def: defOf("seedance-2-6-flash", provider, kind), wireModel: model };
+      if (model === "muse-video-2") return { def: defOf("muse-video-2", provider, kind), wireModel: model };
       if (/^veo3\.1/.test(model)) {
         const official = /-official$/.test(model);
         return { def: defOf(official ? "veo3.1-official" : "veo3.1", provider, kind), wireModel: model };
       }
+      if (model === "kling-4-5-preview") return { def: defOf("kling-4-5-preview", provider, kind), wireModel: model };
       if (model === "kling-3-0") return { def: defOf("kling-3-0", provider, kind), wireModel: model };
       return null;
     }
@@ -448,9 +553,14 @@ function branchFor(provider, kind, rawModel) {
       return { def: defOf("gpt-image", provider, kind), wireModel: model };
     }
     if (kind === "video") {
+      if (/^kling-4(?:[.-]5)$/.test(model)) return { def: defOf("kling-4x", provider, kind), wireModel: "kling-4.5" };
+      // Other kling-4.x ids are not wired: the legacy route below would send them to the wrong endpoint.
+      if (/^kling-4/.test(model)) return null;
       if (/^kling/i.test(model)) return { def: defOf("kling", provider, kind), wireModel: model };
       if (/^veo3\.1/.test(model)) return { def: defOf("veo3.1", provider, kind), wireModel: model };
       if (/^minimax-h3/i.test(model)) return { def: defOf("minimax-h3", provider, kind), wireModel: model };
+      // Seedance 2.6: CometAPI lists catalog id seedance-2.6 (code seedance-2-6); one family, canonical wire id.
+      if (/^seedance-2[.-]6$/.test(model)) return { def: defOf("seedance-2.6", provider, kind), wireModel: "seedance-2.6" };
       if (/^seedance/i.test(model)) return { def: defOf("seedance", provider, kind), wireModel: model };
       return null;
     }

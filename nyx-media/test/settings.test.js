@@ -227,7 +227,7 @@ async function main() {
     assert.strictEqual(typeof page.render, "function");
     assert.deepStrictEqual(
       page.entries.map((entry) => entry.id),
-      ["downloads", "generation", "reapi", "cometapi", "openai"],
+      ["interface", "downloads", "generation", "reapi", "cometapi", "openai"],
     );
   });
 
@@ -304,6 +304,58 @@ async function main() {
     tree = page.render(undefined, 420);
     await tick();
     assert.strictEqual(byKey(tree, "switch", "nyx-approval-switch").props.checked, true);
+  });
+
+  await test("composer pill: the switch is on by default and saves showComposerPill on/off", async () => {
+    let tree = page.render(undefined, 420);
+    await tick();
+    const shown = texts(tree).join("\n");
+    assert.ok(shown.includes(locale["composer.pill"]), shown);
+    assert.ok(shown.includes(locale["composer.pillHelp"]), shown);
+    let toggle = byKey(tree, "switch", "nyx-composer-pill-switch");
+    assert.ok(toggle, "the composer pill switch is drawn");
+    assert.strictEqual(toggle.props.checked, true, "the composer pill is shown by default");
+    assert.strictEqual(toggle.props.label, locale["composer.pill"]);
+    assert.strictEqual(host.values.get("showComposerPill"), "on", "a store without the key defaults to on");
+
+    toggle.props.onChange({ checked: false });
+    assert.strictEqual(host.values.get("showComposerPill"), "off", "turning it off saves off");
+    tree = page.render(undefined, 420);
+    await tick();
+    toggle = byKey(tree, "switch", "nyx-composer-pill-switch");
+    assert.strictEqual(toggle.props.checked, false, "the redrawn page reads the saved off");
+
+    toggle.props.onChange({ checked: true });
+    assert.strictEqual(host.values.get("showComposerPill"), "on", "turning it back on saves on");
+    tree = page.render(undefined, 420);
+    await tick();
+    assert.strictEqual(byKey(tree, "switch", "nyx-composer-pill-switch").props.checked, true);
+  });
+
+  await test("composer toolbar: the switch is on by default and saves showComposerToolbar on/off", async () => {
+    let tree = page.render(undefined, 420);
+    await tick();
+    const shown = texts(tree).join("\n");
+    assert.ok(shown.includes(locale["composer.toolbarSwitch"]), shown);
+    assert.ok(shown.includes(locale["composer.toolbarSwitchHelp"]), shown);
+    let toggle = byKey(tree, "switch", "nyx-composer-toolbar-switch");
+    assert.ok(toggle, "the composer toolbar switch is drawn");
+    assert.strictEqual(toggle.props.checked, true, "the composer toolbar indicator is shown by default");
+    assert.strictEqual(toggle.props.label, locale["composer.toolbarSwitch"]);
+    assert.strictEqual(host.values.get("showComposerToolbar"), "on", "a store without the key defaults to on");
+
+    toggle.props.onChange({ checked: false });
+    assert.strictEqual(host.values.get("showComposerToolbar"), "off", "turning it off saves off");
+    tree = page.render(undefined, 420);
+    await tick();
+    toggle = byKey(tree, "switch", "nyx-composer-toolbar-switch");
+    assert.strictEqual(toggle.props.checked, false, "the redrawn page reads the saved off");
+
+    toggle.props.onChange({ checked: true });
+    assert.strictEqual(host.values.get("showComposerToolbar"), "on", "turning it back on saves on");
+    tree = page.render(undefined, 420);
+    await tick();
+    assert.strictEqual(byKey(tree, "switch", "nyx-composer-toolbar-switch").props.checked, true);
   });
 
   await test("placeholder: it never carries TEST-SECRET-123", async () => {
@@ -483,7 +535,7 @@ async function main() {
     assert.ok(!shown.includes(USAGE) && !shown.includes(SECRET), "no secret in the page");
   });
 
-  await test("no keyring: one text line, and no key field at all", async () => {
+  await test("no keyring: the interface switches and one text line, and no key field at all", async () => {
     const bare = makeCtx({ noSecrets: true });
     const bareInit = require("../init.js");
     bareInit(bare.ctx);
@@ -493,7 +545,11 @@ async function main() {
     await tick();
     assert.strictEqual(collect(tree, "field").length, 0, "no key field is shown");
     const shown = texts(tree);
-    assert.deepStrictEqual(shown, [locale["page.unavailable"]]);
+    // The pill switches stay reachable without the keyring; the keys are not.
+    assert.ok(shown.includes(locale["interface.title"]), "interface section shown");
+    assert.ok(shown.includes(locale["composer.pill"]), "pill switch shown");
+    assert.strictEqual(collect(tree, "switch").length, 2, "the two interface switches");
+    assert.ok(shown.includes(locale["page.unavailable"]));
   });
 
   await test("locales: es.json has every key of en.json", () => {

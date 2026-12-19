@@ -1,5 +1,7 @@
 "use strict";
 
+const scan = require("./scan");
+
 // Background watch of generation jobs.
 //
 // A job created by nyx_media_generate is registered here. A task polls it (one free GET each time, through the
@@ -89,6 +91,38 @@ function message(error) {
   return String(error);
 }
 
+// Normalises an absolute path for comparing job.files entries: separators unified, repeated slashes folded,
+// no trailing slash, and lowercased on Windows paths (drive letters and UNC), so the same file is recognised
+// whatever the case or separator style. POSIX paths keep their case.
+function pathKey(value) {
+  let text = String(value || "").trim().replace(/\\/g, "/").replace(/\/+/g, "/");
+  if (text.length > 1) {
+    text = text.replace(/\/+$/, "");
+  }
+  if (/^[A-Za-z]:\//.test(text) || text.startsWith("//")) {
+    return text.toLowerCase();
+  }
+  return text;
+}
+
+function baseNameOf(path) {
+  const text = String(path || "");
+  return text.split(/[\\/]/).pop() || text;
+}
+
+function stemOfName(name) {
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? name.slice(0, dot) : name;
+}
+
+// Media kind from a path (scan.kindOfFile), or "" when it is not a media file.
+function mediaKindOf(path) {
+  if (typeof scan.kindOfFile === "function") {
+    return scan.kindOfFile(path);
+  }
+  return "";
+}
+
 // One bounded, JSON-shaped copy of an options value: strings clipped, arrays and objects capped in size
 // and depth, credential-shaped keys and "Bearer ..." strings dropped, anything else (functions, class
 // instances, holes) left out. Returns undefined for a value that must not be kept.
@@ -170,15 +204,20 @@ function snapshotOf(job) {
 // Whether retry() may create a new approval draft from this entry: finished without a result, with a
 // usable snapshot. Never true while watching, sending or awaiting approval.
 function canRetry(job) {
-  return !!job && RETRY_STATES.includes(job.state) && snapshotOf(job) !== null;
+  if (!job || job.provider === "local") {
+    return false;
+  }
+  return RETRY_STATES.includes(job.state) && snapshotOf(job) !== null;
 }
 
 // Whether recheck() may spend one free status GET on this entry: its outcome is doubtful (the watcher
 // timed out, lost the provider's answer, or was stopped locally) and its jobId is a real provider id,
 // not the draft id of a send that already failed.
 function canRecheck(job) {
+  if (!job || job.provider === "local") {
+    return false;
+  }
   return (
-    !!job &&
     RECHECK_STATES.includes(job.state) &&
     typeof job.jobId === "string" &&
     validJobId(job.jobId) &&
@@ -199,6 +238,8 @@ function create(deps) {
   const running = new Set();
   const rechecking = new Set();
   const listeners = [];
+  // Jobs clearFinished() removed, kept in memory so undoClear() can restore them.
+  let lastCleared = [];
 
   function keyOf(provider, jobId) {
     return provider + ":" + jobId;
@@ -310,6 +351,10 @@ function create(deps) {
   }
 
   async function watchLoop(provider, jobId) {
+    // A local file job has no provider to poll: it is already completed and is never watched.
+    if (provider === "local") {
+      return;
+    }
     const id = keyOf(provider, jobId);
     if (running.has(id)) {
       return;
@@ -474,7 +519,9 @@ function create(deps) {
       if (Object.keys(fill).length > 0) {
         job = update(args.provider, jobId, fill) || job;
       }
-      deps.spawn(() => watchLoop(args.provider, jobId));
+      if (args.provider !== "local") {
+        deps.spawn(() => watchLoop(args.provider, jobId));
+      }
       return job;
     }
     const carried = snapshotOf(job);
@@ -518,7 +565,9 @@ function create(deps) {
     }
     list.push(job);
     persist(list);
-    deps.spawn(() => watchLoop(args.provider, jobId));
+    if (args.provider !== "local") {
+      deps.spawn(() => watchLoop(args.provider, jobId));
+    }
     return job;
   }
 
@@ -864,7 +913,7 @@ function create(deps) {
       persist(list);
     }
     for (const job of list) {
-      if (job.state === "watching") {
+      if (job.state === "watching" && job.provider !== "local") {
         const provider = job.provider;
         const jobId = job.jobId;
         deps.spawn(() => watchLoop(provider, jobId));
@@ -896,23 +945,173 @@ function create(deps) {
     return true;
   }
 
-  // Removes every finished job (a cancelled draft counts as finished); the unfinished ones stay. Returns how
-  // many were removed.
+  // Removes every finished job (a cancelled draft counts as finished); unfinished jobs and favorites stay.
+  // The removed entries are kept in memory so undoClear() can restore them. Returns how many were removed.
   function clearFinished() {
     const list = load();
-    const kept = list.filter((job) => isInFlight(job.state));
-    if (kept.length === list.length) {
+    const kept = [];
+    const removed = [];
+    for (const job of list) {
+      if (isInFlight(job.state) || job.favorite === true) {
+        kept.push(job);
+      } else {
+        removed.push(job);
+      }
+    }
+    if (removed.length === 0) {
       return 0;
     }
+    lastCleared = removed;
     persist(kept);
-    return list.length - kept.length;
+    return removed.length;
+  }
+
+  // Restores the jobs the last clearFinished() removed (a second undo restores nothing). Returns how many
+  // were put back.
+  function undoClear() {
+    if (!Array.isArray(lastCleared) || lastCleared.length === 0) {
+      return 0;
+    }
+    const list = load();
+    const present = new Set(list.map((job) => keyOf(job.provider, job.jobId)));
+    const restored = [];
+    const pending = lastCleared;
+    lastCleared = [];
+    for (const job of pending) {
+      const key = keyOf(job.provider, job.jobId);
+      if (present.has(key)) {
+        continue;
+      }
+      present.add(key);
+      list.push(job);
+      restored.push(job);
+    }
+    if (restored.length === 0) {
+      return 0;
+    }
+    persist(list);
+    return restored.length;
+  }
+
+  // Adds completed "local" jobs for media files on disk that no existing job already references. Paths are
+  // compared normalised and case-insensitively on Windows; a file already in any job.files is skipped. Each
+  // imported job has provider "local", jobId "file:" + the lowercased file name, no sessionId, the file's
+  // modified time as createdAt/finishedAt when available (else now), and imported: true. Imported jobs count
+  // towards HISTORY_MAX like any other finished job; when the folder holds more than HISTORY_MAX new files,
+  // only the newest ones are imported. Returns how many jobs were added.
+  function importFiles(entries) {
+    const input = Array.isArray(entries) ? entries : [];
+    const list = load();
+    const knownPaths = new Set();
+    const knownIds = new Set();
+    for (const job of list) {
+      if (!job || typeof job !== "object") {
+        continue;
+      }
+      if (typeof job.provider === "string" && typeof job.jobId === "string") {
+        knownIds.add(job.provider + ":" + job.jobId);
+      }
+      if (!Array.isArray(job.files)) {
+        continue;
+      }
+      for (const file of job.files) {
+        if (typeof file === "string" && file.trim() !== "") {
+          knownPaths.add(pathKey(file));
+        }
+      }
+    }
+    const candidates = [];
+    for (const entry of input) {
+      let path = "";
+      let rawTime = undefined;
+      if (typeof entry === "string") {
+        path = entry;
+      } else if (entry && typeof entry === "object") {
+        path = typeof entry.path === "string" ? entry.path : typeof entry.fullPath === "string" ? entry.fullPath : "";
+        if (entry.mtime !== undefined) {
+          rawTime = entry.mtime;
+        } else if (entry.modifiedAt !== undefined) {
+          rawTime = entry.modifiedAt;
+        } else if (entry.modifiedTime !== undefined) {
+          rawTime = entry.modifiedTime;
+        } else if (entry.modified !== undefined) {
+          rawTime = entry.modified;
+        } else if (entry.mtimeMs !== undefined) {
+          rawTime = entry.mtimeMs;
+        } else if (entry.lastWriteTime !== undefined) {
+          rawTime = entry.lastWriteTime;
+        }
+      }
+      if (typeof path !== "string" || path.trim() === "") {
+        continue;
+      }
+      const kind = mediaKindOf(path);
+      if (!kind) {
+        continue;
+      }
+      const key = pathKey(path);
+      if (key === "" || knownPaths.has(key)) {
+        continue;
+      }
+      const name = baseNameOf(path);
+      if (name === "") {
+        continue;
+      }
+      const jobId = "file:" + name.toLowerCase();
+      if (knownIds.has("local:" + jobId)) {
+        continue;
+      }
+      let mtime = null;
+      if (typeof rawTime === "number" && Number.isFinite(rawTime)) {
+        mtime = rawTime;
+      } else if (typeof rawTime === "string" && rawTime.trim() !== "" && Number.isFinite(Number(rawTime))) {
+        mtime = Number(rawTime);
+      }
+      const stamp = mtime !== null ? mtime : deps.now();
+      knownPaths.add(key);
+      knownIds.add("local:" + jobId);
+      candidates.push({
+        time: stamp,
+        path: path,
+        job: {
+          provider: "local",
+          jobId: jobId,
+          kind: kind,
+          state: "completed",
+          files: [path],
+          prompt: stemOfName(name).slice(0, PROMPT_MAX),
+          createdAt: stamp,
+          finishedAt: stamp,
+          imported: true,
+        },
+      });
+    }
+    if (candidates.length === 0) {
+      return 0;
+    }
+    const byNewest = (a, b) => {
+      if (b.time !== a.time) {
+        return b.time - a.time;
+      }
+      return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+    };
+    candidates.sort(byNewest);
+    // More files than the store keeps: only the newest HISTORY_MAX are imported.
+    const chosen = candidates.slice(0, HISTORY_MAX);
+    // The store keeps oldest first, so the trim drops the oldest finished jobs first.
+    chosen.sort((a, b) => -byNewest(a, b));
+    for (const item of chosen) {
+      list.push(item.job);
+    }
+    persist(list);
+    return chosen.length;
   }
 
   function dispose() {
     disposedFlag.value = true;
   }
 
-  return { track, draft, approve, cancel, cancelDraft: cancel, stopWatching, retry, recheck, canRetry, canRecheck, toggleFavorite, isFavorite, findCard, resume, list, watchingCount, onChange, remove, clearFinished, adoptSession, dispose, _watchLoop: watchLoop };
+  return { track, draft, approve, cancel, cancelDraft: cancel, stopWatching, retry, recheck, canRetry, canRecheck, toggleFavorite, isFavorite, findCard, resume, list, watchingCount, onChange, remove, clearFinished, undoClear, importFiles, adoptSession, dispose, _watchLoop: watchLoop };
 }
 
 // The media's height over width from a create call's options: size "1024x1536", aspect_ratio "16:9" or
@@ -935,4 +1134,4 @@ function aspectOf(options) {
   return undefined;
 }
 
-module.exports = { create, intervalFor, aspectOf, sanitizeRequest, snapshotOf, canRetry, canRecheck, hasVerifiedProviderCancel, BUDGET_S, MAX_ERRORS, HISTORY_MAX, PROMPT_MAX, RETRY_PROMPT_MAX, RETRY_URL_MAX, RETRY_STATES, RECHECK_STATES };
+module.exports = { create, intervalFor, aspectOf, sanitizeRequest, snapshotOf, canRetry, canRecheck, hasVerifiedProviderCancel, pathKey, BUDGET_S, MAX_ERRORS, HISTORY_MAX, PROMPT_MAX, RETRY_PROMPT_MAX, RETRY_URL_MAX, RETRY_STATES, RECHECK_STATES };

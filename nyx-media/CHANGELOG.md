@@ -1,5 +1,102 @@
 # Changelog
 
+## 0.12.0 - 2026-12-19
+
+### Added
+
+- **Rebuild from folder:** `watcher.importFiles(entries)` adds completed `local` jobs for media files already in
+  the download folder that no existing job references (normalised absolute path, case-insensitive on Windows).
+  Jobs carry `provider: "local"`, `jobId: "file:" + lowercased file name`, kind from extension, `imported: true`,
+  the file's modified time as `createdAt`/`finishedAt` when available, and no `sessionId`; favorites, history
+  trimming (`HISTORY_MAX`, newest files first) and dedupe are respected. The folder listing lives in the new
+  `lib/scan.js` (powershell through the host Process service, folder validated against quotes and newlines).
+  A **Rebuild from folder** / **Reconstruir desde la carpeta** button is in the panel's empty states and in
+  Settings › Nyx Media › Downloads, and the history is rebuilt automatically once at startup when the list is
+  empty and a download folder is set (`autoImport` store flag). A toast reports how many files were added.
+  Local jobs are never polled, retried or rechecked; open, reveal, copy prompt and delete keep working.
+
+### Changed
+
+- **Protected clear:** the header clear button no longer wipes history in one click and no longer reads as a
+  close button (it uses `outline-trash`). Pressing it opens an inline confirm row (**Remove N finished?** /
+  **Remove** / **Cancel**); after clearing, an **Undo** row restores the removed jobs from memory. Favorites are
+  never removed by clear.
+
+## 0.11.4 - 2026-12-19
+
+### Changed
+
+- The pill and running indicator switches moved to a new Interface section at the top of the Nyx Media settings
+  page. It is drawn even without the OS keyring, where the page used to show only an error line.
+
+## 0.11.3
+
+- **One New tab entry for Nyx Media:** the New tab view listed **Nyx Media** twice, once as the panel launcher
+  with its description (*Your generated images, videos and songs*) and once as a `session.panel` menu item
+  without one. The duplicate `session.panel` item is removed; the panel launcher is the single entry and keeps
+  the description. Opening the panel stays available through the launcher, the `open-panel` command, the
+  composer pill, the composer's + menu and the toolbar status control.
+- **Launcher icon:** the panel launcher (and its narrow-window view) now uses `outline-photo` instead of
+  `window-analytics`, so it no longer shares the generic icon with other entries.
+
+## 0.11.2
+
+- **Composer toolbar setting:** **Settings › Nyx Media › Generation** now carries **Show the Nyx Media running
+  indicator in the composer toolbar** (`showComposerToolbar`, on by default). Turning it off makes the
+  `nyx-composer-toolbar` slot's `render` return `null` and refreshes the contribution at once, with no restart;
+  older stored settings without the key keep the indicator on. The **Show the Nyx Media pill above the
+  composer** switch (`showComposerPill`) stays where it was and keeps working.
+
+## 0.11.1
+
+- **Composer pill setting:** **Settings › Nyx Media › Generation** now carries **Show the Nyx Media pill above the
+  composer** (`showComposerPill`, on by default). Turning it off makes the `nyx-media` composer pill's `show`
+  return `null` and refreshes the contribution at once, with no restart; older stored settings without the key
+  keep the pill on. The **Nyx: N running** composer toolbar control is unchanged and still appears only while
+  jobs are running.
+- **New reAPI video models (2026-12-18):** `seedance-2-6` (duration 4–30, resolution 720p/1080p/4k,
+  `size` aspect ratio, `generate_audio`, up to 30 image / 10 video / 10 audio reference URLs,
+  `omni_reference_task_type`), `seedance-2-6-flash` (720p/1080p, up to 10 / 5 / 5 reference URLs) and
+  `muse-video-2` (duration 4–30, resolution 720p/auto, nine aspect ratios, `image_urls` up to 10,
+  `generation_type`, `audio`; `muse-video` is a different model and is not mapped). All three use the
+  same `POST /v1/videos/generations` endpoint and `/v1/tasks/{id}` poll. CometAPI's upcoming
+  `seedance-2.6` entry is unchanged.
+- **Panel search fix:** the header search field no longer passes the nonexistent `onChange` prop to
+  `ui.field`; changes come from the editor's `Changed` signal, connected once when the editor is created.
+- **Rune 1.22 composer integrations (contract 1.22, version 0.11.0):**
+  - **`@img:` reference mentions:** the composer's mention menu now offers completed images and videos that
+    carry a public HTTPS artifact URL, read synchronously (up to 32) from the watcher's in-memory job list.
+    Choosing one inserts its URL as the text and attaches its model as the note. **Use as reference** in the
+    panel stays as it was.
+  - **Composer + menu:** **Image** and **Video** entries open the Nyx Media panel pre-filtered to that kind.
+  - **Composer toolbar:** a compact status control shows **Nyx: N running** only while at least one job is
+    running; it opens the panel and shows only its icon on compact toolbars.
+  - **Active session from `App.Route()`:** gallery drafts, repeats and edits use the routed session id, with the
+    last drawn panel session kept as the fallback for hosts without `Route()`.
+  - **Progress bar:** the card, grid and list skeletons use `ui.progressBar` instead of the circular ring when
+    the host provides it; the sweep is indeterminate unless reduced motion is on, when it shows a static
+    estimate. `plugin.toml` now requires contract 1.22; `capabilities` is unchanged because none of these
+    additions needs a new privileged service.
+- **Seedance 2.6 on CometAPI (upcoming).** CometAPI's public model catalog lists `seedance-2.6` (code
+  `seedance-2-6`) as upcoming with no endpoint or API doc yet, so the plugin wires it on the Seedance
+  multipart `/v1/videos` branch: catalog family `seedance-2.6`, wire id `seedance-2.6`, dash alias
+  `seedance-2-6` normalized like Kling 4.5, `seconds` 4–30 and pixel `size` (720p/1080p/4K launch tiers,
+  no 480p). Both controls are marked UNVERIFIED until CometAPI publishes its table. The CometAPI entry
+  stays as it is; the reAPI Seedance 2.6 family is wired separately (see the new models bullet above).
+  Not yet run against the live API.
+- **Kling 4.5 on both providers:** reAPI `kling-4-5-preview` (full live contract: duration 3–45 s,
+  480p/1080p, six aspect ratios text-to-video only, `image_urls` 1–2, `first_frame_image`,
+  `last_frame_image`, always-on stereo audio) and CometAPI `kling-4.5` (alias `kling-4-5`) through the
+  new model-routes — the model id travels in the URL path (`/text-to-video/{model}`,
+  `/image-to-video/{model}` with a `contents` array), never in the body, and the poll is
+  `GET /tasks?task_ids={id}` with the video in `data[0].outputs[].url`, which the job parser now reads.
+  Both builders send `resolution: "480p"` (draft) unless another resolution is asked, because each
+  provider's own default is higher (1080p / 720p). CometAPI values are marked UNVERIFIED in
+  `lib/providers.js`: its docs stop at `kling-4.0`, so the 4.5 value sets mirror the 4.0 schema
+  widened with the reAPI 4.5 contract; if CometAPI refuses 480p the job fails cleanly and 720p is the
+  documented fallback. Other `kling-4.x` ids are refused before any request instead of falling through
+  to the legacy route. Not yet run against the live API.
+
 ## 0.10.1
 
 - **Rune 1.1 capabilities:** `plugin.toml` now declares `capabilities = ["network", "process", "secrets"]`.

@@ -3,7 +3,7 @@
 // The Nyx Media side panel: one card per generation job, newest first.
 //
 // While a job runs its card is a skeleton the size of the result: a soft block with a light sweeping across it, a
-// progress ring and a shimmering line ("Creating your image…"); a song shows two track rows with a moving waveform.
+// progress bar and a shimmering line ("Creating your image…"); a song shows two track rows with a moving waveform.
 // When the job finishes the same card fills in: the saved image (from disk, so a filtered CDN does not matter), the
 // two tracks with a play button, or the video, plus the cost and buttons to reveal or open the files. A failed job
 // shows why, in a tinted box.
@@ -33,16 +33,17 @@
 
 const PANEL_ID = "jobs";
 
-// A typical run, by kind (seconds): the ring eases towards 95 % around this time and never claims to be done.
+// A typical run, by kind (seconds): the reduced-motion progress bar eases towards 95 % around this time and never
+// claims to be done.
 const TYPICAL_S = { image: 45, video: 240, music: 150 };
 const DEFAULT_TYPICAL_S = 60;
 // reAPI: 1 credit = $0.001. Other providers report no credit price, so only credits are shown for them.
 const USD_PER_CREDIT = { reapi: 0.001 };
-const PROVIDER_NAME = { reapi: "reAPI", cometapi: "CometAPI", openai: "OpenAI" };
+const PROVIDER_NAME = { reapi: "reAPI", cometapi: "CometAPI", openai: "OpenAI", local: "Local" };
 
-const IMAGE_EXT = /\.(png|jpe?g|webp|gif|avif|bmp)$/i;
-const AUDIO_EXT = /\.(mp3|wav|m4a|ogg|flac|aac)$/i;
-const VIDEO_EXT = /\.(mp4|webm|mov|m4v)$/i;
+const IMAGE_EXT = /\.(png|jpe?g|webp|gif|avif|bmp|svg|tiff?)$/i;
+const AUDIO_EXT = /\.(mp3|wav|m4a|ogg|flac|aac|opus|wma)$/i;
+const VIDEO_EXT = /\.(mp4|webm|mov|m4v|mkv|avi)$/i;
 
 // The sweep's period across a skeleton, in ms.
 const SWEEP_MS = 1600;
@@ -443,12 +444,73 @@ function create(deps) {
   // Jobs whose in-card delete confirmation is open, by "provider:jobId"; a redraw shows or hides the row.
   const pendingDelete = new Map();
 
+  // The header clear flow: a first press asks inside the header, and after the clear an Undo row stays
+  // until used or until another clear starts. Both are local panel state, not persisted.
+  let clearAsking = false;
+  let clearUndoCount = 0;
+
+  function askClear() {
+    clearAsking = true;
+    clearUndoCount = 0;
+    bumpLocal();
+  }
+
+  function cancelClear() {
+    clearAsking = false;
+    bumpLocal();
+  }
+
+  function confirmClear() {
+    clearAsking = false;
+    let removed = 0;
+    if (deps.watcher && typeof deps.watcher.clearFinished === "function") {
+      try {
+        removed = Number(deps.watcher.clearFinished()) || 0;
+      } catch (err) {
+        removed = 0;
+      }
+    }
+    clearUndoCount = removed > 0 ? removed : 0;
+    bumpLocal();
+  }
+
+  function undoClear() {
+    let restored = 0;
+    if (deps.watcher && typeof deps.watcher.undoClear === "function") {
+      try {
+        restored = Number(deps.watcher.undoClear()) || 0;
+      } catch (err) {
+        restored = 0;
+      }
+    }
+    clearUndoCount = 0;
+    bumpLocal();
+    return restored;
+  }
+
+  // Empty-state and settings "Rebuild from folder": fire-and-forget, the callback reports its own toast.
+  function triggerRebuild() {
+    const fn = typeof deps.rebuild === "function" ? deps.rebuild : null;
+    if (!fn) {
+      return;
+    }
+    try {
+      const result = fn();
+      if (result && typeof result.catch === "function") {
+        result.catch(() => {});
+      }
+    } catch (err) {
+      // The callback reports its own failures.
+    }
+  }
+
   // Local panel state that is not a saved preference: the multiple-selection of images ("provider:jobId"),
   // the open detail job, a version bumped on every local toggle (for the memoized build), and the search editor.
   const selectedKeys = new Set();
   let detailKey = "";
   let localVersion = 0;
   let searchEditorObj = null;
+  let searchEditorConnection = null;
 
   // Jobs whose chat card already handed their session over, by "provider:jobId": one write per job, never more.
   const adoptedSessions = new Set();
@@ -579,7 +641,7 @@ function create(deps) {
   const RECHECKABLE_STATES = ["timeout", "error", "stopped"];
 
   function canRetryJob(job) {
-    if (!job || !RETRYABLE_STATES.includes(job.state)) {
+    if (!job || job.provider === "local" || !RETRYABLE_STATES.includes(job.state)) {
       return false;
     }
     const watcher = deps.watcher;
@@ -594,7 +656,7 @@ function create(deps) {
   }
 
   function canRecheckJob(job) {
-    if (!job || !RECHECKABLE_STATES.includes(job.state)) {
+    if (!job || job.provider === "local" || !RECHECKABLE_STATES.includes(job.state)) {
       return false;
     }
     const watcher = deps.watcher;
@@ -679,37 +741,62 @@ function create(deps) {
     return mem;
   }
 
+  // ui.field has no onChange prop: typing reaches the panel through the host editor's Changed signal, which is
+  // connected once when the editor is created and stays connected across renders.
+  function connectSearchEditor(editor) {
+    if (searchEditorConnection) {
+      return searchEditorConnection;
+    }
+    if (!editor || !editor.Changed || typeof editor.Changed.Connect !== "function") {
+      return null;
+    }
+    try {
+      searchEditorConnection = editor.Changed.Connect((text) => {
+        writePrefs({ search: typeof text === "string" ? text : editorText(editor) });
+      });
+    } catch (err) {
+      searchEditorConnection = null;
+    }
+    return searchEditorConnection;
+  }
+
   function searchEditor(prefs) {
     if (searchEditorObj) {
       return searchEditorObj;
     }
     const initial = prefs && typeof prefs.search === "string" ? prefs.search : "";
+    let editor = null;
     if (deps.searchEditor && typeof deps.searchEditor.Text === "function") {
-      searchEditorObj = deps.searchEditor;
-      return searchEditorObj;
+      editor = deps.searchEditor;
     }
-    const makers = [];
-    if (typeof deps.createEditor === "function") {
-      makers.push(() => deps.createEditor(initial));
-    }
-    if (deps.ctx && typeof deps.ctx.CreateEditor === "function") {
-      makers.push(() => deps.ctx.CreateEditor(initial));
-    }
-    if (typeof deps.CreateEditor === "function") {
-      makers.push(() => deps.CreateEditor(initial));
-    }
-    for (const make of makers) {
-      try {
-        const editor = make();
-        if (editor) {
-          searchEditorObj = editor;
-          return editor;
+    if (!editor) {
+      const makers = [];
+      if (typeof deps.createEditor === "function") {
+        makers.push(() => deps.createEditor(initial));
+      }
+      if (deps.ctx && typeof deps.ctx.CreateEditor === "function") {
+        makers.push(() => deps.ctx.CreateEditor(initial));
+      }
+      if (typeof deps.CreateEditor === "function") {
+        makers.push(() => deps.CreateEditor(initial));
+      }
+      for (const make of makers) {
+        try {
+          const made = make();
+          if (made) {
+            editor = made;
+            break;
+          }
+        } catch (err) {
+          // Try the next maker, then the memory editor.
         }
-      } catch (err) {
-        // Try the next maker, then the memory editor.
       }
     }
-    searchEditorObj = memoryEditor(initial);
+    if (!editor) {
+      editor = memoryEditor(initial);
+    }
+    searchEditorObj = editor;
+    connectSearchEditor(editor);
     return searchEditorObj;
   }
 
@@ -725,19 +812,6 @@ function create(deps) {
       // Fall through to the plain text field.
     }
     return typeof editor.text === "string" ? editor.text : "";
-  }
-
-  function searchFromEvent(event, editor) {
-    if (typeof event === "string") {
-      return event;
-    }
-    if (event && typeof event.text === "string") {
-      return event.text;
-    }
-    if (event && typeof event.value === "string") {
-      return event.value;
-    }
-    return editorText(editor);
   }
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -878,6 +952,22 @@ function create(deps) {
       return theme && typeof theme.IsDark === "function" ? theme.IsDark() === true : true;
     } catch (err) {
       return true;
+    }
+  }
+
+  // App.ReducedMotion() through deps.reducedMotion (or an optional app service): no indeterminate sweep then.
+  function isReducedMotion() {
+    if (typeof deps.reducedMotion === "function") {
+      try {
+        return deps.reducedMotion() === true;
+      } catch (err) {
+        return false;
+      }
+    }
+    try {
+      return Boolean(deps.app && typeof deps.app.ReducedMotion === "function" && deps.app.ReducedMotion() === true);
+    } catch (err) {
+      return false;
     }
   }
 
@@ -1047,11 +1137,34 @@ function create(deps) {
     return T("panel.skeleton." + kind, {}, fallback[kind] || fallback.image);
   }
 
-  function ring(job, size) {
+  // The progress track (contract 1.22 ui.progressBar) replaces the old ring when the host has it. Without
+  // reduced motion it sweeps indeterminately instead of inventing a percentage; with reduced motion it shows the
+  // static estimate. A host without progressBar keeps the progressCircle fallback.
+  function progressTrack(job, width, fallbackSize) {
+    const label = skeletonLabel(kindOf(job), job);
+    if (typeof ui.progressBar === "function") {
+      if (isReducedMotion()) {
+        return ui.progressBar({
+          w: width,
+          height: 4,
+          tone: "accent",
+          value: progressOf(job, now()),
+          max: 100,
+          label: label,
+        });
+      }
+      return ui.progressBar({
+        w: width,
+        height: 4,
+        tone: "accent",
+        indeterminate: true,
+        label: label,
+      });
+    }
     return ui.progressCircle({
       percentage: progressOf(job, now()),
       appearance: "indicator",
-      size: size,
+      size: fallbackSize,
       strokeWidth: 3,
       progress: "accent",
     });
@@ -1076,7 +1189,7 @@ function create(deps) {
     }
     children.push(
       ui.col({ pin: { left: 0, top: 0 }, w: w, h: h, center: true, gap: 10 }, [
-        ui.box({ w: 48, h: 48, radius: 24, fill: "surface-1", center: true, shadow: "raised" }, [ring(job, 30)]),
+        progressTrack(job, Math.min(120, Math.max(72, Math.round(w * 0.35))), 30),
         ui.shimmer(skeletonLabel(kind, job), { size: 13, color: "text-weak" }),
         ui.text("{1}", { size: 11, color: "text-weaker", tabular: true }, formatDuration(now() - job.createdAt)),
       ]),
@@ -1265,7 +1378,7 @@ function create(deps) {
   function musicSkeleton(job, w) {
     return ui.col({ w: w, gap: 8 }, [
       ui.row({ w: "full", h: 30, gap: 10, align: "center", px: 2 }, [
-        ring(job, 18),
+        progressTrack(job, 32, 18),
         ui.box({ grow: 1, shrink: true, minW: 0, clip: true }, [ui.shimmer(skeletonLabel("music", job), { size: 13, color: "text-weak" })]),
         ui.text("{1}", { size: 11, color: "text-weaker", tabular: true }, formatDuration(now() - job.createdAt)),
       ]),
@@ -1898,6 +2011,14 @@ function create(deps) {
         size: "small",
         onPress: () => writePrefs({ scope: "all" }),
       }),
+      ui.button({
+        key: "nyx-rebuild-folder-session",
+        text: T("panel.empty.rebuild", {}, "Rebuild from folder"),
+        variant: "neutral",
+        size: "small",
+        disabled: typeof deps.rebuild !== "function",
+        onPress: () => triggerRebuild(),
+      }),
     ]);
   }
 
@@ -1912,6 +2033,14 @@ function create(deps) {
         { size: 12, color: "text-weak", wrap: true, textAlign: "center", w: "full" },
         T("panel.empty.body", {}, "Ask the agent for an image, a video or a song: its card shows up here while it is made."),
       ),
+      ui.button({
+        key: "nyx-rebuild-folder",
+        text: T("panel.empty.rebuild", {}, "Rebuild from folder"),
+        variant: "contrast",
+        size: "small",
+        disabled: typeof deps.rebuild !== "function",
+        onPress: () => triggerRebuild(),
+      }),
     ]);
   }
 
@@ -1967,7 +2096,6 @@ function create(deps) {
           key: "nyx-search",
           editor: editor,
           placeholder: T("panel.search.placeholder", {}, "Search prompt or model…"),
-          onChange: (event) => writePrefs({ search: searchFromEvent(event, editor) }),
           onSubmit: () => writePrefs({ search: editorText(editor) }),
         }),
       ]),
@@ -2034,21 +2162,31 @@ function create(deps) {
     if (done > 0) {
       parts.push(T("panel.count.done", { count: done }, `${done} finished`));
     }
+    const allJobs =
+      deps.watcher && typeof deps.watcher.list === "function" ? deps.watcher.list() : list;
+    const clearable = (Array.isArray(allJobs) ? allJobs : list).filter(
+      (job) =>
+        job &&
+        !(job.state === "watching" || job.state === "approval" || job.state === "sending") &&
+        !isFavoriteJob(job),
+    ).length;
+    const canClear = clearable > 0 && deps.watcher && typeof deps.watcher.clearFinished === "function";
     const top = [
       ui.col({ grow: 1, shrink: true, minW: 0, gap: 1 }, [
         ui.text("{1}", { size: 14, weight: "semibold", color: "text-strong" }, T("panel.title", {}, "Nyx Media")),
         ui.text("{1}", { size: 11, color: "text-weaker", truncate: true }, parts.length > 0 ? parts.join(" · ") : T("panel.subtitle", {}, "Images, video and music")),
       ]),
     ];
-    if (done > 0 && deps.watcher && typeof deps.watcher.clearFinished === "function") {
+    if (canClear && !clearAsking) {
       top.push(
         ui.iconButton({
-          icon: "outline-xmark",
+          key: "nyx-clear-finished",
+          icon: "outline-trash",
           variant: "ghost",
           size: "small",
           label: T("panel.action.clear", {}, "Remove finished jobs"),
           help: T("panel.action.clear", {}, "Remove finished jobs"),
-          onPress: () => deps.watcher.clearFinished(),
+          onPress: () => askClear(),
         }),
       );
     }
@@ -2072,6 +2210,62 @@ function create(deps) {
       ui.row({ w: "full", gap: 8, align: "center" }, top),
       ui.row({ w: "full", gap: 6, align: "center" }, controls),
     ];
+    if (clearAsking) {
+      children.push(
+        ui.row(
+          { key: "nyx-clear-confirm", w: "full", pad: 8, gap: 8, radius: 10, align: "center", fill: "status-danger-bg" },
+          [
+            ui.icon("outline-trash", { size: 14, color: "status-danger" }),
+            ui.box({ grow: 1, shrink: true, minW: 0 }, [
+              ui.text(
+                "{1}",
+                { size: 12, color: "text-base", wrap: true, w: "full" },
+                T("panel.clear.confirm", { count: clearable }, `Remove ${clearable} finished?`),
+              ),
+            ]),
+            ui.button({
+              key: "nyx-clear-yes",
+              text: T("panel.clear.yes", {}, "Remove"),
+              variant: "danger",
+              size: "small",
+              onPress: () => confirmClear(),
+            }),
+            ui.button({
+              key: "nyx-clear-cancel",
+              text: T("panel.clear.cancel", {}, "Cancel"),
+              variant: "ghost",
+              size: "small",
+              onPress: () => cancelClear(),
+            }),
+          ],
+        ),
+      );
+    } else if (clearUndoCount > 0) {
+      const undoRow = [
+        ui.icon("outline-undo", { size: 14, color: "icon-weak" }),
+        ui.box({ grow: 1, shrink: true, minW: 0 }, [
+          ui.text(
+            "{1}",
+            { size: 12, color: "text-weak", wrap: true, w: "full" },
+            T("panel.clear.removed", { count: clearUndoCount }, `${clearUndoCount} finished removed`),
+          ),
+        ]),
+      ];
+      if (deps.watcher && typeof deps.watcher.undoClear === "function") {
+        undoRow.push(
+          ui.button({
+            key: "nyx-clear-undo",
+            text: T("panel.clear.undo", {}, "Undo"),
+            variant: "contrast",
+            size: "small",
+            onPress: () => undoClear(),
+          }),
+        );
+      }
+      children.push(
+        ui.row({ key: "nyx-clear-undo-row", w: "full", pad: 8, gap: 8, radius: 10, align: "center", fill: "surface-2" }, undoRow),
+      );
+    }
     // Nothing in scope means nothing to filter: the kind chips would only repeat "Everything 0".
     if (list.length > 0) {
       children.push(ui.row({ w: "full", gap: 6, align: "center", wrap: true }, kinds));
@@ -2153,7 +2347,11 @@ function create(deps) {
     }
     children.push(
       ui.col({ pin: { left: 0, top: 0 }, w: size, h: size, center: true, gap: 6 }, [
-        ring(job, Math.max(20, Math.min(30, Math.round(size * 0.3)))),
+        progressTrack(
+          job,
+          Math.max(28, Math.min(56, Math.round(size * 0.4))),
+          Math.max(20, Math.min(30, Math.round(size * 0.3))),
+        ),
         ui.text("{1}", { size: 10, color: "text-weaker", tabular: true }, formatDuration(now() - job.createdAt)),
       ]),
     );
@@ -2297,8 +2495,8 @@ function create(deps) {
 
   function listThumb(job, kind) {
     if (job.state === "watching") {
-      // The ring keeps the progress moving in a dense row too.
-      return ui.box({ w: 48, h: 48, radius: 10, fill: "surface-2", center: true }, [ring(job, 26)]);
+      // The progress track keeps the progress visible in a dense row too.
+      return ui.box({ w: 48, h: 48, radius: 10, fill: "surface-2", center: true }, [progressTrack(job, 32, 26)]);
     }
     if (job.state === "completed" && kind === "image") {
       const path = firstFile(job, IMAGE_EXT);
@@ -2708,8 +2906,19 @@ function create(deps) {
     const list = deps.watcher ? deps.watcher.list() : [];
     pruneImages(list);
     const width = Math.floor((props && props.width) || 360);
-    // The routed session the side region shows: the scope chip reads it, and a job keeps the one it came from.
-    const sessionId = props && typeof props.sessionId === "string" ? props.sessionId : "";
+    // The routed session the side region shows: App.Route() through deps.sessionId (contract 1.22) wins, with
+    // the panel's own props as the host fallback. The scope chip reads it, and a job keeps the one it came from.
+    const routed =
+      typeof deps.sessionId === "function"
+        ? (() => {
+            try {
+              return String(deps.sessionId() || "");
+            } catch (err) {
+              return "";
+            }
+          })()
+        : "";
+    const sessionId = routed !== "" ? routed : props && typeof props.sessionId === "string" ? props.sessionId : "";
     const choice = readPrefs();
     const selected = selectJobs(list, sessionId, choice);
     const running = selected.jobs.some((job) => job.state === "watching");

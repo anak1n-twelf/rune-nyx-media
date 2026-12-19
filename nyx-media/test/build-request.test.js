@@ -189,6 +189,112 @@ test("reapi video: seedance fields", () => {
   assert.deepStrictEqual(r.poll, { method: "GET", url: "https://reapi.ai/api/v1/tasks/{id}" });
 });
 
+test("reapi video: seedance-2-6 and 2-6-flash build the verified fields and reject out-of-range values", () => {
+  const image = "https://example.com/reference.png";
+  const full = build("reapi", "video", "reapi-seedance-2-6", "waves at dawn", {
+    duration: 30,
+    resolution: "4k",
+    size: "21:9",
+    generate_audio: false,
+    image_urls: [image],
+    video_urls: [image],
+    audio_urls: [image],
+    omni_reference_task_type: "extend",
+  });
+  assert.strictEqual(full.method, "POST");
+  assert.strictEqual(full.url, "https://reapi.ai/api/v1/videos/generations");
+  assert.deepStrictEqual(full.body, {
+    model: "seedance-2-6",
+    prompt: "waves at dawn",
+    duration: 30,
+    resolution: "4k",
+    size: "21:9",
+    generate_audio: false,
+    image_urls: [image],
+    video_urls: [image],
+    audio_urls: [image],
+    omni_reference_task_type: "extend",
+  });
+  assert.deepStrictEqual(full.poll, { method: "GET", url: "https://reapi.ai/api/v1/tasks/{id}" });
+
+  const flash = build("reapi", "video", "seedance-2-6-flash", "a fox in snow", {
+    duration: 5,
+    resolution: "1080p",
+    size: "adaptive",
+    generate_audio: true,
+    image_urls: Array(10).fill(image),
+    video_urls: Array(5).fill(image),
+    audio_urls: Array(5).fill(image),
+    omni_reference_task_type: "reference",
+  });
+  assert.strictEqual(flash.body.model, "seedance-2-6-flash");
+  assert.strictEqual(flash.body.resolution, "1080p");
+  assert.strictEqual(flash.body.image_urls.length, 10);
+  assert.strictEqual(flash.body.video_urls.length, 5);
+  assert.strictEqual(flash.body.audio_urls.length, 5);
+
+  assert.throws(() => build("reapi", "video", "seedance-2-6-flash", "x", { resolution: "4k" }), /must be one of/);
+  assert.throws(() => build("reapi", "video", "seedance-2-6", "x", { resolution: "480p" }), /must be one of/);
+  assert.throws(() => build("reapi", "video", "seedance-2-6", "x", { duration: 3 }), /from 4 to 30/);
+  assert.throws(() => build("reapi", "video", "seedance-2-6", "x", { size: "2:1" }), /must be one of/);
+  assert.throws(
+    () => build("reapi", "video", "seedance-2-6", "x", { image_urls: Array(31).fill(image) }),
+    /1 to 30/,
+  );
+  assert.throws(
+    () => build("reapi", "video", "seedance-2-6", "x", { video_urls: Array(11).fill(image) }),
+    /1 to 10/,
+  );
+  assert.throws(
+    () => build("reapi", "video", "seedance-2-6-flash", "x", { image_urls: Array(11).fill(image) }),
+    /1 to 10/,
+  );
+  assert.throws(
+    () => build("reapi", "video", "seedance-2-6-flash", "x", { video_urls: Array(6).fill(image) }),
+    /1 to 5/,
+  );
+  assert.throws(
+    () => build("reapi", "video", "seedance-2-6", "x", { omni_reference_task_type: "upscale" }),
+    /must be one of/,
+  );
+  assert.throws(() => build("reapi", "video", "seedance-2-6", "x", { output_format: "mp4" }), /unknown option/);
+});
+
+test("reapi video: muse-video-2 builds its fields and muse-video is refused", () => {
+  const full = build("reapi", "video", "reapi-muse-video-2", "a paper boat", {
+    duration: 10,
+    resolution: "auto",
+    aspect_ratio: "3:2",
+    image_urls: ["https://example.com/reference.png"],
+    generation_type: "r2v",
+    audio: false,
+  });
+  assert.strictEqual(full.url, "https://reapi.ai/api/v1/videos/generations");
+  assert.deepStrictEqual(full.body, {
+    model: "muse-video-2",
+    prompt: "a paper boat",
+    duration: 10,
+    resolution: "auto",
+    aspect_ratio: "3:2",
+    image_urls: ["https://example.com/reference.png"],
+    generation_type: "r2v",
+    audio: false,
+  });
+  assert.deepStrictEqual(full.poll, { method: "GET", url: "https://reapi.ai/api/v1/tasks/{id}" });
+
+  assert.throws(() => build("reapi", "video", "muse-video-2", "x", { resolution: "1080p" }), /must be one of/);
+  assert.throws(() => build("reapi", "video", "muse-video-2", "x", { duration: 31 }), /from 4 to 30/);
+  assert.throws(() => build("reapi", "video", "muse-video-2", "x", { aspect_ratio: "5:4" }), /must be one of/);
+  assert.throws(
+    () => build("reapi", "video", "muse-video-2", "x", { image_urls: Array(11).fill("https://example.com/a.png") }),
+    /1 to 10/,
+  );
+  assert.throws(() => build("reapi", "video", "muse-video-2", "x", { generation_type: "extend" }), /must be one of/);
+  assert.throws(() => build("reapi", "video", "muse-video-2", "x", { audio: "yes" }), /must be a boolean/);
+  assert.throws(() => build("reapi", "video", "muse-video", "x"), /unsupported reapi video model/);
+  assert.throws(() => build("reapi", "video", "muse-video-2", "   "), /prompt/);
+});
+
 test("reapi video: veo3.1-fast is silent, audio only on the -official channels", () => {
   assert.throws(() => build("reapi", "video", "veo3.1-fast", "a kite", { generate_audio: true }), /silent/);
   const r = build("reapi", "video", "veo3.1-fast-official", "a kite", { aspect_ratio: "9:16", generate_audio: false });
@@ -261,6 +367,22 @@ test("cometapi video: veo size is an aspect ratio, seconds are 4, 6 or 8", () =>
   assert.throws(() => build("cometapi", "video", "veo3.1-fast", "x", { size: "1280x720" }), /one of 16:9, 9:16/);
 });
 
+test("cometapi video: seedance-2.6 is multipart and the dash alias normalizes", () => {
+  const r = build("cometapi", "video", "seedance-2.6", "a lantern in snow", { seconds: 8, size: "1920x1080" });
+  assert.strictEqual(r.url, "https://api.cometapi.com/v1/videos");
+  assert.strictEqual(r.model, "seedance-2.6");
+  assert.strictEqual(r.headers["Content-Type"], "multipart/form-data; boundary=nyx-media-preview-boundary");
+  assert.ok(r.body.includes("\r\n\r\nseedance-2.6\r\n"));
+  assert.ok(r.body.includes('name="seconds"\r\n\r\n8\r\n'));
+  assert.ok(r.body.includes('name="size"\r\n\r\n1920x1080\r\n'));
+  assert.deepStrictEqual(r.poll, { method: "GET", url: "https://api.cometapi.com/v1/videos/{id}" });
+  const alias = build("cometapi", "video", "seedance-2-6", "a lantern in snow", { seconds: 5 });
+  assert.strictEqual(alias.model, "seedance-2.6");
+  assert.ok(alias.body.includes("\r\n\r\nseedance-2.6\r\n"));
+  assert.throws(() => build("cometapi", "video", "seedance-2-6", "x", { seconds: 31 }), /4 to 30/);
+  assert.throws(() => build("cometapi", "video", "seedance-2-6", "x", { audio: false }), /audio cannot be switched off/);
+});
+
 test("cometapi video: audio cannot be switched off", () => {
   assert.throws(() => build("cometapi", "video", "seedance-2-5", "x", { audio: false }), /audio cannot be switched off/);
 });
@@ -285,6 +407,86 @@ test("cometapi video kling: duration and sound are text", () => {
     method: "GET",
     url: "https://api.cometapi.com/kling/v1/videos/text2video/{id}",
   });
+});
+
+test("reapi video kling-4-5-preview: draft 480p default, frames and the t2v-only aspect ratio", () => {
+  const r = build("reapi", "video", "reapi-kling-4-5-preview", "a lantern drifts by", {});
+  assert.strictEqual(r.method, "POST");
+  assert.strictEqual(r.url, "https://reapi.ai/api/v1/videos/generations");
+  // The provider's own default is 1080p, so the draft default travels explicitly.
+  assert.deepStrictEqual(r.body, {
+    model: "kling-4-5-preview",
+    prompt: "a lantern drifts by",
+    resolution: "480p",
+  });
+  assert.deepStrictEqual(r.poll, { method: "GET", url: "https://reapi.ai/api/v1/tasks/{id}" });
+
+  const full = build("reapi", "video", "kling-4-5-preview", "x", {
+    resolution: "1080p",
+    duration: 10,
+    aspect_ratio: "9:16",
+  });
+  assert.strictEqual(full.body.resolution, "1080p");
+  assert.strictEqual(full.body.duration, 10);
+  assert.strictEqual(full.body.aspect_ratio, "9:16");
+
+  const frames = build("reapi", "video", "kling-4-5-preview", "x", {
+    first_frame_image: "https://example.com/a.png",
+    last_frame_image: "https://example.com/b.png",
+  });
+  assert.strictEqual(frames.body.first_frame_image, "https://example.com/a.png");
+  assert.strictEqual(frames.body.last_frame_image, "https://example.com/b.png");
+  assert.ok(!("aspect_ratio" in frames.body));
+
+  // The provider refuses aspect_ratio with any image input, and the frame options are exclusive.
+  assert.throws(
+    () => build("reapi", "video", "kling-4-5-preview", "x", { aspect_ratio: "16:9", image_urls: ["https://example.com/a.png"] }),
+    /text-to-video only/,
+  );
+  assert.throws(
+    () => build("reapi", "video", "kling-4-5-preview", "x", { image_urls: ["https://example.com/a.png"], first_frame_image: "https://example.com/a.png" }),
+    /mutually exclusive/,
+  );
+  assert.throws(
+    () => build("reapi", "video", "kling-4-5-preview", "x", { last_frame_image: "https://example.com/b.png" }),
+    /needs first_frame_image/,
+  );
+  assert.throws(() => build("reapi", "video", "kling-4-5-preview", "x", { resolution: "720p" }), /must be one of/);
+  assert.throws(() => build("reapi", "video", "kling-4-5-preview", "x", { duration: 46 }), /from 3 to 45/);
+  assert.throws(
+    () => build("reapi", "video", "kling-4-5-preview", "x", { image_urls: ["https://example.com/a.png", "https://example.com/b.png", "https://example.com/c.png"] }),
+    /1 to 2/,
+  );
+});
+
+test("cometapi video kling-4.5: model-routes with the id in the path and a 480p draft default", () => {
+  const r = build("cometapi", "video", "kling-4.5", "a paper boat", {});
+  assert.strictEqual(r.url, "https://api.cometapi.com/text-to-video/kling-4.5");
+  assert.deepStrictEqual(r.body, { prompt: "a paper boat", settings: { resolution: "480p" } });
+  assert.deepStrictEqual(r.poll, { method: "GET", url: "https://api.cometapi.com/tasks?task_ids={id}" });
+
+  // kling-4-5 is an accepted alias; the wire id in the path is always the dotted form.
+  const alias = build("cometapi", "video", "kling-4-5", "x", { resolution: "1080p", duration: 8, aspect_ratio: "21:9" });
+  assert.strictEqual(alias.url, "https://api.cometapi.com/text-to-video/kling-4.5");
+  assert.deepStrictEqual(alias.body.settings, { resolution: "1080p", duration: 8, aspect_ratio: "21:9" });
+  assert.ok(!("model_name" in alias.body) && !("model" in alias.body));
+
+  const i2v = build("cometapi", "video", "kling-4.5", "zoom in", { image: "https://example.com/a.png" });
+  assert.strictEqual(i2v.url, "https://api.cometapi.com/image-to-video/kling-4.5");
+  assert.deepStrictEqual(i2v.body.contents, [
+    { type: "prompt", text: "zoom in" },
+    { type: "first_frame", url: "https://example.com/a.png" },
+  ]);
+  assert.deepStrictEqual(i2v.body.settings, { resolution: "480p" });
+
+  assert.throws(
+    () => build("cometapi", "video", "kling-4.5", "x", { image: "https://example.com/a.png", aspect_ratio: "16:9" }),
+    /text-to-video only/,
+  );
+  assert.throws(() => build("cometapi", "video", "kling-4.5", "x", { resolution: "4k" }), /must be one of/);
+  // Other 4.x ids are refused before any request, and never fall through to the legacy route.
+  assert.throws(() => build("cometapi", "video", "kling-4.0", "x"), /only kling-4.5 is wired/);
+  assert.throws(() => build("cometapi", "video", "kling-4-0-flash", "x"), /only kling-4.5 is wired/);
 });
 
 test("openai image: b64_json family, no response_format, no poll", () => {

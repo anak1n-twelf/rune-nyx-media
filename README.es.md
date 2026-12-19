@@ -7,7 +7,7 @@ generación con un clic antes de que se cobre nada.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/anak1n-twelf/rune-nyx-media?label=release)](https://github.com/anak1n-twelf/rune-nyx-media/releases/latest)
-[![OpenCode Rune](https://img.shields.io/badge/OpenCode%20Rune-JS%20contract%201.15-6f42c1)](https://github.com/anomalyco/opencode-rune)
+[![OpenCode Rune](https://img.shields.io/badge/OpenCode%20Rune-JS%20contract%201.22-6f42c1)](https://github.com/anomalyco/opencode-rune)
 [![Platform](https://img.shields.io/badge/platform-Windows-2ea44f)](#requisitos)
 
 **[English](README.md)** · **Español**
@@ -146,7 +146,7 @@ seguir, así que la herramienta de generar los rechaza; sus peticiones se pueden
 ### Requisitos
 
 - **Windows 10 u 11.** Las descargas usan `curl.exe` (incluido en Windows) y el borrado usa la Papelera de reciclaje.
-- **OpenCode Rune** con plugins JavaScript (contrato 1.15 o posterior).
+- **OpenCode Rune** con plugins JavaScript (contrato 1.22 o posterior).
 - Una clave de API de al menos un proveedor.
 
 ### Pasos

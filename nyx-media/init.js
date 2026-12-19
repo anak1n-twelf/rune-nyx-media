@@ -47,6 +47,7 @@ const download = require("./lib/download");
 const balance = require("./lib/balance");
 const settingsPage = require("./lib/settings");
 const watch = require("./lib/watch");
+const scan = require("./lib/scan");
 const panel = require("./lib/panel");
 const previews = require("./lib/previews");
 const catalog = require("./lib/catalog");
@@ -309,6 +310,38 @@ module.exports = plugin.defineWindow((ctx) => {
     jobsValue = null;
   }
 
+  // Startup auto-import guard: "done" once the empty list has been rebuilt from the folder, cleared again when
+  // the list has jobs so the next empty state may rebuild once more.
+  let autoImportValue = null;
+  let autoImportMemory = "";
+  try {
+    autoImportValue = storeService ? storeService.Value("autoImport", "") : null;
+  } catch (err) {
+    autoImportValue = null;
+  }
+
+  function autoImportDone() {
+    let value = autoImportMemory;
+    try {
+      value = autoImportValue ? autoImportValue.Get() : autoImportMemory;
+    } catch (err) {
+      value = autoImportMemory;
+    }
+    return value === "done";
+  }
+
+  function setAutoImportDone(done) {
+    const next = done ? "done" : "";
+    autoImportMemory = next;
+    if (autoImportValue) {
+      try {
+        autoImportValue.Set(next);
+      } catch (err) {
+        // A store that refuses the write keeps the in-memory guard.
+      }
+    }
+  }
+
   // The panel's own preferences (view, kind filter, session scope), kept the same way: one JSON string.
   let panelPrefsValue = null;
   let panelPrefsMemory = "{}";
@@ -367,6 +400,101 @@ module.exports = plugin.defineWindow((ctx) => {
     if (approvalValue) {
       approvalValue.Set(next);
     }
+    return next;
+  }
+
+  // Composer pill: "on" (the default) shows the Nyx Media pill above the composer, "off" hides it by returning
+  // null from its show. Anything that is not "off" reads as on, so an older store without the key keeps the pill.
+  let showComposerPillValue = null;
+  let showComposerPillMemory = "on";
+  try {
+    showComposerPillValue = storeService ? storeService.Value("showComposerPill", "on") : null;
+  } catch (err) {
+    showComposerPillValue = null;
+  }
+  let composerPill = null;
+
+  function composerPillMode() {
+    let value = showComposerPillMemory;
+    try {
+      value = showComposerPillValue ? showComposerPillValue.Get() : showComposerPillMemory;
+    } catch (err) {
+      value = showComposerPillMemory;
+    }
+    return value === "off" || value === false ? "off" : "on";
+  }
+
+  function composerPillOn() {
+    return composerPillMode() === "on";
+  }
+
+  function refreshComposerPill() {
+    try {
+      if (composerPill && typeof composerPill.Refresh === "function") {
+        composerPill.Refresh();
+      } else if (changedSignal) {
+        changedSignal.Fire();
+      }
+    } catch (err) {
+      // A host without contribution refresh redraws on its next pass.
+    }
+  }
+
+  function setShowComposerPill(value) {
+    const next = value === "off" || value === false ? "off" : "on";
+    showComposerPillMemory = next;
+    if (showComposerPillValue) {
+      showComposerPillValue.Set(next);
+    }
+    refreshComposerPill();
+    return next;
+  }
+
+  // Composer toolbar: "on" (the default) shows the "Nyx: N running" indicator in the composer toolbar,
+  // "off" hides it by returning null from its render. Anything that is not "off" reads as on, so an
+  // older store without the key keeps the indicator.
+  let showComposerToolbarValue = null;
+  let showComposerToolbarMemory = "on";
+  try {
+    showComposerToolbarValue = storeService ? storeService.Value("showComposerToolbar", "on") : null;
+  } catch (err) {
+    showComposerToolbarValue = null;
+  }
+  let composerToolbar = null;
+
+  function composerToolbarMode() {
+    let value = showComposerToolbarMemory;
+    try {
+      value = showComposerToolbarValue ? showComposerToolbarValue.Get() : showComposerToolbarMemory;
+    } catch (err) {
+      value = showComposerToolbarMemory;
+    }
+    return value === "off" || value === false ? "off" : "on";
+  }
+
+  function composerToolbarOn() {
+    return composerToolbarMode() === "on";
+  }
+
+  function refreshComposerToolbar() {
+    try {
+      if (composerToolbar && typeof composerToolbar.Refresh === "function") {
+        composerToolbar.Refresh();
+      } else if (changedSignal) {
+        changedSignal.Fire();
+      }
+    } catch (err) {
+      // A host without contribution refresh redraws on its next pass.
+    }
+  }
+
+  function setShowComposerToolbar(value) {
+    const next = value === "off" || value === false ? "off" : "on";
+    showComposerToolbarMemory = next;
+    if (showComposerToolbarValue) {
+      showComposerToolbarValue.Set(next);
+    }
+    refreshComposerToolbar();
     return next;
   }
 
@@ -436,6 +564,10 @@ module.exports = plugin.defineWindow((ctx) => {
         spawn: (fn) => taskApi.spawn(fn),
         now: () => Date.now(),
         poll: async (job) => {
+          // A local file job has no provider and is never polled.
+          if (!job || job.provider === "local") {
+            return { status: "completed" };
+          }
           const value = await secrets().GetAsync(secretName(job.provider));
           if (typeof value !== "string" || value.length === 0) {
             throw new Error(`no ${job.provider} key is stored`);
@@ -465,16 +597,48 @@ module.exports = plugin.defineWindow((ctx) => {
     : null;
   if (watcher) {
     watcher.resume();
+    watcher.onChange(() => {
+      try {
+        if (autoImportDone() && watcher.list().length > 0) {
+          setAutoImportDone(false);
+        }
+      } catch (err) {
+        // The guard is best effort; a failed read keeps the flag as it is.
+      }
+    });
   }
 
   // ---------------------------------------------------------------------------------------------------------
   // The side panel (lib/panel.js): a card per job, a skeleton while it runs, the result when it lands.
   const layoutService = serviceOrNull("Layout");
-  // The session the panel or a chat card was last drawn for: drafts made from the gallery belong to it.
+  // The session the panel or a chat card was last drawn for: fallback for hosts without App.Route().
   let lastSeenSessionId = "";
   function noteSession(props) {
     if (props && typeof props.sessionId === "string" && props.sessionId !== "") {
       lastSeenSessionId = props.sessionId;
+    }
+  }
+  // The active session reported by App.Route() (contract 1.22), with the last drawn session as the 1.15 fallback.
+  function currentSessionId() {
+    try {
+      if (appService && typeof appService.Route === "function") {
+        const route = appService.Route();
+        if (route && typeof route.sessionId === "string" && route.sessionId !== "") {
+          return route.sessionId;
+        }
+      }
+    } catch (err) {
+      // Fall through to the drawn session below.
+    }
+    return lastSeenSessionId || "";
+  }
+  function reducedMotion() {
+    try {
+      return appService && typeof appService.ReducedMotion === "function"
+        ? appService.ReducedMotion() === true
+        : false;
+    } catch (err) {
+      return false;
     }
   }
   const changedSignal = typeof ctx.CreateSignal === "function" ? ctx.CreateSignal() : null;
@@ -544,8 +708,8 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
-  // Opens the panel already filtered (kind and/or shape preset): the commands, pill and menu item below only
-  // write the panel preferences and open the side region; nothing is routed into the composer or sent.
+  // Opens the panel already filtered (kind and/or shape preset): the commands, pill and composer menu items
+  // below only write the panel preferences and open the side region; nothing is routed into the composer or sent.
   function openPanelWith(patch) {
     try {
       const next = Object.assign({}, panelPrefs.get());
@@ -775,6 +939,91 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
+  // Startup auto-import: only once per empty state (the autoImport store flag guards it) and never over a
+  // non-empty list. With the flag already "done" an empty list is left alone.
+  function maybeAutoImport() {
+    if (!taskApi || !watcher || !processService) {
+      return;
+    }
+    let list = [];
+    try {
+      list = watcher.list();
+    } catch (err) {
+      list = [];
+    }
+    if (Array.isArray(list) && list.length > 0) {
+      if (autoImportDone()) {
+        setAutoImportDone(false);
+      }
+      return;
+    }
+    if (autoImportDone()) {
+      return;
+    }
+    let folder = "";
+    try {
+      folder = downloads.folder();
+    } catch (err) {
+      folder = "";
+    }
+    if (folder === "") {
+      return;
+    }
+    setAutoImportDone(true);
+    taskApi.spawn(async () => {
+      try {
+        await rebuildFromFolder({ auto: true });
+      } catch (err) {
+        // A failed automatic rebuild leaves the empty state as it was.
+      }
+    });
+  }
+
+  // Rebuilds the history from the media files already in the download folder: lists the folder through
+  // lib/scan.js (powershell through the host Process service), imports the media files no job references yet,
+  // and shows a toast with how many were added. A manual run reports even 0; the startup run stays quiet when
+  // there was nothing to add or the folder could not be read.
+  let folderImportBusy = false;
+  async function rebuildFromFolder(options) {
+    const opts = options && typeof options === "object" ? options : {};
+    if (!watcher || typeof watcher.importFiles !== "function") {
+      if (!opts.auto) {
+        toastErr(
+          say("panel.title", {}, "Nyx Media"),
+          say("import.failed", { error: "background watching is not available in this host" }, "Could not rebuild from the folder: background watching is not available in this host"),
+        );
+      }
+      return 0;
+    }
+    if (folderImportBusy) {
+      return 0;
+    }
+    folderImportBusy = true;
+    try {
+      const folder = downloads.folder();
+      const entries = await scan.listFolder(folder, processService);
+      const added = Number(watcher.importFiles(entries)) || 0;
+      if (added > 0 || !opts.auto) {
+        toastOk(
+          say("panel.title", {}, "Nyx Media"),
+          say("import.done", { count: added }, `${added} file(s) added from the folder`),
+        );
+      }
+      return added;
+    } catch (err) {
+      if (!opts.auto) {
+        const message = err && err.message ? err.message : String(err);
+        toastErr(
+          say("panel.title", {}, "Nyx Media"),
+          say("import.failed", { error: message }, `Could not rebuild from the folder: ${message}`),
+        );
+      }
+      return 0;
+    } finally {
+      folderImportBusy = false;
+    }
+  }
+
   function noPublicUrl() {
     return say("panel.selection.noPublicUrl", {}, "No public image URL; this image cannot be used as a reference");
   }
@@ -846,12 +1095,13 @@ module.exports = plugin.defineWindow((ctx) => {
     if (typeof composer.SetText === "function") {
       methods.push(composer.SetText);
     }
+    const sessionId = currentSessionId();
     const shapes = [];
     for (const method of methods) {
       shapes.push(() => method.call(composer, text));
-      if (lastSeenSessionId) {
-        shapes.push(() => method.call(composer, text, lastSeenSessionId));
-        shapes.push(() => method.call(composer, lastSeenSessionId, text));
+      if (sessionId) {
+        shapes.push(() => method.call(composer, text, sessionId));
+        shapes.push(() => method.call(composer, sessionId, text));
       }
     }
     for (const run of shapes) {
@@ -861,7 +1111,7 @@ module.exports = plugin.defineWindow((ctx) => {
         if (result !== false) {
           if (typeof composer.Focus === "function") {
             try {
-              swallow(lastSeenSessionId ? composer.Focus(lastSeenSessionId) : composer.Focus());
+              swallow(sessionId ? composer.Focus(sessionId) : composer.Focus());
             } catch (err) {
               try {
                 swallow(composer.Focus());
@@ -877,6 +1127,69 @@ module.exports = plugin.defineWindow((ctx) => {
       }
     }
     return false;
+  }
+
+  // @img: mentions (contract 1.22): completed images and videos with a public HTTPS URL, read synchronously from
+  // the watcher's in-memory list. MentionItem.text is the URL and note carries the model.
+  const MENTION_MAX = 32;
+  const MENTION_PREFIX = "img:";
+  const MENTION_MEDIA_EXT = /\.(png|jpe?g|webp|gif|avif|bmp|mp4|webm|mov|m4v)$/i;
+  function mentionItems(text) {
+    if (!watcher || typeof watcher.list !== "function") {
+      return [];
+    }
+    try {
+      let needle = typeof text === "string" ? text.trim().toLowerCase() : "";
+      if (needle.startsWith(MENTION_PREFIX)) {
+        needle = needle.slice(MENTION_PREFIX.length).trim();
+      }
+      const seen = new Set();
+      const items = [];
+      const jobs = watcher.list().slice().reverse();
+      for (const job of jobs) {
+        if (items.length >= MENTION_MAX) {
+          break;
+        }
+        if (!job || job.state !== "completed") {
+          continue;
+        }
+        const kind = panel.kindOf(job);
+        if (kind !== "image" && kind !== "video") {
+          continue;
+        }
+        const model = typeof job.model === "string" ? job.model : "";
+        const prompt = typeof job.prompt === "string" ? job.prompt : "";
+        const artifacts = Array.isArray(job.artifacts) ? job.artifacts : [];
+        for (const url of artifacts) {
+          if (items.length >= MENTION_MAX) {
+            break;
+          }
+          if (typeof url !== "string" || seen.has(url) || !panel.isPublicHttpsUrl(url)) {
+            continue;
+          }
+          if (!MENTION_MEDIA_EXT.test(url.split(/[?#]/)[0])) {
+            continue;
+          }
+          if (needle !== "" && !(url + " " + model + " " + prompt).toLowerCase().includes(needle)) {
+            continue;
+          }
+          seen.add(url);
+          const item = {
+            id: String(job.provider || "nyx") + ":" + String(job.jobId || "") + ":" + url,
+            label: url,
+            text: url,
+          };
+          if (model !== "") {
+            item.description = model;
+          }
+          item.note = model;
+          items.push(item);
+        }
+      }
+      return items;
+    } catch (err) {
+      return [];
+    }
   }
 
   // No builder accepts more than 16 reference images (lib/catalog.js caps are 16/14/1), so a larger
@@ -972,7 +1285,9 @@ module.exports = plugin.defineWindow((ctx) => {
       prompt: wanted.prompt,
       options: options,
       sessionId:
-        typeof wanted.sessionId === "string" && wanted.sessionId !== "" ? wanted.sessionId : undefined,
+        typeof wanted.sessionId === "string" && wanted.sessionId !== ""
+          ? wanted.sessionId
+          : currentSessionId() || undefined,
       retryOf: typeof wanted.retryOf === "string" && wanted.retryOf !== "" ? wanted.retryOf : undefined,
       preset: presetId !== "" ? presetId : undefined,
     });
@@ -1011,7 +1326,7 @@ module.exports = plugin.defineWindow((ctx) => {
         options: snap.options,
         preset: snap.kind === "image" ? currentPanelPreset() : "",
         sessionId:
-          typeof job.sessionId === "string" && job.sessionId !== "" ? job.sessionId : lastSeenSessionId || undefined,
+          typeof job.sessionId === "string" && job.sessionId !== "" ? job.sessionId : currentSessionId() || undefined,
         retryOf: typeof job.jobId === "string" ? job.jobId : undefined,
       },
       "panel.repeat.created",
@@ -1022,7 +1337,7 @@ module.exports = plugin.defineWindow((ctx) => {
   // the panel's current shape preset applied through presets.applyPreset first when one is filtered to.
   // An unbuildable preset refuses the draft with the builder's own message instead of sending anything.
   function retryJob(job) {
-    if (!watcher || !job || typeof job !== "object") {
+    if (!watcher || !job || typeof job !== "object" || job.provider === "local") {
       return;
     }
     const snap = watch.snapshotOf(job);
@@ -1045,7 +1360,7 @@ module.exports = plugin.defineWindow((ctx) => {
   // The panel's recheck spends one free status GET inside the watcher; this wrapper only keeps a stray
   // rejection off the host (the watcher stores poll failures on the job itself).
   function recheckJob(job) {
-    if (!watcher || !job || typeof job !== "object") {
+    if (!watcher || !job || typeof job !== "object" || job.provider === "local") {
       return;
     }
     try {
@@ -1218,7 +1533,7 @@ module.exports = plugin.defineWindow((ctx) => {
     editState.preset = currentPanelPreset();
     editState.busy = false;
     editState.error = "";
-    editState.sessionId = lastSeenSessionId || "";
+    editState.sessionId = currentSessionId() || "";
     editEditor(true);
     try {
       dialog.Open(EDIT_DIALOG_ID, {
@@ -1271,7 +1586,7 @@ module.exports = plugin.defineWindow((ctx) => {
         prompt: prompt,
         options: { image_urls: editState.urls.slice() },
         preset: presetId,
-        sessionId: editState.sessionId || lastSeenSessionId || undefined,
+        sessionId: editState.sessionId || currentSessionId() || undefined,
       });
       editState.busy = false;
       closeEditDialog();
@@ -1436,12 +1751,15 @@ module.exports = plugin.defineWindow((ctx) => {
     estimateCost: estimateCostOfJob,
     balanceNotice: balanceNoticeOfJob,
     nativeDetail: nativeDetail,
+    rebuild: () => rebuildFromFolder(),
     createEditor: (text) => ctx.CreateEditor(text),
     refresh: () => {
       if (changedSignal) {
         changedSignal.Fire();
       }
     },
+    sessionId: currentSessionId,
+    reducedMotion: reducedMotion,
     ui: ui,
     images: serviceOrNull("Images"),
     theme: serviceOrNull("Theme"),
@@ -1473,7 +1791,7 @@ module.exports = plugin.defineWindow((ctx) => {
         out.lastError = job.lastError;
       }
     }
-    for (const field of ["folder", "files", "artifacts", "credits", "error", "downloadError", "favorite", "preset"]) {
+    for (const field of ["folder", "files", "artifacts", "credits", "error", "downloadError", "favorite", "preset", "imported"]) {
       if (job[field] !== undefined) {
         out[field] = job[field];
       }
@@ -1972,17 +2290,22 @@ module.exports = plugin.defineWindow((ctx) => {
     checkValue: checkValue,
     downloads: downloads,
     approval: { get: approvalMode, set: setApprovalMode },
+    showComposerPill: { get: composerPillMode, set: setShowComposerPill },
+    showComposerToolbar: { get: composerToolbarMode, set: setShowComposerToolbar },
     // CometAPI's balance needs a personal access token (Usage → View), stored apart from its API key.
     usageSecretName: COMETAPI_USAGE_SECRET,
+    rebuild: () => rebuildFromFolder(),
   });
+  // The panel launcher is the only New tab entry: a session.panel menu item would list the same panel a second
+  // time, without the description. The photo icon matches the plugin's media icon elsewhere.
   if (typeof ctx.AddPanel === "function") ctx.AddPanel({
     id: panel.PANEL_ID,
     order: 40,
     title: page.t("panel.title"),
     description: page.t("panel.description"),
-    icon: "window-analytics",
+    icon: "outline-photo",
     width: 380,
-    mobile: { title: page.t("panel.title"), order: 50, kind: "drawer", icon: "window-analytics" },
+    mobile: { title: page.t("panel.title"), order: 50, kind: "drawer", icon: "outline-photo" },
     render: (view, props) => {
       noteSession(props);
       return panelView.render(view, props);
@@ -2059,31 +2382,147 @@ module.exports = plugin.defineWindow((ctx) => {
 
   try {
     if (typeof ctx.AddComposerPill === "function") {
-      ctx.AddComposerPill({
-        id: "nyx-media",
-        order: 40,
-        show: () => ({ icon: "window-analytics", label: page.t("panel.title"), title: page.t("panel.open") }),
-        run: () => openPanelWith({}),
-      });
+      composerPill =
+        ctx.AddComposerPill({
+          id: "nyx-media",
+          order: 40,
+          show: () => {
+            if (!composerPillOn()) {
+              return null;
+            }
+            return { icon: "window-analytics", label: page.t("panel.title"), title: page.t("panel.open") };
+          },
+          run: () => openPanelWith({}),
+        }) || null;
     }
   } catch (err) {
     // The pill is an extra way in; the commands and the panel tab remain.
   }
 
+  // The composer's + menu (contract 1.22): Image and Video open the panel already filtered to that kind.
   try {
     if (typeof ctx.AddMenuItem === "function") {
       ctx.AddMenuItem({
-        menu: "session.panel",
-        id: "nyx-open",
+        menu: "composer.add",
+        id: "nyx-composer-image",
         order: 40,
-        title: page.t("panel.title"),
-        icon: "window-analytics",
-        opened: () => panelVisible(),
-        run: () => openPanelWith({}),
+        title: page.t("composer.image"),
+        icon: "outline-photo",
+        run: () => openPanelWith({ kind: "image", preset: "" }),
+      });
+      ctx.AddMenuItem({
+        menu: "composer.add",
+        id: "nyx-composer-video",
+        order: 41,
+        title: page.t("composer.video"),
+        icon: "outline-video",
+        run: () => openPanelWith({ kind: "video", preset: "" }),
       });
     }
   } catch (err) {
-    // The menu item is an extra way in; the commands and the panel tab remain.
+    // A host without composer.add keeps the commands, pill and panel tab.
+  }
+
+  // @img: mention provider (contract 1.22): completed images and videos with a public URL, from memory only.
+  try {
+    if (typeof ctx.AddMentionProvider === "function") {
+      ctx.AddMentionProvider({
+        id: "nyx",
+        label: page.t("mention.label"),
+        icon: "outline-photo",
+        prefix: MENTION_PREFIX,
+        query: (text) => mentionItems(text),
+      });
+    }
+  } catch (err) {
+    // Mentions are an extra way in; useAsReference and the gallery remain.
+  }
+
+  // Composer toolbar (contract 1.22): shows the running count only while at least one job is in progress.
+  function renderComposerToolbar(view, props) {
+    try {
+      if (!composerToolbarOn()) {
+        return null;
+      }
+      const count = watcher && typeof watcher.watchingCount === "function" ? watcher.watchingCount() : 0;
+      if (!(count > 0)) {
+        return null;
+      }
+      const compact = Boolean(props && props.compact === true);
+      const label = say("composer.toolbar", { count: count }, "Nyx: " + count + " running");
+      const open = () => {
+        try {
+          openPanelWith({});
+        } catch (err) {
+          // Opening the panel is best effort.
+        }
+      };
+      const build = () => {
+        if (compact) {
+          return ui.iconButton({
+            key: "nyx-composer-toolbar",
+            icon: "window-analytics",
+            label: label,
+            help: label,
+            variant: "ghost",
+            size: "small",
+            onPress: open,
+          });
+        }
+        const children = [];
+        if (!reducedMotion() && typeof ui.progressBar === "function") {
+          children.push(
+            ui.progressBar({
+              key: "nyx-composer-progress",
+              w: 40,
+              height: 3,
+              indeterminate: true,
+              tone: "accent",
+              label: label,
+            }),
+          );
+        }
+        children.push(
+          ui.button({
+            key: "nyx-composer-toolbar",
+            icon: "window-analytics",
+            text: label,
+            help: label,
+            variant: "ghost",
+            size: "small",
+            onPress: open,
+          }),
+        );
+        return ui.row({ key: "nyx-composer-toolbar-row", gap: 6, align: "center" }, children);
+      };
+      const version = [
+        changedSignal ? changedSignal.Version() : 0,
+        count,
+        compact ? "1" : "0",
+        reducedMotion() ? "1" : "0",
+        label,
+      ].join("|");
+      if (view && typeof view.Memo === "function") {
+        return view.Memo("nyx-composer-toolbar", version, build);
+      }
+      return build();
+    } catch (err) {
+      return null;
+    }
+  }
+
+  try {
+    if (typeof ctx.AddSlot === "function") {
+      composerToolbar =
+        ctx.AddSlot({
+          id: "nyx-composer-toolbar",
+          at: "composer.toolbar",
+          order: 40,
+          render: (view, props) => renderComposerToolbar(view, props),
+        }) || null;
+    }
+  } catch (err) {
+    // Hosts without composer.toolbar keep the commands, menus and panel tab.
   }
 
   ctx.AddSettingsPage({
@@ -2094,4 +2533,6 @@ module.exports = plugin.defineWindow((ctx) => {
     entries: page.entries,
     render: page.render,
   });
+
+  maybeAutoImport();
 });

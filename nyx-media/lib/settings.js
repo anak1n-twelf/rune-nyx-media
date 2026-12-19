@@ -52,6 +52,8 @@ function create(ctx, deps) {
     downloadsError: undefined,
     downloadsNote: undefined,
     generationError: undefined,
+    composerError: undefined,
+    composerToolbarError: undefined,
   };
 
   // The host's I18n service, resolved once; a page with no service still renders its keys.
@@ -348,6 +350,19 @@ function create(ctx, deps) {
     });
   }
 
+  // Rebuilds the job history from the media files already in the download folder (the callback lives in init.js).
+  const rebuild = typeof deps.rebuild === "function" ? deps.rebuild : null;
+
+  function rebuildFolder() {
+    return downloadsJob(async () => {
+      if (!rebuild) {
+        throw new Error("rebuilding from the folder is not available in this host");
+      }
+      const added = Number(await rebuild()) || 0;
+      state.downloadsNote = t("downloads.rebuilt", { count: added });
+    });
+  }
+
   // Generation approval: the "approval" store value ("on" by default), kept by init.js through deps.approval.
   // Anything that is not "off" reads as on, so a missing or unreadable value keeps the approval card.
   const approvalSettings = deps.approval || null;
@@ -374,6 +389,71 @@ function create(ctx, deps) {
         approvalSettings.set(next);
       } catch (err) {
         state.generationError = message(err);
+      }
+    }
+    changed.Fire();
+    return next;
+  }
+
+  // The composer pill: the "showComposerPill" store value ("on" by default), kept by init.js through
+  // deps.showComposerPill. Anything that is not "off" reads as on, so a missing value keeps the pill shown.
+  const showComposerPillSettings = deps.showComposerPill || null;
+  let showComposerPillMemory = "on";
+
+  function composerPillOn() {
+    if (showComposerPillSettings && typeof showComposerPillSettings.get === "function") {
+      try {
+        const value = showComposerPillSettings.get();
+        return value !== "off" && value !== false;
+      } catch (err) {
+        return showComposerPillMemory !== "off";
+      }
+    }
+    return showComposerPillMemory !== "off";
+  }
+
+  function setComposerPill(value) {
+    const next = value === "off" || value === false ? "off" : "on";
+    showComposerPillMemory = next;
+    state.composerError = undefined;
+    if (showComposerPillSettings && typeof showComposerPillSettings.set === "function") {
+      try {
+        showComposerPillSettings.set(next);
+      } catch (err) {
+        state.composerError = message(err);
+      }
+    }
+    changed.Fire();
+    return next;
+  }
+
+  // The composer toolbar indicator: the "showComposerToolbar" store value ("on" by default), kept by
+  // init.js through deps.showComposerToolbar. Anything that is not "off" reads as on, so a missing value
+  // keeps the indicator shown.
+  const showComposerToolbarSettings = deps.showComposerToolbar || null;
+  let showComposerToolbarMemory = "on";
+
+  function composerToolbarOn() {
+    if (showComposerToolbarSettings && typeof showComposerToolbarSettings.get === "function") {
+      try {
+        const value = showComposerToolbarSettings.get();
+        return value !== "off" && value !== false;
+      } catch (err) {
+        return showComposerToolbarMemory !== "off";
+      }
+    }
+    return showComposerToolbarMemory !== "off";
+  }
+
+  function setComposerToolbar(value) {
+    const next = value === "off" || value === false ? "off" : "on";
+    showComposerToolbarMemory = next;
+    state.composerToolbarError = undefined;
+    if (showComposerToolbarSettings && typeof showComposerToolbarSettings.set === "function") {
+      try {
+        showComposerToolbarSettings.set(next);
+      } catch (err) {
+        state.composerToolbarError = message(err);
       }
     }
     changed.Fire();
@@ -561,6 +641,14 @@ function create(ctx, deps) {
           disabled: !downloads.folder(),
           onPress: () => openFolder(),
         }),
+        ui.button({
+          key: "nyx-downloads-rebuild",
+          text: t("downloads.rebuild"),
+          variant: "neutral",
+          size: "small",
+          disabled: !downloads.folder() || state.downloadsBusy || !rebuild,
+          onPress: () => rebuildFolder(),
+        }),
       ]),
       ui.field({
         key: "nyx-downloads-proxy",
@@ -604,6 +692,73 @@ function create(ctx, deps) {
 
   // Generation: the approval switch. On (the default) a generation first becomes a card the user approves or
   // cancels, and nothing is charged until Generate is pressed; off lets the agent generate directly.
+  // The composer pill switch hides the pill above the composer; its show returns null at once, no restart.
+  // The composer toolbar switch hides the "Nyx: N running" indicator; its render returns null at once.
+  // Interface: what Nyx Media adds around the composer, each with its own switch. First on the page and
+  // drawn even without the OS keyring, so the switches are always where the user looks for them.
+  function interfaceSection() {
+    const pillOn = composerPillOn();
+    const pillText = say("composer.pill", "Show the Nyx Media pill above the composer");
+    const toolbarOn = composerToolbarOn();
+    const toolbarText = say("composer.toolbarSwitch", "Show the Nyx Media running indicator in the composer toolbar");
+    const children = [
+      ui.text(say("interface.title", "Interface"), { size: 13, weight: "semibold", color: "text-strong" }),
+      ui.row({ key: "nyx-composer-pill-row", gap: 8, align: "center" }, [
+        ui.box({ grow: 1, shrink: true, minW: 0 }, [ui.text(pillText, { size: 12, color: "text-strong" })]),
+        ui.switch({
+          key: "nyx-composer-pill-switch",
+          label: pillText,
+          checked: pillOn,
+          onChange: (event) => {
+            if (event && typeof event.checked === "boolean") {
+              setComposerPill(event.checked);
+            } else {
+              setComposerPill(!pillOn);
+            }
+          },
+        }),
+      ]),
+      ui.text(
+        say(
+          "composer.pillHelp",
+          "Adds a pill above each session's composer that opens the Nyx Media panel. Turn it off to hide it; the commands, menus and panel stay available.",
+        ),
+        {
+          size: 11,
+          color: "text-weak",
+          wrap: true,
+        },
+      ),
+      ui.row({ key: "nyx-composer-toolbar-row", gap: 8, align: "center" }, [
+        ui.box({ grow: 1, shrink: true, minW: 0 }, [ui.text(toolbarText, { size: 12, color: "text-strong" })]),
+        ui.switch({
+          key: "nyx-composer-toolbar-switch",
+          label: toolbarText,
+          checked: toolbarOn,
+          onChange: (event) => {
+            if (event && typeof event.checked === "boolean") {
+              setComposerToolbar(event.checked);
+            } else {
+              setComposerToolbar(!toolbarOn);
+            }
+          },
+        }),
+      ]),
+      ui.text(
+        say(
+          "composer.toolbarSwitchHelp",
+          "Shows Nyx: N running in the composer toolbar while at least one job is in progress. Turn it off to hide it; jobs keep running and the panel stays available.",
+        ),
+        {
+          size: 11,
+          color: "text-weak",
+          wrap: true,
+        },
+      ),
+    ];
+    return ui.col({ key: "nyx-interface", gap: 8 }, children);
+  }
+
   function generationSection() {
     const on = approvalOn();
     const approveText = say("generation.approve", "Approve each generation");
@@ -630,6 +785,12 @@ function create(ctx, deps) {
         wrap: true,
       }),
     ];
+    if (state.composerError !== undefined) {
+      children.push(ui.text(state.composerError, { size: 11, color: "status-danger", wrap: true }));
+    }
+    if (state.composerToolbarError !== undefined) {
+      children.push(ui.text(state.composerToolbarError, { size: 11, color: "status-danger", wrap: true }));
+    }
     if (state.generationError !== undefined) {
       children.push(ui.text(state.generationError, { size: 11, color: "status-danger", wrap: true }));
     }
@@ -640,13 +801,14 @@ function create(ctx, deps) {
     // Read the signal so the page redraws as a read, a save, a delete, a check or a balance lands.
     const _ = changed.Version();
     if (!deps.secrets()) {
-      return ui.col({ key: "nyx-media-settings", gap: 8, pb: 24 }, [
+      return ui.col({ key: "nyx-media-settings", gap: 16, pb: 24 }, [
+        interfaceSection(),
         ui.text(t("page.unavailable"), { size: 12, color: "status-danger", wrap: true }),
       ]);
     }
     wantStatus();
     // Where the generations are saved comes first, then how a generation is approved, then the provider keys.
-    const children = [ui.text(t("page.intro"), { size: 12, color: "text-weak", wrap: true })];
+    const children = [ui.text(t("page.intro"), { size: 12, color: "text-weak", wrap: true }), interfaceSection()];
     if (downloads) {
       children.push(downloadsSection());
     }
@@ -657,7 +819,7 @@ function create(ctx, deps) {
     return ui.col({ key: "nyx-media-settings", gap: 16, pb: 24 }, children);
   }
 
-  const entries = [];
+  const entries = [{ id: "interface", title: say("interface.title", "Interface") }];
   if (downloads) {
     entries.push({ id: "downloads", title: t("downloads.title") });
   }
@@ -672,7 +834,7 @@ function create(ctx, deps) {
     entries: entries,
     refreshBalance: refreshBalance,
     // For tests.
-    _actions: { save, remove, runCheck, saveFolder, saveProxy, deleteProxy, openFolder, saveUsage, deleteUsage, setApproval },
+    _actions: { save, remove, runCheck, saveFolder, saveProxy, deleteProxy, openFolder, rebuildFolder, saveUsage, deleteUsage, setApproval, setComposerPill, setComposerToolbar },
     _state: state,
   };
 }

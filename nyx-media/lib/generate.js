@@ -96,6 +96,21 @@ function rawStatusOf(body) {
       }
     }
   }
+  // CometAPI's model-routes poll wraps the job in an array: data[0].status carries the state.
+  const top = objectOf(body);
+  if (top && Array.isArray(top.data)) {
+    for (const item of top.data) {
+      const task = objectOf(item);
+      if (!task) {
+        continue;
+      }
+      for (const field of STATUS_FIELDS) {
+        if (typeof task[field] === "string" && task[field].trim() !== "") {
+          return task[field];
+        }
+      }
+    }
+  }
   return "";
 }
 
@@ -138,6 +153,18 @@ function artifactUrls(body) {
   for (const root of roots) {
     for (const field of ["image_urls", "video_urls", "audio_urls", "tracks"]) {
       pushUrls(urls, root[field]);
+    }
+  }
+  // CometAPI's model-routes poll: the artifacts sit in data[0].outputs[] ({type, url, duration}).
+  const top = objectOf(body);
+  if (top && Array.isArray(top.data)) {
+    for (const item of top.data) {
+      const task = objectOf(item);
+      if (!task) {
+        continue;
+      }
+      pushUrls(urls, task.outputs);
+      pushUrls(urls, task.output);
     }
   }
   const containers = [objectOf(body)].concat(roots).filter(Boolean);

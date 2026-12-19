@@ -7,7 +7,7 @@ generation with one click before anything is charged.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/anak1n-twelf/rune-nyx-media?label=release)](https://github.com/anak1n-twelf/rune-nyx-media/releases/latest)
-[![OpenCode Rune](https://img.shields.io/badge/OpenCode%20Rune-JS%20contract%201.15-6f42c1)](https://github.com/anomalyco/opencode-rune)
+[![OpenCode Rune](https://img.shields.io/badge/OpenCode%20Rune-JS%20contract%201.22-6f42c1)](https://github.com/anomalyco/opencode-rune)
 [![Platform](https://img.shields.io/badge/platform-Windows-2ea44f)](#requirements)
 
 **English** · **[Español](README.es.md)**
@@ -141,7 +141,7 @@ them; their requests can still be built and inspected.
 ### Requirements
 
 - **Windows 10 or 11.** Downloads use `curl.exe` (built into Windows) and deleting uses the Recycle Bin.
-- **OpenCode Rune** with JavaScript plugins (contract 1.15 or later).
+- **OpenCode Rune** with JavaScript plugins (contract 1.22 or later).
 - An API key for at least one provider.
 
 ### Steps

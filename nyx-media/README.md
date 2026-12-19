@@ -8,7 +8,7 @@ that spends money. By default nothing is spent until the user presses **Generate
 returns, refusing the call unless it passes `confirmSpend: true`.
 
 **Platform:** Windows only (downloads use `curl.exe` and `nyx-fetch.exe`, deleting uses the Windows Recycle
-Bin), on the official OpenCode Rune app with JavaScript plugins (contract 1.15). Current version: **0.10.1**
+Bin), on the official OpenCode Rune app with JavaScript plugins (contract 1.22). Current version: **0.11.2**
 (see [CHANGELOG.md](CHANGELOG.md)).
 
 ## Installation
@@ -35,6 +35,16 @@ Settings › Nyx Media has one section per provider (reAPI, CometAPI, OpenAI), e
 - **Check**, which validates the stored key with one free, read-only GET (below) and shows the status and
   its note. This is the only button that sends a key anywhere. Check uses the host Http service
   (`ctx.GetService("Http")`), with global `fetch` only as a fallback.
+
+Above the provider sections, **Generation** holds three switches:
+
+- **Approve each generation** — on by default; shows the approval card before anything is charged.
+- **Show the Nyx Media pill above the composer** — on by default (`showComposerPill`). Turning it off hides the
+  `nyx-media` composer pill at once, without a restart, while the commands, composer + menu and panel stay
+  available.
+- **Show the Nyx Media running indicator in the composer toolbar** — on by default (`showComposerToolbar`).
+  Turning it off hides the **Nyx: N running** composer toolbar control at once, without a restart, while jobs
+  keep running and the panel stays available; the control still appears only while jobs run.
 
 Without the Secrets service the page shows one line saying the OS keyring is unavailable, and no key field.
 This page is the only way to enter a key: no chat tool accepts one, so a key never passes through the chat or
@@ -105,6 +115,13 @@ are refused because upstream fails for them, and a finished job always returns t
 `output.audio_urls[]` index-aligned with `output.tracks[]`. The poll budget is 1800 s per song and 900 s per
 sound.
 
+## Video models
+
+| Provider | Models |
+|---|---|
+| reAPI | `doubao-seedance-2.5-face`, `seedance-2-6`, `seedance-2-6-flash`, `muse-video-2`, `veo3.1-fast`, `veo3.1-fast-official`, `veo3.1-quality-official`, `kling-4-5-preview`, `kling-3-0` |
+| CometAPI | `seedance-2-5`, `seedance-2.6` (upcoming; alias `seedance-2-6`), `veo3.1`, `veo3.1-fast`, `minimax-h3`, `minimax-h3-max`, `kling-4.5`, `kling-*` |
+
 ## Status
 
 - **Tested live in OpenCode Rune:** the Settings page, key storage and Check, balances, the approval card,
@@ -131,7 +148,8 @@ prompt, the refused V5, the caps, the sounds model, the two providers without mu
 string), an unknown model, one POST with the Authorization header, a 500 not retried, a create without an id,
 one status GET and the status map, the refused `../x` jobId, and no key in any result or error.
 `node test/actions.test.js` — gallery wiring: reference insertion and clipboard fallback, the edit dialog
-creating an approval draft with nothing sent, the 16-reference limit, and the commands/pill/menu entries.
+creating an approval draft with nothing sent, the 16-reference limit, the commands/pill/menu entries, the
+composer + menu, `@img:` mentions, the composer toolbar slot, and `App.Route()` session selection.
 `node test/catalog.test.js` — `lib/catalog.js` and `lib/presets.js` against every builder: control lists,
 reference limits, and every available preset building for every representative image model.
 None of them needs an npm install, a real key or a provider. `NYX_BASE_REAPI`, `NYX_BASE_COMETAPI` and
@@ -179,7 +197,7 @@ A generation job is no longer something the agent has to poll. `nyx_media_genera
 
 `lib/panel.js` adds a **Nyx Media** side panel (also in the + menu and the command palette) with one card per job, newest first. A new job opens it, behind the current tab when the side region is already open.
 
-- **While a job runs** the card is a skeleton the shape of the result (the `size` or `aspect_ratio` of the request): a soft block with a light sweeping across it, a progress ring, a shimmering line ("Creating your image…") and the elapsed time. A song shows two track rows with a moving waveform. The ring is an estimate that eases towards 95 % around a typical run time; it never says 100 % before the provider does. The animation runs ten times a second only while a job runs and the panel is on screen.
+- **While a job runs** the card is a skeleton the shape of the result (the `size` or `aspect_ratio` of the request): a soft block with a light sweeping across it, a progress bar, a shimmering line ("Creating your image…") and the elapsed time. A song shows two track rows with a moving waveform. With contract 1.22 the bar is `ui.progressBar`: it sweeps indeterminately, and with reduced motion on it shows a static estimate that never says 100 % before the provider does. The animation runs ten times a second only while a job runs and the panel is on screen.
 - **When it finishes** the same card fills in: the saved image read from disk (`Images.LoadLocal`, so the filtered CDN does not matter; a press opens the app's image viewer), each MP3 as a track with Play and Show in folder, or the video with Play. Under it: the model, the prompt, the provider and the run time, and the cost (reAPI: credits × $0.001).
 - **A failed or stopped job** shows the reason in a tinted box.
 - Actions on hover: show in folder, copy the job id, remove the card (the files stay). The trash button in the header removes every finished card.
@@ -201,7 +219,8 @@ reach the chat when the agent reads the saved files, and Rune shows them in the 
 - A file that is already gone (deleted by hand, for example) is skipped, so the rest can still be moved.
 - The download folder cannot be a drive root such as `C:\`, so deletion always stays inside a dedicated folder.
 - The card leaves the list only after the deletion reports success. A refused or failed deletion keeps the card, so files that are still there are never shown as gone.
-- **Remove from the list** takes a finished card out and leaves its files on disk. The header **Remove finished jobs** (`outline-xmark`) clears every finished card at once; jobs still being watched stay.
+- **Remove from the list** takes a finished card out and leaves its files on disk. The header **Remove finished jobs** (`outline-trash`) asks first in an inline row (*Remove N finished?* with **Remove** and **Cancel**) and then offers **Undo**; favorites and jobs still being watched stay.
+- **Rebuild from folder** (in both empty states and Settings › Nyx Media › Downloads) scans the download folder and adds completed `local` jobs for media files no job references yet; it also runs once at startup when the list is empty and a download folder is set.
 - Other hover actions: **Show in folder**, **Copy job id**, and Play / Show in folder for each track.
 
 ## Panel views, filters and session scope (0.7.x)
@@ -300,9 +319,17 @@ from its folder for full resolution. Rune handles the chat gallery separately.
   limits (cost estimates stay honestly unknown: no deterministic per-generation price is known). `lib/presets.js`
   defines the shapes wallpaper (16:9), mobile (9:16), post (1:1) and custom, translates each into the options
   a model actually accepts, and refuses shapes a model cannot express. Commands (`Nyx Media: images/video/music`
-  and the three preset shapes), a composer pill and a session-panel menu item open the panel already
-  filtered; they route no text and generate nothing. The approval card names the preset, shows the honest
-  unknown cost and warns only when a read balance is actually not positive.
+  and the three preset shapes), a composer pill (hidden when **Show the Nyx Media pill above the composer** is
+  off in Settings), the composer's + menu (**Image** and **Video**) open the panel already filtered; its single
+  New tab launcher (with the photo icon and the description) opens it too. None of them routes text or generates
+  anything. A composer
+  toolbar status control shows **Nyx: N running** only while at least one job runs (icon only on compact
+  toolbars) and opens the panel; it can be hidden with **Show the Nyx Media running indicator in the composer
+  toolbar** in Settings. The approval card names the preset, shows the honest unknown cost and warns
+  only when a read balance is actually not positive.
+- **`@img:` mentions (contract 1.22).** Typing `@img:` in the composer offers completed images and videos that
+  carry a public HTTPS URL, read synchronously from the watcher's in-memory list (at most 32). The inserted
+  text is the URL and the attached note is the job's model. **Use as reference** in the panel remains as before.
 - **Reference hardening.** Only public HTTPS URLs are accepted as references — by the builders and by the
   gallery selection alike. `https://` alone is not enough: localhost, private/link-local/reserved IP
   literals, intranet names and URLs with embedded credentials are refused. If **Approve each generation** is

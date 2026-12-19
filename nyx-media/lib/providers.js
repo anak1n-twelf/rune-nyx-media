@@ -493,6 +493,90 @@ function reapiVideoBody(model, prompt, options) {
     return body;
   }
 
+  // Seedance 2.6 and 2.6 Flash (live contracts fetched from reapi.ai/models/seedance-2-6 and
+  // /seedance-2-6-flash on 2026-12-18). Both share the same generations endpoint and task poll;
+  // generate_audio defaults to true upstream. Flash caps references lower and stops at 1080p.
+  if (model === "seedance-2-6" || model === "seedance-2-6-flash") {
+    const flash = model === "seedance-2-6-flash";
+    allow(
+      options,
+      ["duration", "resolution", "size", "generate_audio", "image_urls", "video_urls", "audio_urls",
+        "omni_reference_task_type"],
+      where,
+    );
+    const body = { model, prompt };
+    if (options.duration !== undefined) {
+      int("duration", options.duration, 4, 30, where);
+      body.duration = options.duration;
+    }
+    if (options.resolution !== undefined) {
+      oneOf("resolution", options.resolution, flash ? ["720p", "1080p"] : ["720p", "1080p", "4k"], where);
+      body.resolution = options.resolution;
+    }
+    if (options.size !== undefined) {
+      oneOf("size", options.size, ["adaptive", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9"], where);
+      body.size = options.size;
+    }
+    if (options.generate_audio !== undefined) {
+      bool("generate_audio", options.generate_audio, where);
+      body.generate_audio = options.generate_audio;
+    }
+    if (options.image_urls !== undefined) {
+      urls("image_urls", options.image_urls, flash ? 10 : 30, where);
+      body.image_urls = options.image_urls;
+    }
+    if (options.video_urls !== undefined) {
+      urls("video_urls", options.video_urls, flash ? 5 : 10, where);
+      body.video_urls = options.video_urls;
+    }
+    if (options.audio_urls !== undefined) {
+      urls("audio_urls", options.audio_urls, flash ? 5 : 10, where);
+      body.audio_urls = options.audio_urls;
+    }
+    if (options.omni_reference_task_type !== undefined) {
+      oneOf("omni_reference_task_type", options.omni_reference_task_type, ["auto", "reference", "edit", "extend"], where);
+      body.omni_reference_task_type = options.omni_reference_task_type;
+    }
+    return body;
+  }
+
+  // Meta Muse Video 2 (live contract fetched from reapi.ai/models/muse-video-2 on 2026-12-18).
+  // muse-video without the -2 suffix is a different model and is not mapped to this branch.
+  if (model === "muse-video-2") {
+    allow(options, ["duration", "resolution", "aspect_ratio", "image_urls", "generation_type", "audio"], where);
+    const body = { model, prompt };
+    if (options.duration !== undefined) {
+      int("duration", options.duration, 4, 30, where);
+      body.duration = options.duration;
+    }
+    if (options.resolution !== undefined) {
+      oneOf("resolution", options.resolution, ["720p", "auto"], where);
+      body.resolution = options.resolution;
+    }
+    if (options.aspect_ratio !== undefined) {
+      oneOf(
+        "aspect_ratio",
+        options.aspect_ratio,
+        ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9", "auto"],
+        where,
+      );
+      body.aspect_ratio = options.aspect_ratio;
+    }
+    if (options.image_urls !== undefined) {
+      urls("image_urls", options.image_urls, 10, where);
+      body.image_urls = options.image_urls;
+    }
+    if (options.generation_type !== undefined) {
+      oneOf("generation_type", options.generation_type, ["frame", "first_frame", "reference", "r2v"], where);
+      body.generation_type = options.generation_type;
+    }
+    if (options.audio !== undefined) {
+      bool("audio", options.audio, where);
+      body.audio = options.audio;
+    }
+    return body;
+  }
+
   if (/^veo3\.1/.test(model)) {
     const official = /-official$/.test(model);
     // v3: veo3.1-fast is silent; audio exists only on the -official channels, where generate_audio defaults to false.
@@ -538,9 +622,67 @@ function reapiVideoBody(model, prompt, options) {
     return body;
   }
 
+  // Kling 4.5 Preview (live contract fetched from reapi.ai/models/kling-4-5-preview/llms.txt on
+  // 2026-12-16). Audio is always included (stereo) and cannot be turned off; image_with_roles exists
+  // upstream but is not wired here: first_frame_image/last_frame_image/image_urls cover the same shapes.
+  if (model === "kling-4-5-preview") {
+    allow(
+      options,
+      ["aspect_ratio", "duration", "resolution", "image_urls", "first_frame_image", "last_frame_image"],
+      where,
+    );
+    const hasImage =
+      options.image_urls !== undefined ||
+      options.first_frame_image !== undefined ||
+      options.last_frame_image !== undefined;
+    if (hasImage && options.aspect_ratio !== undefined) {
+      fail(`option aspect_ratio is text-to-video only for ${where}: the provider refuses it with any image input`);
+    }
+    if (
+      options.image_urls !== undefined &&
+      (options.first_frame_image !== undefined || options.last_frame_image !== undefined)
+    ) {
+      fail(`option image_urls is mutually exclusive with first_frame_image and last_frame_image for ${where}`);
+    }
+    if (options.last_frame_image !== undefined && options.first_frame_image === undefined) {
+      fail(`option last_frame_image needs first_frame_image for ${where}`);
+    }
+    const body = { model, prompt };
+    // Draft default: resolution 480p is always sent unless another is asked for, because the provider's
+    // own default is 1080p. 720p and 4k are refused upstream; the value is case-sensitive.
+    if (options.resolution !== undefined) {
+      oneOf("resolution", options.resolution, ["480p", "1080p"], where);
+      body.resolution = options.resolution;
+    } else {
+      body.resolution = "480p";
+    }
+    if (options.duration !== undefined) {
+      int("duration", options.duration, 3, 45, where);
+      body.duration = options.duration;
+    }
+    if (options.aspect_ratio !== undefined) {
+      oneOf("aspect_ratio", options.aspect_ratio, ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"], where);
+      body.aspect_ratio = options.aspect_ratio;
+    }
+    if (options.image_urls !== undefined) {
+      urls("image_urls", options.image_urls, 2, where);
+      body.image_urls = options.image_urls;
+    }
+    if (options.first_frame_image !== undefined) {
+      urls("first_frame_image", [options.first_frame_image], 1, where);
+      body.first_frame_image = options.first_frame_image;
+    }
+    if (options.last_frame_image !== undefined) {
+      urls("last_frame_image", [options.last_frame_image], 1, where);
+      body.last_frame_image = options.last_frame_image;
+    }
+    return body;
+  }
+
   fail(
     `unsupported reapi video model ${JSON.stringify(model)}; known: doubao-seedance-2.5-face, ` +
-      "veo3.1-fast, veo3.1-fast-official, veo3.1-quality-official, kling-3-0",
+      "seedance-2-6, seedance-2-6-flash, muse-video-2, veo3.1-fast, veo3.1-fast-official, " +
+      "veo3.1-quality-official, kling-4-5-preview, kling-3-0",
   );
 }
 
@@ -849,6 +991,51 @@ function cometKlingBody(model, prompt, options) {
   return body;
 }
 
+// Kling 4.x rides CometAPI's model-routes, not the legacy /kling/v1 route: the model id travels in the
+// URL path (POST /text-to-video/{model} or /image-to-video/{model}), never in the body, and the poll is
+// GET /tasks?task_ids={id}. UNVERIFIED: the model-routes docs stop at kling-4.0 and the live
+// api.cometapi.com/api/models lists kling-4.5 as upcoming (2026-12-16), so the value sets below mirror
+// the 4.0 schema (durations 3-30 there, aspects 21:9/16:9/9:16/1:1, resolutions 720p/1080p) widened
+// with the reAPI kling-4-5-preview contract (3-45 s, 480p). The draft default is 480p per the user's
+// rule; 480p is NOT in the documented enum, so if CometAPI refuses it the job fails cleanly and 720p
+// is the documented fallback. Duration travels as a JSON number here, unlike the legacy route's text.
+function cometKling4Body(wire, prompt, options) {
+  const where = "cometapi kling " + wire;
+  const withImage = options.image !== undefined;
+  allow(options, ["image", "aspect_ratio", "duration", "resolution"], where);
+  if (withImage && options.aspect_ratio !== undefined) {
+    fail(`option aspect_ratio is text-to-video only for ${where}: the provider refuses it with an image input`);
+  }
+  const settings = {};
+  if (options.resolution !== undefined) {
+    // UNVERIFIED for 4.5: the documented enum is 720p/1080p/4k on the 4.0 and older models.
+    oneOf("resolution", options.resolution, ["480p", "720p", "1080p"], where);
+    settings.resolution = options.resolution;
+  } else {
+    settings.resolution = "480p";
+  }
+  if (options.duration !== undefined) {
+    int("duration", options.duration, 3, 45, where);
+    settings.duration = options.duration;
+  }
+  if (!withImage && options.aspect_ratio !== undefined) {
+    oneOf("aspect_ratio", options.aspect_ratio, ["21:9", "16:9", "9:16", "1:1"], where);
+    settings.aspect_ratio = options.aspect_ratio;
+  }
+  if (withImage) {
+    urls("image", [options.image], 1, where);
+    // The route requires a first_frame entry; the prompt entry is optional but always present here.
+    return {
+      contents: [
+        { type: "prompt", text: prompt },
+        { type: "first_frame", url: options.image },
+      ],
+      settings,
+    };
+  }
+  return { prompt, settings };
+}
+
 function multipart(fields) {
   const lines = [];
   for (const [name, value] of Object.entries(fields)) {
@@ -862,6 +1049,10 @@ function multipart(fields) {
   return lines.join("\r\n");
 }
 
+// Seedance 2.6 shares this multipart form with 2.5, minimax and veo. UNVERIFIED: CometAPI's public model
+// catalog lists seedance-2.6 as upcoming (catalog id seedance-2.6, code seedance-2-6) with no endpoint or API
+// doc yet (2026-12-18). The launch specs drop 480p (720p/1080p/4K); seconds 4-30 and pixel size mirror the
+// Seedance 2.5 branch until CometAPI publishes its own table.
 function cometVideoForm(model, prompt, options) {
   const where = "cometapi video " + model;
   if (options.audio !== undefined) {
@@ -944,6 +1135,10 @@ function pollUrlFor(provider, kind, model) {
       return null;
     }
     if (/^kling/i.test(model)) {
+      if (/^kling-4(?:[.-]5)$/.test(model)) {
+        // The model-routes families poll one task endpoint with the id as a query parameter.
+        return { method: "GET", url: COMET + "/tasks?task_ids={id}" };
+      }
       return { method: "GET", url: COMET + "/kling/v1/videos/text2video/{id}" };
     }
     if (/^(seedance|minimax-h3|veo3\.1)/.test(model)) {
@@ -1052,17 +1247,36 @@ function buildRequest(input) {
         // The openai-image family answers in the POST: no poll.
         body = cometImageBody(model, prompt, options);
       }
+    } else if (/^kling-4(?:[.-]5)$/.test(model)) {
+      // Kling 4.x model-routes: the model id rides in the URL path, never in the body. kling-4-5 is an
+      // accepted alias for the wire id kling-4.5 (api.cometapi.com/api/models carries both forms).
+      const wire = model === "kling-4-5" ? "kling-4.5" : model;
+      url =
+        options.image !== undefined
+          ? COMET + "/image-to-video/" + wire
+          : COMET + "/text-to-video/" + wire;
+      body = cometKling4Body(wire, prompt, options);
     } else if (/^kling/i.test(model)) {
+      if (/^kling-4/.test(model)) {
+        fail(
+          `cometapi kling 4.x uses the model-routes and only kling-4.5 is wired, got ${JSON.stringify(model)}`,
+        );
+      }
       url = COMET + "/kling/v1/videos/text2video";
       body = cometKlingBody(model, prompt, options);
     } else if (/^(seedance|minimax-h3|veo3\.1)/.test(model)) {
+      // Seedance 2.6: the dash code seedance-2-6 is accepted as an alias and normalized to the catalog id
+      // seedance-2.6, like kling-4-5 -> kling-4.5. UNVERIFIED: upcoming model, no API doc yet.
+      if (/^seedance-2[.-]6$/.test(model)) {
+        model = "seedance-2.6";
+      }
       url = COMET + "/v1/videos";
       body = cometVideoForm(model, prompt, options);
       headers = multipartHeaders();
     } else {
       fail(
-        `unsupported cometapi video model ${JSON.stringify(model)}; known: seedance-2-5, minimax-h3, ` +
-          "minimax-h3-max, veo3.1, veo3.1-fast, kling-*",
+        `unsupported cometapi video model ${JSON.stringify(model)}; known: seedance-2-5, seedance-2.6, ` +
+          "minimax-h3, minimax-h3-max, veo3.1, veo3.1-fast, kling-4.5, kling-*",
       );
     }
   } else {

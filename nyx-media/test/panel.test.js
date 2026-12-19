@@ -168,11 +168,12 @@ test("empty: an invitation, no cards", () => {
   noUndefinedProps(tree);
 });
 
-test("watching image: a skeleton the job's shape, a ring, a shimmer and the elapsed time", () => {
+test("watching image: a skeleton the job's shape, a progress bar, a shimmer and the elapsed time", () => {
   const job = { provider: "reapi", jobId: "task_1", model: "gpt-image-2.6", kind: "image", state: "watching", createdAt: NOW - 2000, prompt: "a blue apple", aspect: 1.5 };
   const tree = render(makePanel([job]));
   assert(find(tree, (n) => n.type === "shimmer" && n.text === "Creating your image…").length === 1, "shimmer");
-  assert(find(tree, (n) => n.type === "progressCircle").length === 1, "ring");
+  const bars = find(tree, (n) => n.type === "progressBar");
+  assert(bars.length === 1 && bars[0].props.indeterminate === true, "progress bar sweeps without freezing a percentage");
   assert(texts(tree).includes("0:02"), "elapsed");
   assert(texts(tree).includes("a blue apple"), "prompt");
   assert(texts(tree).includes("Generating"), "state pill");
@@ -182,6 +183,16 @@ test("watching image: a skeleton the job's shape, a ring, a shimmer and the elap
   assert(skeleton.length === 1 && skeleton[0].props.h === 160, JSON.stringify(skeleton.map((n) => n.props)));
   assert(find(tree, (n) => n.type === "image" && n.props.pin).length === 2, "the glow and the sweep");
   assert(find(tree, (n) => n.props.icon === "outline-xmark").length === 0, "no dismiss while watching");
+  noUndefinedProps(tree);
+});
+
+test("reduced motion: the progress bar is determinate instead of sweeping", () => {
+  const job = { provider: "reapi", jobId: "task_rm", model: "gpt-image-2.6", kind: "image", state: "watching", createdAt: NOW - 3000, prompt: "a still", aspect: 1 };
+  const tree = render(makePanel([job], { reducedMotion: () => true }));
+  const bars = find(tree, (n) => n.type === "progressBar");
+  assert(bars.length === 1, "one progress bar");
+  assert(bars[0].props.indeterminate === undefined, "no indeterminate sweep under reduced motion");
+  assert(typeof bars[0].props.value === "number" && bars[0].props.max === 100, "a static estimate instead: " + JSON.stringify(bars[0].props));
   noUndefinedProps(tree);
 });
 
@@ -385,7 +396,7 @@ test("official icons: the host's names in the theme's tokens, and no drawn glyph
   // The actions keep a named icon on their buttons, not a drawn glyph.
   const buttonIcons = find(tree, (n) => n.type === "iconButton").map((n) => n.props.icon);
   const clear = find(tree, (n) => n.type === "iconButton" && n.props.label === "Remove finished jobs");
-  assert(clear.length === 1 && clear[0].props.icon === "outline-xmark", "the header clear uses outline-xmark");
+  assert(clear.length === 1 && clear[0].props.icon === "outline-trash", "the header clear uses outline-trash, not a close icon");
   for (const name of ["folder", "outline-copy", "outline-xmark", "outline-trash"]) {
     assert(buttonIcons.includes(name), "missing action icon " + name + ": " + buttonIcons.join(", "));
   }
@@ -594,7 +605,7 @@ test("views: cards, grid and list come from the header toggles", () => {
   );
   assert(toggles.length === 3, "three view toggles, got " + toggles.length);
   assert(toggles.find((n) => n.props.icon === "layout-bottom").props.pressed === true, "cards is the default");
-  assert(find(tree, (n) => n.type === "progressCircle").length === 1, "the cards' skeleton ring");
+  assert(find(tree, (n) => n.type === "progressBar").length === 1, "the cards' skeleton progress bar");
 
   toggles.find((n) => n.props.icon === "playground-grid").props.onPress();
   tree = render(p);
@@ -602,7 +613,7 @@ test("views: cards, grid and list come from the header toggles", () => {
   const tiles = find(tree, (n) => n.type === "box" && n.props.key && String(n.props.key).startsWith("job:"));
   assert(tiles.length === 3, "one tile per job, got " + tiles.length);
   assert(tiles[0].props.w === 174, "two columns at 380: " + tiles[0].props.w);
-  assert(find(tree, (n) => n.type === "progressCircle").length === 1, "the grid's ring");
+  assert(find(tree, (n) => n.type === "progressBar").length === 1, "the grid's progress bar");
   const gridIcons = find(tree, (n) => n.type === "icon").map((n) => n.props.name);
   for (const name of ["outline-photo", "outline-video", "outline-audio"]) {
     assert(gridIcons.includes(name), "the kind icon " + name + ": " + gridIcons.join(", "));
@@ -618,7 +629,7 @@ test("views: cards, grid and list come from the header toggles", () => {
   const rows = find(tree, (n) => n.type === "row" && n.props.key && String(n.props.key).startsWith("job:"));
   assert(rows.length === 3, "three dense rows, got " + rows.length);
   assert(find(tree, (n) => n.type === "image" && n.props.w === 48 && n.props.h === 48).length === 1, "a 48 pt thumbnail");
-  assert(find(tree, (n) => n.type === "progressCircle").length === 1, "the list's ring");
+  assert(find(tree, (n) => n.type === "progressBar").length === 1, "the list's progress bar");
   const words = texts(tree);
   assert(words.includes("gpt-image") && words.includes("seedance") && words.includes("suno"), "model names: " + words.join(" | "));
   const prompt = find(tree, (n) => n.type === "text" && n.text === "a red fox");
@@ -868,7 +879,7 @@ test("approval: a static card with the options, the note and Generate/Cancel wir
   const tile = find(tree, (n) => n.type === "box" && n.props.fill === "surface-2" && n.props.w === 340 && n.props.h === 160);
   assert(tile.length === 1 && tile[0].children[0].props.name === "outline-photo" && tile[0].children[0].props.size === 28, JSON.stringify(tile.map((n) => n.props)));
   assert(find(tree, (n) => n.type === "shimmer").length === 0, "no shimmer while awaiting approval");
-  assert(find(tree, (n) => n.type === "progressCircle").length === 0, "no ring while awaiting approval");
+  assert(find(tree, (n) => n.type === "progressBar").length === 0, "no progress bar while awaiting approval");
   const buttons = find(tree, (n) => n.type === "button");
   assert(buttons.length === 2, "exactly the Cancel and Generate buttons, got " + buttons.length);
   assert(buttons[0].props.text === "Cancel" && buttons[0].props.variant === "ghost", JSON.stringify(buttons[0].props));
@@ -899,7 +910,7 @@ test("sending: a small loader and the word for it, and no buttons", () => {
   assert(find(tree, (n) => n.type === "button").length === 0, "no Generate or Cancel while sending");
   assert(!texts(tree).some((t) => t === "Generate"), "Generate is gone while sending");
   assert(find(tree, (n) => n.type === "shimmer").length === 0, "no skeleton while sending");
-  assert(find(tree, (n) => n.type === "progressCircle").length === 0, "no ring while sending");
+  assert(find(tree, (n) => n.type === "progressBar").length === 0, "no progress bar while sending");
   noUndefinedProps(tree);
 });
 
@@ -923,7 +934,7 @@ test("cancelled: the pill, the nothing-was-charged note, no animation, and the d
   assert(texts(tree).includes("Cancelled. Nothing was charged."), texts(tree).join(" | "));
   assert(find(tree, (n) => n.type === "button").length === 0, "no buttons on a cancelled card");
   assert(find(tree, (n) => n.type === "shimmer").length === 0, "no shimmer on a cancelled card");
-  assert(find(tree, (n) => n.type === "progressCircle").length === 0, "no ring on a cancelled card");
+  assert(find(tree, (n) => n.type === "progressBar").length === 0, "no progress bar on a cancelled card");
   const dismiss = find(tree, (n) => n.type === "iconButton" && n.props.label === "Remove from the list");
   assert(dismiss.length === 1, "the action to remove it from the list");
   dismiss[0].props.onPress();
@@ -1053,7 +1064,7 @@ test("approval states: grid tiles and list rows hold them, and the header counts
   assert(texts(tree).includes("2 in progress · 1 finished"), texts(tree).join(" | "));
   const tiles = find(tree, (n) => n.type === "box" && n.props.key && String(n.props.key).startsWith("job:"));
   assert(tiles.length === 3, "one tile per draft, got " + tiles.length);
-  assert(find(tree, (n) => n.type === "progressCircle").length === 0, "no skeleton tile for a draft");
+  assert(find(tree, (n) => n.type === "progressBar").length === 0, "no skeleton tile for a draft");
   const dots = find(tree, (n) => n.type === "box" && n.props.pin && n.props.pin.right === 6 && n.props.w === 8).map((n) => n.props.fill);
   for (const fill of ["status-warning", "accent", "text-weaker"]) {
     assert(dots.includes(fill), "a state dot of " + fill + ": " + dots.join(", "));
@@ -1165,20 +1176,48 @@ test("filters: search (prompt/model), the state select and the favorites chip fi
   // The favorites chip toggles.
   const favChip = find(tree, (n) => n.props.label === "Favorites");
   assert(favChip.length === 1, "the favorites chip");
-  // The search field: event text, then the editor fallback, then clear.
+  // The search field: the editor's Changed signal writes the pref, and clear empties both. ui.field has no
+  // onChange prop, and Changed is connected once when the editor is created.
   const store2 = prefsStore();
-  const p2 = makePanel(jobs, { prefs: store2.prefs });
+  const listeners = [];
+  let editor = null;
+  const p2 = makePanel(jobs, {
+    prefs: store2.prefs,
+    createEditor: (text) => {
+      editor = {
+        text: text || "",
+        Text() {
+          return editor.text;
+        },
+        SetText(value) {
+          editor.text = typeof value === "string" ? value : "";
+        },
+        Changed: {
+          Connect(callback) {
+            listeners.push(callback);
+            return { Connected: true, Disconnect() {} };
+          },
+        },
+      };
+      return editor;
+    },
+  });
   let tree2 = render(p2);
+  assert(listeners.length === 1, "the editor's Changed signal is connected once");
   const field = find(tree2, (n) => n.type === "field" && n.props.key === "nyx-search");
   assert(field.length === 1, "the search field");
-  field[0].props.onChange({ text: "fox" });
+  assert(!("onChange" in field[0].props), "ui.field has no onChange prop");
+  editor.SetText("fox");
+  listeners[0]("fox");
   assert(store2.state.value.search === "fox", JSON.stringify(store2.state.value));
   tree2 = render(p2);
+  assert(listeners.length === 1, "rendering does not connect Changed again");
   assert(keysOf(tree2).join(",") === "job:reapi:s-fox", keysOf(tree2).join(","));
   const field2 = find(tree2, (n) => n.type === "field" && n.props.key === "nyx-search")[0];
+  assert(field2.props.editor === editor, "the same editor is reused across renders");
   field2.props.editor.SetText("blue");
-  field2.props.onChange({});
-  assert(store2.state.value.search === "blue", "the editor text is the fallback: " + JSON.stringify(store2.state.value));
+  listeners[0]("blue");
+  assert(store2.state.value.search === "blue", "the editor's Changed text is stored: " + JSON.stringify(store2.state.value));
   tree2 = render(p2);
   const clear = find(tree2, (n) => n.type === "button" && n.props.text === "Clear search");
   assert(clear.length === 1, "clear appears while searching");

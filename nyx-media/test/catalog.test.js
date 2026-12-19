@@ -49,13 +49,13 @@ console.log("catalog: lib/catalog.js + lib/presets.js\n");
 
 test("listCatalog covers every provider/kind branch the builders have, music only on reapi", () => {
   const all = catalog.listCatalog();
-  assert.strictEqual(all.length, 20);
+  assert.strictEqual(all.length, 26);
   assert.deepStrictEqual(
     all.filter((e) => e.kind === "music").map((e) => e.provider),
     ["reapi", "reapi"],
   );
   assert.ok(all.filter((e) => e.provider === "openai").every((e) => e.kind === "image"));
-  assert.strictEqual(catalog.listCatalog("reapi").length, 10);
+  assert.strictEqual(catalog.listCatalog("reapi").length, 14);
   assert.strictEqual(catalog.listCatalog({ provider: "cometapi", kind: "image" }).length, 5);
   assert.strictEqual(catalog.entriesFor("openai", "image").length, 1);
   for (const e of all) {
@@ -233,6 +233,113 @@ test("video and music entries mirror their builders", () => {
   const sounds = entry("reapi", "music", "suno-sounds");
   assert.deepStrictEqual(sounds.required, ["version"]);
   assert.deepStrictEqual(sounds.controls.sound_key.values, providers.SOUND_KEYS);
+});
+
+test("kling 4.5 entries mirror the model-routes builders on both providers", () => {
+  const k45 = entry("reapi", "video", "kling-4-5-preview");
+  assert.deepStrictEqual(k45.controlNames, [
+    "aspect_ratio", "duration", "resolution", "image_urls", "first_frame_image", "last_frame_image",
+  ]);
+  assert.strictEqual(k45.controls.resolution.example, "480p");
+  assert.strictEqual(k45.wireModel, "kling-4-5-preview");
+  assert.strictEqual(k45.hasPoll, true);
+  const c45 = entry("cometapi", "video", "kling-4.5");
+  assert.deepStrictEqual(c45.controlNames, ["image", "aspect_ratio", "duration", "resolution"]);
+  assert.strictEqual(c45.wireModel, "kling-4.5");
+  assert.strictEqual(c45.hasPoll, true);
+  assert.strictEqual(c45.controls.resolution.unverified, true);
+  assert.strictEqual(c45.controls.duration.unverified, true);
+  assert.strictEqual(c45.controls.aspect_ratio.unverified, true);
+  // The dash alias resolves to the same family and wire id; other 4.x ids have no entry.
+  assert.strictEqual(entry("cometapi", "video", "kling-4-5").wireModel, "kling-4.5");
+  assert.strictEqual(entry("cometapi", "video", "kling-4-5").family, "kling-4x");
+  assert.strictEqual(catalog.catalogEntry("cometapi", "video", "kling-4.0"), null);
+  assert.strictEqual(catalog.catalogEntry("reapi", "video", "kling-4-0"), null);
+  // Every catalogued control example builds for the new families.
+  for (const e of [k45, c45]) {
+    for (const name of e.controlNames) {
+      const options = {};
+      options[name] = JSON.parse(JSON.stringify(e.controls[name].example));
+      if (name === "last_frame_image") {
+        options.first_frame_image = options.last_frame_image;
+      }
+      assert.doesNotThrow(() => build(e.provider, e.kind, e.model, options), e.provider + " " + e.family + " " + name);
+    }
+  }
+});
+
+test("reAPI video: seedance 2.6, 2.6 Flash and Muse Video 2 resolve to their families", () => {
+  const s26 = entry("reapi", "video", "seedance-2-6");
+  assert.strictEqual(s26.family, "seedance-2-6");
+  assert.strictEqual(s26.wireModel, "seedance-2-6");
+  assert.strictEqual(s26.hasPoll, true);
+  assert.deepStrictEqual(s26.controlNames, [
+    "duration", "resolution", "size", "generate_audio", "image_urls", "video_urls", "audio_urls",
+    "omni_reference_task_type",
+  ]);
+  assert.deepStrictEqual(s26.controls.resolution.values, ["720p", "1080p", "4k"]);
+  assert.strictEqual(s26.references.maxImageUrls, 30);
+  assert.strictEqual(s26.references.maxVideoUrls, 10);
+  assert.strictEqual(s26.controls.audio_urls.max, 10);
+
+  const flash = entry("reapi", "video", "reapi-seedance-2-6-flash");
+  assert.strictEqual(flash.family, "seedance-2-6-flash");
+  assert.strictEqual(flash.wireModel, "seedance-2-6-flash");
+  assert.strictEqual(flash.hasPoll, true);
+  assert.deepStrictEqual(flash.controls.resolution.values, ["720p", "1080p"]);
+  assert.strictEqual(flash.references.maxImageUrls, 10);
+  assert.strictEqual(flash.references.maxVideoUrls, 5);
+  assert.strictEqual(flash.controls.audio_urls.max, 5);
+
+  const muse = entry("reapi", "video", "muse-video-2");
+  assert.strictEqual(muse.family, "muse-video-2");
+  assert.strictEqual(muse.wireModel, "muse-video-2");
+  assert.strictEqual(muse.hasPoll, true);
+  assert.deepStrictEqual(muse.controlNames, [
+    "duration", "resolution", "aspect_ratio", "image_urls", "generation_type", "audio",
+  ]);
+  assert.deepStrictEqual(muse.controls.resolution.values, ["720p", "auto"]);
+  assert.deepStrictEqual(muse.controls.aspect_ratio.values, [
+    "1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9", "auto",
+  ]);
+  assert.strictEqual(muse.references.maxImageUrls, 10);
+
+  // muse-video is a different model, and the reAPI dash id is not the CometAPI dotted one.
+  assert.strictEqual(catalog.catalogEntry("reapi", "video", "muse-video"), null);
+  assert.strictEqual(catalog.catalogEntry("reapi", "video", "seedance-2.6"), null);
+  // Every catalogued control example builds for each new family.
+  for (const e of [s26, flash, muse]) {
+    for (const name of e.controlNames) {
+      const options = {};
+      options[name] = JSON.parse(JSON.stringify(e.controls[name].example));
+      assert.doesNotThrow(() => build(e.provider, e.kind, e.model, options), e.provider + " " + e.family + " " + name);
+    }
+  }
+});
+
+test("seedance 2.6 entry mirrors the upcoming CometAPI model", () => {
+  const s26 = entry("cometapi", "video", "seedance-2.6");
+  assert.deepStrictEqual(s26.controlNames, ["seconds", "size"]);
+  assert.strictEqual(s26.family, "seedance-2.6");
+  assert.strictEqual(s26.wireModel, "seedance-2.6");
+  assert.strictEqual(s26.hasPoll, true);
+  assert.strictEqual(s26.controls.seconds.unverified, true);
+  assert.strictEqual(s26.controls.size.unverified, true);
+  assert.ok(s26.notes.join(" ").includes("UNVERIFIED"));
+  // The dash alias resolves to the same family and wire id; 2.5 stays on the generic seedance branch.
+  const alias = entry("cometapi", "video", "seedance-2-6");
+  assert.strictEqual(alias.family, "seedance-2.6");
+  assert.strictEqual(alias.wireModel, "seedance-2.6");
+  assert.strictEqual(entry("cometapi", "video", "seedance-2-5").family, "seedance");
+  // Every catalogued control example builds for the new family.
+  for (const name of s26.controlNames) {
+    const options = {};
+    options[name] = JSON.parse(JSON.stringify(s26.controls[name].example));
+    assert.doesNotThrow(() => build("cometapi", "video", s26.model, options), "cometapi video seedance-2.6 " + name);
+  }
+  // reAPI does not wire 2.6 yet: no callable endpoint or published wire id.
+  assert.strictEqual(catalog.catalogEntry("reapi", "video", "seedance-2.6"), null);
+  assert.strictEqual(catalog.catalogEntry("reapi", "video", "doubao-seedance-2.6-face"), null);
 });
 
 test("catalog and preset results are copies: mutating them changes nothing upstream", () => {

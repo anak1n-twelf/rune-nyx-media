@@ -85,7 +85,16 @@ que el proveedor haya cancelado nada. **Cancel** queda para el borrador aún no 
 Los **presets de forma** (fondo de pantalla 16:9, móvil 9:16, publicación 1:1 y personalizado) se traducen a
 las opciones que cada modelo acepta de verdad y se validan antes de crear el borrador; la tarjeta de aprobación
 muestra el preset aplicado y mantiene el coste estimado como desconocido cuando nadie lo conoce. Comandos,
-pastilla del composer y menú abren el panel ya filtrado sin escribir nada por ti.
+la píldora del composer (oculta cuando **Show the Nyx Media pill above the composer** está desactivado en
+Ajustes) y el menú «+» del composer (**Imagen** y **Vídeo**) abren el panel ya filtrado; su única entrada en
+Nueva pestaña (con el icono de foto y la descripción) también lo abre. Nada de esto escribe texto por ti ni
+genera nada. Una barra de estado del composer muestra **Nyx: N en marcha** solo mientras hay algún
+trabajo en curso (solo icono en barras compactas) y abre el panel; se puede ocultar con **Show the Nyx Media
+running indicator in the composer toolbar** en Ajustes.
+
+En el composer, `@img:` (contrato 1.22) ofrece imágenes y vídeos terminados con URL pública HTTPS, leídos de
+forma síncrona de la lista en memoria del vigilante (como máximo 32): inserta la URL como texto y adjunta el
+modelo del trabajo como nota. **Use as reference** en el panel sigue igual.
 
 Solo se aceptan referencias en **HTTPS públicas**: el generador y la galería rechazan `localhost`, direcciones
 privadas o reservadas, nombres de red interna y URL con credenciales incrustadas, no solo los esquemas no HTTPS.
@@ -102,7 +111,12 @@ loops con tonalidad y tempo.
 ![Ajustes › Nyx Media](docs/images/settings.png)
 
 - **Dónde se guardan las generaciones**, con **Open folder**.
-- **Generation**: el interruptor **Approve each generation**.
+- **Generation**: los interruptores **Approve each generation**, **Show the Nyx Media pill above the composer**
+  (`showComposerPill`, activado por defecto; al desactivarlo la píldora de Nyx Media sobre el composer se oculta
+  al momento, sin reiniciar, mientras los comandos, el menú «+» y el panel siguen disponibles) y **Show the Nyx
+  Media running indicator in the composer toolbar** (`showComposerToolbar`, activado por defecto; al desactivarlo
+  la barra **Nyx: N en marcha** del composer se oculta al momento, sin reiniciar, y sigue apareciendo solo con
+  trabajos en curso cuando está activada).
 - **Una sección por proveedor**: pega la clave una vez (va al llavero y el campo se vacía), **Check** con una
   petición gratuita de solo lectura, **Delete**, y el saldo cuando el proveedor lo da.
 
@@ -117,10 +131,10 @@ verifican. Es opcional.
 | Proveedor | Tipo | Modelos |
 | --- | --- | --- |
 | reAPI | Imagen | `midjourney` (8.2 a 5.1, Niji, relax/fast/turbo, 4 variantes), familia GPT Image (`gpt-image-2.6-flare`, `gpt-image-2.6-sunburst`…), `nano-banana-2.1`, `nano-banana-3`, `nano-banana-3-official` |
-| reAPI | Vídeo | `doubao-seedance-2.5-face`, `veo3.1-fast`, `veo3.1-fast-official`, `veo3.1-quality-official`, `kling-3-0` |
+| reAPI | Vídeo | `doubao-seedance-2.5-face`, `seedance-2-6`, `seedance-2-6-flash`, `muse-video-2`, `veo3.1-fast`, `veo3.1-fast-official`, `veo3.1-quality-official`, `kling-4-5-preview`, `kling-3-0` |
 | reAPI | Música | `suno-music` (V6, V6 Mini, V6 Wild), `suno-sounds` |
 | CometAPI | Imagen | `seedream-*`, `flux-*`, `gemini-nano-banana-3` (solo construcción de la petición) |
-| CometAPI | Vídeo | `seedance-2-5`, `veo3.1`, `veo3.1-fast`, `minimax-h3`, `minimax-h3-max`, `kling-*` |
+| CometAPI | Vídeo | `seedance-2-5`, `seedance-2.6` (próximamente; alias `seedance-2-6`), `veo3.1`, `veo3.1-fast`, `minimax-h3`, `minimax-h3-max`, `kling-4.5`, `kling-*` |
 | OpenAI | Imagen | `gpt-image-2` y posteriores (construcción de peticiones y comprobación de clave) |
 
 **La lista irá creciendo**: añadimos modelos y proveedores a medida que salen. Sigue las
@@ -132,7 +146,7 @@ rechaza con la lista de valores válidos, así que una errata nunca cuesta créd
 
 ## Instalación
 
-Requisitos: **Windows 10 u 11**, **OpenCode Rune** con plugins JavaScript (contrato 1.15 o posterior) y una clave
+Requisitos: **Windows 10 u 11**, **OpenCode Rune** con plugins JavaScript (contrato 1.22 o posterior) y una clave
 de al menos un proveedor.
 
 1. Descarga `nyx-media-*.zip` de la [última release](https://github.com/anak1n-twelf/rune-nyx-media/releases/latest)
