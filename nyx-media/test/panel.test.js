@@ -143,8 +143,8 @@ test("helpers: duration, progress, cost, kind, aspect", () => {
   assert(panel.formatDuration(3723000) === "1:02:03", panel.formatDuration(3723000));
   const early = panel.progressOf({ kind: "image", createdAt: NOW - 1000 }, NOW);
   const late = panel.progressOf({ kind: "image", createdAt: NOW - 600000 }, NOW);
-  assert(early >= 3 && early < 10, "early " + early);
-  assert(late <= 95 && late > 90, "late " + late);
+  assert(early >= 1 && early < 10, "early " + early);
+  assert(late <= 99 && late > 90, "late " + late);
   assert(panel.costOf({ provider: "reapi", credits: 10 }) === "$0.010 · 10 cr", panel.costOf({ provider: "reapi", credits: 10 }));
   assert(panel.costOf({ provider: "reapi", credits: 660 }) === "$0.66 · 660 cr");
   assert(panel.costOf({ provider: "cometapi", credits: 3 }) === "3 cr");
@@ -168,32 +168,50 @@ test("empty: an invitation, no cards", () => {
   noUndefinedProps(tree);
 });
 
-test("watching image: a skeleton the job's shape, a progress bar, a shimmer and the elapsed time", () => {
+test("watching image: a skeleton the job's shape, a percentage, a shimmer and the elapsed time", () => {
   const job = { provider: "reapi", jobId: "task_1", model: "gpt-image-2.6", kind: "image", state: "watching", createdAt: NOW - 2000, prompt: "a blue apple", aspect: 1.5 };
   const tree = render(makePanel([job]));
   assert(find(tree, (n) => n.type === "shimmer" && n.text === "Creating your image…").length === 1, "shimmer");
-  const bars = find(tree, (n) => n.type === "progressBar");
-  assert(bars.length === 1 && bars[0].props.indeterminate === true, "progress bar sweeps without freezing a percentage");
-  assert(texts(tree).includes("0:02"), "elapsed");
+  assert(find(tree, (n) => n.type === "progressBar").length === 0, "no bar");
+  assert(texts(tree).includes("~4%"), "the estimated percentage: " + texts(tree).join(" | "));
+  assert(texts(tree).includes("0:02 · about 0:43 left"), "elapsed and left");
   assert(texts(tree).includes("a blue apple"), "prompt");
   assert(texts(tree).includes("Generating"), "state pill");
   // 380 wide panel, 12 + 12 padding, 8 + 8 inside the card: the media is 340 wide, and its 510 pt of 1.5 aspect
   // are capped at 160 so the card stays compact.
   const skeleton = find(tree, (n) => n.type === "box" && n.props.fill === "surface-2" && n.props.w === 340);
   assert(skeleton.length === 1 && skeleton[0].props.h === 160, JSON.stringify(skeleton.map((n) => n.props)));
-  assert(find(tree, (n) => n.type === "image" && n.props.pin).length === 2, "the glow and the sweep");
+  assert(find(tree, (n) => n.type === "image" && n.props.pin).length === 5, "the glow, the sweep and the three cell layers");
   assert(find(tree, (n) => n.props.icon === "outline-xmark").length === 0, "no dismiss while watching");
   noUndefinedProps(tree);
 });
 
-test("reduced motion: the progress bar is determinate instead of sweeping", () => {
+test("reduced motion: the cells about to light do not breathe", () => {
   const job = { provider: "reapi", jobId: "task_rm", model: "gpt-image-2.6", kind: "image", state: "watching", createdAt: NOW - 3000, prompt: "a still", aspect: 1 };
-  const tree = render(makePanel([job], { reducedMotion: () => true }));
-  const bars = find(tree, (n) => n.type === "progressBar");
-  assert(bars.length === 1, "one progress bar");
-  assert(bars[0].props.indeterminate === undefined, "no indeterminate sweep under reduced motion");
-  assert(typeof bars[0].props.value === "number" && bars[0].props.max === 100, "a static estimate instead: " + JSON.stringify(bars[0].props));
-  noUndefinedProps(tree);
+  const opacityAt = (at, reduced) =>
+    find(render(makePanel([job], { reducedMotion: () => reduced, now: () => at })), (n) => n.type === "image" && n.props.opacity !== undefined).map((n) => n.props.opacity)[2];
+  assert(opacityAt(NOW, true) === opacityAt(NOW + 500, true), "still");
+  assert(opacityAt(NOW, false) !== opacityAt(NOW + 500, false), "breathing");
+});
+
+test("progress: the provider's percentage wins, the estimate learns from this model's own runs", () => {
+  const job = { provider: "reapi", jobId: "n", model: "midjourney", kind: "image", state: "watching", createdAt: NOW - 100000 };
+  const run = (s, extra) => Object.assign({ provider: "reapi", model: "midjourney", kind: "image", state: "completed", createdAt: NOW - 9e6, finishedAt: NOW - 9e6 + s * 1000 }, extra);
+  const list = [run(190), run(200), run(210), run(5, { model: "other" }), run(5, { imported: true }), run(5000), run(3, { state: "failed" })];
+  assert(panel.typicalSeconds(job, list) === 200, "median " + panel.typicalSeconds(job, list));
+  const info = panel.progressInfo(job, NOW, list);
+  assert(info.percent === 45 && info.measured === false && info.leftS === 100, JSON.stringify(info));
+  let last = 0;
+  for (let t = 0; t < 3000; t += 5) {
+    const p = panel.progressOf(job, job.createdAt + t * 1000, list);
+    assert(p >= last && p < 100, "never back, never 100: " + p);
+    last = p;
+  }
+  const measured = Object.assign({}, job, { kind: "video", progress: 30 });
+  assert(panel.progressInfo(measured, NOW, list).percent === 30 && panel.progressInfo(measured, NOW, list).measured === true);
+  assert(texts(render(makePanel([measured]))).includes("30%"), "a measured percentage has no tilde");
+  const late = render(makePanel([Object.assign({}, job, { createdAt: NOW - 600000 })]));
+  assert(texts(late).includes("10:00 · longer than usual"), texts(late).join(" | "));
 });
 
 test("status phrases: the plain label first, then a seeded walk through the pool that never repeats in a lap", () => {
@@ -389,10 +407,11 @@ test("official icons: the host's names in the theme's tokens, and no drawn glyph
   const tree = render(makePanel(jobs));
   const icons = find(tree, (n) => n.type === "icon");
   const names = icons.map((n) => n.props.name);
-  for (const name of ["outline-photo", "outline-audio", "outline-video", "outline-hexagonal-warning", "media-play"]) {
+  for (const name of ["outline-photo", "outline-audio", "outline-video", "outline-hexagonal-warning", "outline-arrow-right"]) {
     assert(names.includes(name), "missing icon " + name + ": " + names.join(", "));
   }
-  assert(names.filter((name) => name === "media-play").length === 2, "a play button per song and video");
+  assert(names.includes("outline-arrow-right"), "a play icon on the song row");
+  assert(names.includes("outline-video"), "video icon on card");
   // The actions keep a named icon on their buttons, not a drawn glyph.
   const buttonIcons = find(tree, (n) => n.type === "iconButton").map((n) => n.props.icon);
   const clear = find(tree, (n) => n.type === "iconButton" && n.props.label === "Remove finished jobs");
@@ -605,15 +624,15 @@ test("views: cards, grid and list come from the header toggles", () => {
   );
   assert(toggles.length === 3, "three view toggles, got " + toggles.length);
   assert(toggles.find((n) => n.props.icon === "layout-bottom").props.pressed === true, "cards is the default");
-  assert(find(tree, (n) => n.type === "progressBar").length === 1, "the cards' skeleton progress bar");
+  assert(texts(tree).filter((t) => /^~\d+%$/.test(t)).length === 1, "the cards' skeleton percentage");
 
-  toggles.find((n) => n.props.icon === "playground-grid").props.onPress();
+  toggles.find((n) => n.props.icon === "dot-grid").props.onPress();
   tree = render(p);
   assert(store.state.value.view === "grid", JSON.stringify(store.state.value));
   const tiles = find(tree, (n) => n.type === "box" && n.props.key && String(n.props.key).startsWith("job:"));
   assert(tiles.length === 3, "one tile per job, got " + tiles.length);
   assert(tiles[0].props.w === 174, "two columns at 380: " + tiles[0].props.w);
-  assert(find(tree, (n) => n.type === "progressBar").length === 1, "the grid's progress bar");
+  assert(texts(tree).filter((t) => /^~\d+%$/.test(t)).length === 1, "the grid's percentage");
   const gridIcons = find(tree, (n) => n.type === "icon").map((n) => n.props.name);
   for (const name of ["outline-photo", "outline-video", "outline-audio"]) {
     assert(gridIcons.includes(name), "the kind icon " + name + ": " + gridIcons.join(", "));
@@ -628,8 +647,8 @@ test("views: cards, grid and list come from the header toggles", () => {
   assert(store.state.value.view === "list", JSON.stringify(store.state.value));
   const rows = find(tree, (n) => n.type === "row" && n.props.key && String(n.props.key).startsWith("job:"));
   assert(rows.length === 3, "three dense rows, got " + rows.length);
-  assert(find(tree, (n) => n.type === "image" && n.props.w === 48 && n.props.h === 48).length === 1, "a 48 pt thumbnail");
-  assert(find(tree, (n) => n.type === "progressBar").length === 1, "the list's progress bar");
+  assert(find(tree, (n) => n.type === "image" && n.props.w === 48 && n.props.h === 48 && !n.props.pin).length === 1, "a 48 pt thumbnail");
+  assert(texts(tree).filter((t) => /^~\d+%$/.test(t)).length === 1, "the list's percentage");
   const words = texts(tree);
   assert(words.includes("gpt-image") && words.includes("seedance") && words.includes("suno"), "model names: " + words.join(" | "));
   const prompt = find(tree, (n) => n.type === "text" && n.text === "a red fox");
@@ -679,7 +698,7 @@ test("prefs: the view, the kind filter and the scope survive a new panel", () =>
   const first = makePanel(jobs, { prefs: store.prefs });
   const routed = { width: 380, sessionId: "ses_a" };
   let tree = renderIn(first, routed);
-  find(tree, (n) => n.type === "iconButton" && n.props.icon === "playground-grid")[0].props.onPress();
+  find(tree, (n) => n.type === "iconButton" && n.props.icon === "dot-grid")[0].props.onPress();
   tree = renderIn(first, routed);
   find(tree, (n) => n.props.label === "Video 1")[0].props.onPress();
   find(tree, (n) => n.props.label === "All sessions")[0].props.onPress();
@@ -692,7 +711,7 @@ test("prefs: the view, the kind filter and the scope survive a new panel", () =>
   tree = renderIn(second, routed);
   const before = store.state.value;
   const pressed = find(tree, (n) => n.type === "iconButton" && n.props.pressed === true).map((n) => n.props.icon);
-  assert(pressed.length === 1 && pressed[0] === "playground-grid", pressed.join(","));
+  assert(pressed.length === 1 && pressed[0] === "dot-grid", pressed.join(","));
   const tiles = find(tree, (n) => n.type === "box" && n.props.key && String(n.props.key).startsWith("job:"));
   assert(tiles.length === 1 && tiles[0].props.key === "job:reapi:p2", JSON.stringify(tiles.map((n) => n.props.key)));
   const all = find(tree, (n) => n.props.label === "All sessions");
@@ -782,18 +801,19 @@ test("grid: delete confirms on the tile, and the actions keep working", () => {
   noUndefinedProps(tree);
 });
 
-test("grid: the toggle is playground-grid, and the old icon name is gone from the plugin's sources", () => {
-  assert(panel.VIEW_ICON.grid === "playground-grid", panel.VIEW_ICON.grid);
+test("grid: the toggle is dot-grid, and the non-official icon name is gone from the plugin's sources", () => {
+  assert(panel.VIEW_ICON.grid === "dot-grid", panel.VIEW_ICON.grid);
   assert(panel.VIEW_ICON.cards === "layout-bottom" && panel.VIEW_ICON.list === "bullet-list", JSON.stringify(panel.VIEW_ICON));
   const fs = require("fs");
   const path = require("path");
   const root = path.join(__dirname, "..");
   for (const file of ["lib/panel.js", "init.js", "locales/en.json", "locales/es.json"]) {
     const source = fs.readFileSync(path.join(root, file), "utf8");
-    assert(!source.includes("dot-" + "grid"), file + " still names the old icon");
+    assert(!source.includes("playground-grid"), file + " still names the non-official icon");
+    assert(!source.includes("media-play"), file + " still names the non-official icon");
   }
   const tree = render(makePanel([]));
-  assert(find(tree, (n) => n.type === "icon" && n.props.name === "dot-" + "grid").length === 0);
+  assert(find(tree, (n) => n.type === "icon" && n.props.name === "playground-grid").length === 0);
 });
 
 test("code block: the job is adopted into the message's session, once per job", () => {
@@ -879,7 +899,7 @@ test("approval: a static card with the options, the note and Generate/Cancel wir
   const tile = find(tree, (n) => n.type === "box" && n.props.fill === "surface-2" && n.props.w === 340 && n.props.h === 160);
   assert(tile.length === 1 && tile[0].children[0].props.name === "outline-photo" && tile[0].children[0].props.size === 28, JSON.stringify(tile.map((n) => n.props)));
   assert(find(tree, (n) => n.type === "shimmer").length === 0, "no shimmer while awaiting approval");
-  assert(find(tree, (n) => n.type === "progressBar").length === 0, "no progress bar while awaiting approval");
+  assert(!texts(tree).some((t) => /^~?\d+%$/.test(t)), "no percentage while awaiting approval");
   const buttons = find(tree, (n) => n.type === "button");
   assert(buttons.length === 2, "exactly the Cancel and Generate buttons, got " + buttons.length);
   assert(buttons[0].props.text === "Cancel" && buttons[0].props.variant === "ghost", JSON.stringify(buttons[0].props));
@@ -891,7 +911,7 @@ test("approval: a static card with the options, the note and Generate/Cancel wir
   noUndefinedProps(tree);
 });
 
-test("sending: a small loader and the word for it, and no buttons", () => {
+test("sending: the running skeleton with a percentage and the elapsed time, and no buttons", () => {
   const job = {
     provider: "reapi",
     jobId: "draft-snd1",
@@ -906,11 +926,10 @@ test("sending: a small loader and the word for it, and no buttons", () => {
   };
   const tree = render(makePanel([job], { approve: () => {}, cancel: () => {} }));
   assert(texts(tree).includes("Sending…"), texts(tree).join(" | "));
-  assert(find(tree, (n) => n.type === "loader" && n.props.size === 14).length === 1, "the media's small loader");
   assert(find(tree, (n) => n.type === "button").length === 0, "no Generate or Cancel while sending");
   assert(!texts(tree).some((t) => t === "Generate"), "Generate is gone while sending");
-  assert(find(tree, (n) => n.type === "shimmer").length === 0, "no skeleton while sending");
-  assert(find(tree, (n) => n.type === "progressBar").length === 0, "no progress bar while sending");
+  assert(find(tree, (n) => n.type === "shimmer").length >= 1, "the skeleton runs while sending (a synchronous model shows nothing else)");
+  assert(texts(tree).some((t) => /^~\d+%$/.test(t)), "the percentage runs while sending");
   noUndefinedProps(tree);
 });
 
@@ -934,7 +953,7 @@ test("cancelled: the pill, the nothing-was-charged note, no animation, and the d
   assert(texts(tree).includes("Cancelled. Nothing was charged."), texts(tree).join(" | "));
   assert(find(tree, (n) => n.type === "button").length === 0, "no buttons on a cancelled card");
   assert(find(tree, (n) => n.type === "shimmer").length === 0, "no shimmer on a cancelled card");
-  assert(find(tree, (n) => n.type === "progressBar").length === 0, "no progress bar on a cancelled card");
+  assert(!texts(tree).some((t) => /^~?\d+%$/.test(t)), "no percentage on a cancelled card");
   const dismiss = find(tree, (n) => n.type === "iconButton" && n.props.label === "Remove from the list");
   assert(dismiss.length === 1, "the action to remove it from the list");
   dismiss[0].props.onPress();
@@ -1064,7 +1083,7 @@ test("approval states: grid tiles and list rows hold them, and the header counts
   assert(texts(tree).includes("2 in progress · 1 finished"), texts(tree).join(" | "));
   const tiles = find(tree, (n) => n.type === "box" && n.props.key && String(n.props.key).startsWith("job:"));
   assert(tiles.length === 3, "one tile per draft, got " + tiles.length);
-  assert(find(tree, (n) => n.type === "progressBar").length === 0, "no skeleton tile for a draft");
+  assert(!texts(tree).some((t) => /^~?\d+%$/.test(t)), "no skeleton tile for a draft");
   const dots = find(tree, (n) => n.type === "box" && n.props.pin && n.props.pin.right === 6 && n.props.w === 8).map((n) => n.props.fill);
   for (const fill of ["status-warning", "accent", "text-weaker"]) {
     assert(dots.includes(fill), "a state dot of " + fill + ": " + dots.join(", "));
@@ -1446,7 +1465,7 @@ test("selection: the check toggle, the badge over thumbnails, and the bar with r
   assert(edited.length === 1 && ids(edited[0]) === "sel1,sel2", "edit receives the selected jobs");
   noUndefinedProps(tree);
   // In the grid the tile's own check box is the toggle and the mark.
-  find(tree, (n) => n.type === "iconButton" && n.props.icon === "playground-grid")[0].props.onPress();
+  find(tree, (n) => n.type === "iconButton" && n.props.icon === "dot-grid")[0].props.onPress();
   tree = render(p);
   const toggles = find(tree, (n) => n.type === "box" && n.props.label === "Deselect image");
   assert(toggles.length === 2 && toggles.every((b) => b.props.fill === "accent"), "accent toggles on selected tiles");

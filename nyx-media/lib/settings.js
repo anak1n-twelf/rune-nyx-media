@@ -19,6 +19,7 @@
 // render cannot await, so reads run in a task and the page redraws on `changed`, as go-usage's report page does.
 
 const ui = require("@opencode/ui");
+const defaultsMod = require("./defaults");
 
 function create(ctx, deps) {
   const providers = deps.providers;
@@ -495,12 +496,40 @@ function create(ctx, deps) {
     return ui.row({ key: "nyx-balance-" + provider, gap: 6, align: "center" }, children);
   }
 
+  // Native Rune settings cards when the host provides ui.settingsList / ui.settingsRow, with a plain column
+  // fallback for minimal stubs that omit those helpers.
+  function nativeList(title, rows) {
+    if (typeof ui.settingsList === "function") {
+      return ui.settingsList({ title: title }, rows);
+    }
+    return ui.col({ gap: 8 }, [
+      ui.text(title, { size: 13, weight: "semibold", color: "text-strong" }),
+      ...rows,
+    ]);
+  }
+
+  function nativeRow(props, control) {
+    if (typeof ui.settingsRow === "function") {
+      return control !== undefined ? ui.settingsRow(props, control) : ui.settingsRow(props);
+    }
+    const items = [];
+    if (props && props.title) {
+      items.push(ui.text(props.title, { size: 12, color: "text-strong" }));
+    }
+    if (props && props.description) {
+      items.push(ui.text(props.description, { size: 11, color: "text-weak", wrap: true }));
+    }
+    if (control !== undefined) {
+      items.push(control);
+    }
+    return ui.col({ key: props && props.id ? "nyx-row-" + props.id : undefined, gap: 6 }, items);
+  }
+
   function section(provider) {
     const configured = state.stored[provider] === true;
     const error = state.error[provider];
     const result = state.check[provider];
-    const children = [
-      ui.text(t("provider." + provider), { size: 13, weight: "semibold", color: "text-strong" }),
+    const rightCol = [
       ui.field({
         key: "nyx-field-" + provider,
         editor: editors[provider],
@@ -547,18 +576,12 @@ function create(ctx, deps) {
         }),
       ]),
     ];
-    if (provider === "cometapi" && usageSecret) {
-      children.push(usageSection());
-    }
-    if (configured && hasBalance(provider)) {
-      children.push(balanceRow(provider));
-    }
     if (error !== undefined) {
-      children.push(ui.text(error, { size: 11, color: "status-danger", wrap: true }));
+      rightCol.push(ui.text(error, { size: 11, color: "status-danger", wrap: true }));
     }
     if (result !== undefined) {
       if (typeof result.status === "number" && result.status > 0) {
-        children.push(
+        rightCol.push(
           ui.text(t("check.status", { status: result.status }), {
             size: 11,
             color: result.ok ? "text-weak" : "status-warning",
@@ -566,57 +589,190 @@ function create(ctx, deps) {
         );
       }
       if (typeof result.note === "string" && result.note !== "") {
-        children.push(ui.text(result.note, { size: 11, color: "text-weaker", wrap: true }));
+        rightCol.push(ui.text(result.note, { size: 11, color: "text-weaker", wrap: true }));
       }
     }
-    return ui.col({ key: "nyx-section-" + provider, gap: 8 }, children);
-  }
-
-  // The CometAPI balance token: its own secure field, Save and Delete, and a status word.
-  function usageSection() {
-    const stored = state.usageStored === true;
-    return ui.col({ key: "nyx-usage-section-cometapi", gap: 6 }, [
-      ui.field({
-        key: "nyx-field-usage-cometapi",
-        editor: usageEditor,
-        secure: true,
-        label: t("usage.field"),
-        placeholder: t("field.placeholder"),
-        help: t("usage.help"),
-        onSubmit: () => saveUsage(),
-      }),
-      ui.row({ key: "nyx-usage-actions-cometapi", gap: 6, wrap: true }, [
-        ui.button({
-          key: "nyx-usage-save-cometapi",
-          text: t("action.save"),
-          variant: "contrast",
-          size: "small",
-          loading: state.usageSaving.cometapi === true,
-          onPress: () => saveUsage(),
-        }),
-        ui.button({
-          key: "nyx-usage-delete-cometapi",
-          text: t("action.delete"),
-          variant: "ghost",
-          size: "small",
-          loading: state.usageDeleting.cometapi === true,
-          disabled: !stored,
-          onPress: () => deleteUsage(),
-        }),
-      ]),
-      ui.text(stored ? t("usage.configured") : t("usage.notConfigured"), {
-        size: 12,
-        weight: stored ? "medium" : undefined,
-        color: stored ? "status-success" : "text-weak",
-      }),
-    ]);
+    const title = t("provider." + provider);
+    const rows = [];
+    const openaiAuth = provider === "openai" && deps.openaiMode ? deps.openaiMode : null;
+    const activeOpenAiMode =
+      openaiAuth && typeof openaiAuth.get === "function" && openaiAuth.get() === "codex" ? "codex" : "api";
+    if (openaiAuth && typeof ui.select === "function") {
+      rows.push(
+        nativeRow(
+          {
+            id: "openai-mode",
+            title: say("openai.mode.title", "Authentication mode"),
+            description: say(
+              "openai.mode.help",
+              "Use an OpenAI Platform API key or your ChatGPT subscription through Codex CLI.",
+            ),
+          },
+          ui.col({ key: "nyx-openai-mode-wrap", w: 280 }, [
+            ui.select({
+              key: "nyx-openai-mode",
+              value: activeOpenAiMode,
+              options: [
+                { value: "api", label: say("openai.mode.api", "API Key (api.openai.com)") },
+                { value: "codex", label: say("openai.mode.codex", "Codex (ChatGPT subscription)") },
+              ],
+              onChange: (event) => {
+                const next = event && event.value === "codex" ? "codex" : "api";
+                if (typeof openaiAuth.set === "function") {
+                  openaiAuth.set(next);
+                  changed.Fire();
+                }
+              },
+            }),
+          ]),
+        ),
+      );
+    }
+    if (provider === "openai" && activeOpenAiMode === "codex" && deps.checkCodex) {
+      const codexRes = state.check.codex;
+      const codexOk = Boolean(codexRes && codexRes.ok === true);
+      const codexCol = [
+        ui.row({ key: "nyx-codex-actions", gap: 6, wrap: true }, [
+          ui.button({
+            key: "nyx-codex-check",
+            text: t("action.check"),
+            variant: "neutral",
+            size: "small",
+            loading: state.checking.codex === true,
+            onPress: () => {
+              state.checking.codex = true;
+              changed.Fire();
+              spawn(async () => {
+                try {
+                  state.check.codex = await deps.checkCodex();
+                } catch (err) {
+                  state.check.codex = { ok: false, note: message(err) };
+                }
+                state.checking.codex = false;
+                changed.Fire();
+              });
+            },
+          }),
+        ]),
+        ui.text(
+          codexRes
+            ? codexOk
+              ? say("codex.ready", "Signed in via Codex CLI")
+              : codexRes.note || say("codex.notReady", "Not verified yet — press Check")
+            : say("codex.notReady", "Not verified yet — press Check"),
+          {
+            size: 12,
+            weight: codexOk ? "medium" : undefined,
+            color: codexRes ? (codexOk ? "status-success" : "status-warning") : "text-weak",
+            wrap: true,
+          },
+        ),
+      ];
+      if (codexRes && codexOk && typeof codexRes.note === "string" && codexRes.note !== "") {
+        codexCol.push(ui.text(codexRes.note, { size: 11, color: "text-weaker", wrap: true }));
+      }
+      rows.push(
+        nativeRow(
+          {
+            id: "openai-codex",
+            title: say("codex.title", "Codex CLI (ChatGPT)"),
+            description: say(
+              "codex.help",
+              "Generates images via your local Codex CLI login without an OpenAI API key.",
+            ),
+          },
+          ui.col({ key: "nyx-section-codex", gap: 6, w: 280 }, codexCol),
+        ),
+      );
+    } else {
+      rows.push(
+        nativeRow(
+          { id: provider, title: t("field.key"), description: t("field.help", { provider: provider }) },
+          ui.col({ key: "nyx-section-" + provider, gap: 6, w: 280 }, rightCol),
+        ),
+      );
+    }
+    if (provider === "cometapi" && usageSecret) {
+      const stored = state.usageStored === true;
+      rows.push(
+        nativeRow(
+          { id: "cometapi-usage", title: t("usage.field"), description: t("usage.help") },
+          ui.col({ key: "nyx-usage-section-cometapi", gap: 6, w: 280 }, [
+            ui.field({
+              key: "nyx-field-usage-cometapi",
+              editor: usageEditor,
+              secure: true,
+              label: t("usage.field"),
+              placeholder: t("field.placeholder"),
+              help: t("usage.help"),
+              onSubmit: () => saveUsage(),
+            }),
+            ui.row({ key: "nyx-usage-actions-cometapi", gap: 6, wrap: true }, [
+              ui.button({
+                key: "nyx-usage-save-cometapi",
+                text: t("action.save"),
+                variant: "contrast",
+                size: "small",
+                loading: state.usageSaving.cometapi === true,
+                onPress: () => saveUsage(),
+              }),
+              ui.button({
+                key: "nyx-usage-delete-cometapi",
+                text: t("action.delete"),
+                variant: "ghost",
+                size: "small",
+                loading: state.usageDeleting.cometapi === true,
+                disabled: !stored,
+                onPress: () => deleteUsage(),
+              }),
+            ]),
+            ui.text(stored ? t("usage.configured") : t("usage.notConfigured"), {
+              size: 12,
+              weight: stored ? "medium" : undefined,
+              color: stored ? "status-success" : "text-weak",
+            }),
+          ]),
+        ),
+      );
+    }
+    if (configured && hasBalance(provider)) {
+      rows.push(
+        nativeRow(
+          { id: provider + "-balance", title: say("balance.label", "Balance") },
+          balanceRow(provider),
+        ),
+      );
+    }
+    if (deps.defaultsStore && typeof ui.select === "function") {
+      const defs = defaultsMod.normalize(deps.defaultsStore.get());
+      for (const kind of ["image", "video", "music"]) {
+        const choices = defaultsMod.providerChoices(provider, kind);
+        if (!choices.length) continue;
+        const current = (defs.byProvider[provider] && defs.byProvider[provider][kind]) || "";
+        const opts = [{ value: "", label: say("defaults.auto", "Automatic (first available)") }].concat(choices);
+        rows.push(
+          nativeRow(
+            { id: provider + "-default-" + kind, title: say("defaults.provider." + kind, "Default " + kind + " model") },
+            ui.select({
+              key: "nyx-default-" + provider + "-" + kind,
+              value: current,
+              options: opts,
+              onChange: (ev) => {
+                const chosen = ev && typeof ev.value === "string" ? ev.value : "";
+                const next = defaultsMod.setForProvider(defaultsMod.normalize(deps.defaultsStore.get()), provider, kind, chosen);
+                deps.defaultsStore.set(JSON.stringify(next));
+                changed.Fire();
+              },
+            }),
+          ),
+        );
+      }
+    }
+    return nativeList(title, rows);
   }
 
   function downloadsSection() {
-    const children = [
-      ui.text(t("downloads.title"), { size: 13, weight: "semibold", color: "text-strong" }),
-      ui.text(t("downloads.intro"), { size: 11, color: "text-weak", wrap: true }),
-      ui.text("{1}{2}", { size: 12, weight: "medium", color: "text-strong", wrap: true }, say("downloads.current", "Saving to: "), downloads.folder() || "—"),
+    const folderCol = [
       ui.field({
         key: "nyx-downloads-folder",
         editor: folderEditor,
@@ -650,6 +806,13 @@ function create(ctx, deps) {
           onPress: () => rebuildFolder(),
         }),
       ]),
+    ];
+    if (state.downloadsError !== undefined) {
+      folderCol.push(ui.text(state.downloadsError, { size: 11, color: "status-danger", wrap: true }));
+    } else if (state.downloadsNote !== undefined) {
+      folderCol.push(ui.text(state.downloadsNote, { size: 11, color: "text-weaker", wrap: true }));
+    }
+    const proxyCol = [
       ui.field({
         key: "nyx-downloads-proxy",
         editor: proxyEditor,
@@ -682,12 +845,24 @@ function create(ctx, deps) {
         color: state.proxy === true ? "status-success" : "text-weak",
       }),
     ];
-    if (state.downloadsError !== undefined) {
-      children.push(ui.text(state.downloadsError, { size: 11, color: "status-danger", wrap: true }));
-    } else if (state.downloadsNote !== undefined) {
-      children.push(ui.text(state.downloadsNote, { size: 11, color: "text-weaker", wrap: true }));
-    }
-    return ui.col({ key: "nyx-section-downloads", gap: 8 }, children);
+    return nativeList(t("downloads.title"), [
+      nativeRow(
+        {
+          id: "downloads",
+          title: t("downloads.folder"),
+          description: say("downloads.current", "Saving to: ") + (downloads.folder() || "—"),
+        },
+        ui.col({ key: "nyx-section-downloads", gap: 6, w: 280 }, folderCol),
+      ),
+      nativeRow(
+        {
+          id: "downloads-proxy",
+          title: t("downloads.proxy"),
+          description: t("downloads.proxyHelp"),
+        },
+        ui.col({ key: "nyx-section-proxy", gap: 6, w: 280 }, proxyCol),
+      ),
+    ]);
   }
 
   // Generation: the approval switch. On (the default) a generation first becomes a card the user approves or
@@ -699,12 +874,19 @@ function create(ctx, deps) {
   function interfaceSection() {
     const pillOn = composerPillOn();
     const pillText = say("composer.pill", "Show the Nyx Media pill above the composer");
+    const pillHelp = say(
+      "composer.pillHelp",
+      "Adds a pill above each session's composer that opens the Nyx Media panel. Turn it off to hide it; the commands, menus and panel stay available.",
+    );
     const toolbarOn = composerToolbarOn();
     const toolbarText = say("composer.toolbarSwitch", "Show the Nyx Media running indicator in the composer toolbar");
-    const children = [
-      ui.text(say("interface.title", "Interface"), { size: 13, weight: "semibold", color: "text-strong" }),
-      ui.row({ key: "nyx-composer-pill-row", gap: 8, align: "center" }, [
-        ui.box({ grow: 1, shrink: true, minW: 0 }, [ui.text(pillText, { size: 12, color: "text-strong" })]),
+    const toolbarHelp = say(
+      "composer.toolbarSwitchHelp",
+      "Shows Nyx: N running in the composer toolbar while at least one job is in progress. Turn it off to hide it; jobs keep running and the panel stays available.",
+    );
+    return nativeList(say("interface.title", "Interface"), [
+      nativeRow(
+        { id: "interface", title: pillText, description: pillHelp },
         ui.switch({
           key: "nyx-composer-pill-switch",
           label: pillText,
@@ -717,20 +899,9 @@ function create(ctx, deps) {
             }
           },
         }),
-      ]),
-      ui.text(
-        say(
-          "composer.pillHelp",
-          "Adds a pill above each session's composer that opens the Nyx Media panel. Turn it off to hide it; the commands, menus and panel stay available.",
-        ),
-        {
-          size: 11,
-          color: "text-weak",
-          wrap: true,
-        },
       ),
-      ui.row({ key: "nyx-composer-toolbar-row", gap: 8, align: "center" }, [
-        ui.box({ grow: 1, shrink: true, minW: 0 }, [ui.text(toolbarText, { size: 12, color: "text-strong" })]),
+      nativeRow(
+        { id: "interface-toolbar", title: toolbarText, description: toolbarHelp },
         ui.switch({
           key: "nyx-composer-toolbar-switch",
           label: toolbarText,
@@ -743,29 +914,20 @@ function create(ctx, deps) {
             }
           },
         }),
-      ]),
-      ui.text(
-        say(
-          "composer.toolbarSwitchHelp",
-          "Shows Nyx: N running in the composer toolbar while at least one job is in progress. Turn it off to hide it; jobs keep running and the panel stays available.",
-        ),
-        {
-          size: 11,
-          color: "text-weak",
-          wrap: true,
-        },
       ),
-    ];
-    return ui.col({ key: "nyx-interface", gap: 8 }, children);
+    ]);
   }
 
   function generationSection() {
     const on = approvalOn();
     const approveText = say("generation.approve", "Approve each generation");
-    const children = [
-      ui.text(say("generation.title", "Generation"), { size: 13, weight: "semibold", color: "text-strong" }),
-      ui.row({ key: "nyx-generation-approval-row", gap: 8, align: "center" }, [
-        ui.box({ grow: 1, shrink: true, minW: 0 }, [ui.text(approveText, { size: 12, color: "text-strong" })]),
+    const approveHelp = say(
+      "generation.help",
+      "Shows a card with Generate and Cancel before anything is charged. Turn it off to let the agent generate directly with confirmSpend.",
+    );
+    const rows = [
+      nativeRow(
+        { id: "generation", title: approveText, description: approveHelp },
         ui.switch({
           key: "nyx-approval-switch",
           label: approveText,
@@ -778,23 +940,52 @@ function create(ctx, deps) {
             }
           },
         }),
-      ]),
-      ui.text(say("generation.help", "Shows a card with Generate and Cancel before anything is charged. Turn it off to let the agent generate directly with confirmSpend."), {
-        size: 11,
-        color: "text-weak",
-        wrap: true,
-      }),
+      ),
     ];
     if (state.composerError !== undefined) {
-      children.push(ui.text(state.composerError, { size: 11, color: "status-danger", wrap: true }));
+      rows.push(ui.text(state.composerError, { size: 11, color: "status-danger", wrap: true }));
     }
     if (state.composerToolbarError !== undefined) {
-      children.push(ui.text(state.composerToolbarError, { size: 11, color: "status-danger", wrap: true }));
+      rows.push(ui.text(state.composerToolbarError, { size: 11, color: "status-danger", wrap: true }));
     }
     if (state.generationError !== undefined) {
-      children.push(ui.text(state.generationError, { size: 11, color: "status-danger", wrap: true }));
+      rows.push(ui.text(state.generationError, { size: 11, color: "status-danger", wrap: true }));
     }
-    return ui.col({ key: "nyx-section-generation", gap: 8 }, children);
+    return nativeList(say("generation.title", "Generation"), rows);
+  }
+
+  function defaultsSection() {
+    if (!deps.defaultsStore || typeof ui.select !== "function") {
+      return null;
+    }
+    const defs = defaultsMod.normalize(deps.defaultsStore.get());
+    const rows = [];
+    for (const kind of ["image", "video", "music"]) {
+      const choices = defaultsMod.globalChoices(kind);
+      if (!choices.length) continue;
+      const cur = defs.global[kind] ? defs.global[kind].provider + "::" + defs.global[kind].model : "";
+      const opts = [{ value: "", label: say("defaults.auto", "Automatic (first available)") }].concat(
+        choices.map((c) => ({ value: c.value, label: c.label })),
+      );
+      rows.push(
+        nativeRow(
+          { id: "defaults-" + kind, title: say("defaults.global." + kind, "Default " + kind + " model") },
+          ui.select({
+            key: "nyx-default-global-" + kind,
+            value: cur,
+            options: opts,
+            onChange: (ev) => {
+              const raw = ev && typeof ev.value === "string" ? ev.value : "";
+              const [prov, mod] = raw ? raw.split("::") : ["", ""];
+              const next = defaultsMod.setGlobal(defaultsMod.normalize(deps.defaultsStore.get()), kind, prov || "", mod || "");
+              deps.defaultsStore.set(JSON.stringify(next));
+              changed.Fire();
+            },
+          }),
+        ),
+      );
+    }
+    return rows.length ? nativeList(say("defaults.title", "Default models"), rows) : null;
   }
 
   function render(_view) {
@@ -807,12 +998,16 @@ function create(ctx, deps) {
       ]);
     }
     wantStatus();
-    // Where the generations are saved comes first, then how a generation is approved, then the provider keys.
+    // Where the generations are saved comes first, then how a generation is approved, then defaults, then provider keys.
     const children = [ui.text(t("page.intro"), { size: 12, color: "text-weak", wrap: true }), interfaceSection()];
     if (downloads) {
       children.push(downloadsSection());
     }
     children.push(generationSection());
+    const defSec = defaultsSection();
+    if (defSec) {
+      children.push(defSec);
+    }
     for (const provider of providers.PROVIDERS) {
       children.push(section(provider));
     }

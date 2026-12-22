@@ -2,7 +2,7 @@
 
 # Nyx Media for OpenCode Rune
 
-**Generate images, video and music from your OpenCode chat, with reAPI, CometAPI and OpenAI, and approve every
+**Generate images, video and music from your OpenCode chat, with reAPI, CometAPI, Google Gemini and OpenAI, and approve every
 generation with one click before anything is charged.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -62,7 +62,8 @@ job brings its four variants; image, video and music files all land in your gene
 ![The job panel in cards view](nyx-media/docs/images/panel-cards.jpg)
 
 The **Nyx Media** side panel keeps every job: the images (up to a 2×2 gallery per job), the model, the prompt,
-the provider, the run time and what it cost, in dollars and in credits. Running jobs show an animated skeleton.
+the provider, the run time and what it cost, in dollars and in credits. Running jobs show their percentage over a field of cells that lights up
+with it; a `~` marks an estimate, for providers that report no progress (Midjourney on reAPI).
 Hover a card to show the file in its folder, copy the job id, move the files to the Recycle Bin or remove the
 card.
 
@@ -104,7 +105,8 @@ and only needed on networks that block that server. See [nyx-fetch](nyx-media/RE
 | --- | --- |
 | [reAPI](https://reapi.ai) | Images, video and music (Suno). Balance shown in Settings. |
 | [CometAPI](https://www.cometapi.com) | Images and video. Balance shown in Settings with a usage token. |
-| [OpenAI](https://platform.openai.com) | Key storage, key check and image request building. |
+| [OpenAI](https://platform.openai.com) | Images, with an API key or your ChatGPT subscription through Codex CLI. |
+| [Google Gemini](https://ai.google.dev) | Images and video. |
 
 Models the plugin knows today, by provider and kind:
 
@@ -126,15 +128,16 @@ Models the plugin knows today, by provider and kind:
 | CometAPI | Video | `veo3.1`, `veo3.1-fast` | Duration and size |
 | CometAPI | Video | `minimax-h3`, `minimax-h3-max` | Duration and size |
 | CometAPI | Video | `kling-*` | Aspect ratio, duration, standard / pro, sound |
-| OpenAI | Image | `gpt-image-2` and newer | Request building and key check |
+| OpenAI | Image | `gpt-image-2` and newer | API key or Codex CLI |
+| Google | Image | `gemini-*-image*` | Local or public reference images |
+| Google | Video | `gemini-omni-1.2-flash`, `veo-*` | Local or public reference images |
 
 **This list keeps growing.** New models and providers are added as they launch; watch the
 [releases](https://github.com/anak1n-twelf/rune-nyx-media/releases) or open an issue to ask for one.
 
 Options are checked against each model before anything is sent: an option the model does not take, or a value
 outside its range, is refused with the list of valid values, so a typo never costs credits. Models that answer
-in the same request (OpenAI, CometAPI's GPT Image family and Nano Banana 3) have no job to follow, so the generate tool refuses
-them; their requests can still be built and inspected.
+in the same request (OpenAI, Gemini images, CometAPI's GPT Image family and Nano Banana 3) are saved as soon as they answer.
 
 ## Install
 
@@ -205,6 +208,8 @@ plugin store, outside the folder, so both survive an update.
 | `nyx-media/lib/watch.js` | Background watcher: drafts, approval, polling, retries and saving |
 | `nyx-media/lib/download.js` | Downloads to the generations folder with `curl.exe` or `nyx-fetch` |
 | `nyx-media/lib/panel.js` | The side panel: cards, grid, list, filters and the approval card |
+| `nyx-media/lib/reveal.js` | The cell field that shows a running job's progress |
+| `nyx-media/lib/studio.js` | The Studio dialog |
 | `nyx-media/lib/previews.js` | Batched Windows image previews |
 | `nyx-media/lib/settings.js` | Settings › Nyx Media |
 | `nyx-media/tools/nyx-fetch/` | The optional Rust ECH downloader and its installer |
@@ -230,5 +235,5 @@ To try a change in Rune, junction the `nyx-media` folder into `%APPDATA%\rune-op
 
 ## License
 
-[MIT](LICENSE). Nyx Media is an independent plugin and is not affiliated with reAPI, CometAPI, OpenAI,
+[MIT](LICENSE). Nyx Media is an independent plugin and is not affiliated with reAPI, CometAPI, Google, OpenAI,
 Midjourney, Suno or the OpenCode project. Each provider's own terms and prices apply to what you generate.

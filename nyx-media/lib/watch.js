@@ -24,7 +24,7 @@ const scan = require("./scan");
 // awaiting approval.
 //
 // This module holds no key and no UI. Everything that touches the host comes in through `deps`:
-//   poll(job)            -> { status, artifacts?, credits?, note? }  one GET; may throw (network, HTTP)
+//   poll(job)            -> { status, artifacts?, credits?, note?, progress? }  one GET; may throw (network, HTTP)
 //   finish(job, outcome) -> { folder?, files?, error? }               saves the files, refreshes the balance
 //   notify(job)          -> void                                      tells the user; failures are swallowed
 //   store                -> { get(), set(list) }                       the persisted list of jobs
@@ -302,8 +302,8 @@ function create(deps) {
     return "draft-" + stamp + "-" + random;
   }
 
-  // Fields for a terminal transition: keep the entry's retry snapshot when the result is missing (so
-  // retry() can draft a new attempt), drop it when the job completed and its result is already saved.
+  // Fields for a terminal transition: keep the sanitised retry snapshot (both for retry() after a failure
+  // and for repeat() on a completed job). Only pre-spend declines drop the snapshot.
   function terminalFields(job, fields, keepSnapshot) {
     const out = Object.assign({}, fields);
     const snap = keepSnapshot && job ? snapshotOf(job) : null;
@@ -443,7 +443,7 @@ function create(deps) {
           if (!stillWatching(provider, jobId)) {
             return;
           }
-          notify(update(provider, jobId, terminalFields(job, fields, false)));
+          notify(update(provider, jobId, terminalFields(job, fields, true)));
           return;
         }
         if (outcome && outcome.status === "failed") {
@@ -458,6 +458,10 @@ function create(deps) {
         if (overBudget) {
           giveUp("");
           return;
+        }
+        // The provider's own percentage, when it reports one. Saved only when it moves.
+        if (outcome && typeof outcome.progress === "number" && outcome.progress !== job.progress) {
+          update(provider, jobId, { progress: outcome.progress });
         }
         await deps.sleep(intervalFor(elapsed));
       }
@@ -663,6 +667,8 @@ function create(deps) {
     }
     const request = job.request;
     job.state = "sending";
+    // The clock and progress bar run from the click, not from when the draft was made.
+    job.createdAt = deps.now();
     persist(list);
     let result;
     try {
@@ -683,16 +689,93 @@ function create(deps) {
     if (result && typeof result.model === "string" && result.model !== "") {
       entry.model = result.model;
     }
-    entry.state = "watching";
-    entry.createdAt = deps.now();
     const snap = snapshotOf(entry);
     if (snap) {
       entry.retryRequest = snap;
     }
     delete entry.request;
+    if (result && result.completed === true) {
+      entry.state = "completed";
+      entry.finishedAt = deps.now();
+      entry.files = Array.isArray(result.files) ? result.files.slice() : [];
+      entry.artifacts = Array.isArray(result.artifacts) ? result.artifacts.slice() : [];
+      if (typeof result.folder === "string" && result.folder !== "") {
+        entry.folder = result.folder;
+      }
+      if (typeof result.downloadError === "string" && result.downloadError !== "") {
+        entry.downloadError = result.downloadError;
+      }
+      persist(fresh);
+      if (typeof deps.onDone === "function") {
+        try {
+          deps.onDone(entry);
+        } catch (err) {
+          // A notification failure must not hide the finished job.
+        }
+      }
+      return entry;
+    }
+    entry.state = "watching";
+    entry.createdAt = deps.now();
     persist(fresh);
     deps.spawn(() => watchLoop(provider, newJobId));
     return entry;
+  }
+
+  // Records a synchronous generation that already completed during its POST (no polling needed), preserving
+  // provider, model, prompt, sessionId and retryRequest so the panel and @img:/Repeat/Vary treat it natively.
+  function recordCompleted(args) {
+    const provider = args && typeof args.provider === "string" ? args.provider : "";
+    const jobId = args && typeof args.jobId === "string" ? args.jobId.trim() : "";
+    if (!provider || !validJobId(jobId)) {
+      return null;
+    }
+    const stamp = deps.now();
+    const job = {
+      provider: provider,
+      jobId: jobId,
+      kind: args.kind === "image" || args.kind === "video" || args.kind === "music" ? args.kind : "image",
+      model: typeof args.model === "string" ? args.model : "",
+      prompt: typeof args.prompt === "string" ? args.prompt.slice(0, PROMPT_MAX) : "",
+      state: "completed",
+      files: Array.isArray(args.files) ? args.files.slice() : [],
+      artifacts: Array.isArray(args.artifacts) ? args.artifacts.slice() : [],
+      createdAt: stamp,
+      finishedAt: stamp,
+    };
+    if (typeof args.folder === "string" && args.folder !== "") {
+      job.folder = args.folder;
+    }
+    if (typeof args.downloadError === "string" && args.downloadError !== "") {
+      job.downloadError = args.downloadError;
+    }
+    if (typeof args.sessionId === "string" && args.sessionId.trim() !== "") {
+      job.sessionId = args.sessionId.trim();
+    }
+    const aspect = aspectOf(args.options);
+    if (aspect !== undefined) {
+      job.aspect = aspect;
+    }
+    const snap = sanitizeRequest({
+      kind: job.kind,
+      model: job.model,
+      prompt: args.prompt,
+      options: args.options,
+    });
+    if (snap) {
+      job.retryRequest = snap;
+    }
+    const list = load();
+    list.push(job);
+    persist(list);
+    if (args.notify !== false && typeof deps.onDone === "function") {
+      try {
+        deps.onDone(job);
+      } catch (err) {
+        // Best effort.
+      }
+    }
+    return job;
   }
 
   // Drops a draft the user declined: only an entry still waiting for approval can be cancelled, and then nothing
@@ -854,7 +937,7 @@ function create(deps) {
         if (!settled || !canRecheck(settled)) {
           return settled || null;
         }
-        const done = update(provider, job.jobId, terminalFields(settled, fields, false));
+        const done = update(provider, job.jobId, terminalFields(settled, fields, true));
         notify(done);
         return done;
       }
@@ -927,6 +1010,75 @@ function create(deps) {
 
   function watchingCount() {
     return load().filter((job) => job.state === "watching").length;
+  }
+
+  // Jobs the panel animates: watched ones plus those whose request is out (a synchronous model answers in the
+  // same call, so it stays "sending" for the whole generation).
+  function runningCount() {
+    return load().filter((job) => job.state === "watching" || job.state === "sending").length;
+  }
+
+  // A synchronous generation (Google, OpenAI, ...) has no provider job to watch until it answers, so the panel
+  // would show nothing for its whole run. beginRunning() adds a "sending" entry now (progress bar and clock run
+  // from this moment); finishRunning() swaps it for the completed job, failRunning() marks it failed.
+  // input: { provider, kind, model, prompt, options?, sessionId? }. Returns the pending entry, or null.
+  function beginRunning(input) {
+    const args = input && typeof input === "object" ? input : {};
+    if (typeof args.provider !== "string" || args.provider.trim() === "" || typeof args.prompt !== "string" || args.prompt.trim() === "") {
+      return null;
+    }
+    if (args.kind !== "image" && args.kind !== "video" && args.kind !== "music") {
+      return null;
+    }
+    const options = args.options && typeof args.options === "object" && !Array.isArray(args.options) ? { ...args.options } : {};
+    const pendingId = makeDraftId().replace(/^draft-/, "run-");
+    const job = {
+      provider: args.provider,
+      jobId: pendingId,
+      draftId: pendingId,
+      model: typeof args.model === "string" ? args.model : "",
+      kind: args.kind,
+      state: "sending",
+      createdAt: deps.now(),
+      prompt: args.prompt.trim().slice(0, PROMPT_MAX),
+      request: { kind: args.kind, model: typeof args.model === "string" ? args.model : "", prompt: args.prompt.trim(), options: options },
+    };
+    const aspect = aspectOf(options);
+    if (typeof aspect === "number" && aspect > 0 && Number.isFinite(aspect)) {
+      job.aspect = aspect;
+    }
+    if (typeof args.sessionId === "string" && args.sessionId !== "") {
+      job.sessionId = args.sessionId;
+    }
+    const list = load();
+    list.push(job);
+    persist(list);
+    return job;
+  }
+
+  // Replaces the pending entry with the finished job (same fields as recordCompleted), keeping its start time.
+  function finishRunning(provider, pendingId, args) {
+    const list = load();
+    const index = list.findIndex((job) => job.provider === provider && job.jobId === pendingId);
+    const startedAt = index >= 0 ? list[index].createdAt : undefined;
+    if (index >= 0) {
+      list.splice(index, 1);
+      persist(list);
+    }
+    const done = recordCompleted(args);
+    if (done && typeof startedAt === "number") {
+      const fresh = load();
+      const stored = fresh.find((job) => job.provider === done.provider && job.jobId === done.jobId);
+      if (stored) {
+        stored.createdAt = startedAt;
+        persist(fresh);
+      }
+    }
+    return done;
+  }
+
+  function failRunning(provider, pendingId, errorText) {
+    return failSend(provider, pendingId, errorText);
   }
 
   function onChange(listener) {
@@ -1111,7 +1263,7 @@ function create(deps) {
     disposedFlag.value = true;
   }
 
-  return { track, draft, approve, cancel, cancelDraft: cancel, stopWatching, retry, recheck, canRetry, canRecheck, toggleFavorite, isFavorite, findCard, resume, list, watchingCount, onChange, remove, clearFinished, undoClear, importFiles, adoptSession, dispose, _watchLoop: watchLoop };
+  return { track, draft, approve, recordCompleted, cancel, cancelDraft: cancel, stopWatching, retry, recheck, canRetry, canRecheck, toggleFavorite, isFavorite, findCard, resume, list, watchingCount, runningCount, beginRunning, finishRunning, failRunning, onChange, remove, clearFinished, undoClear, importFiles, adoptSession, dispose, _watchLoop: watchLoop };
 }
 
 // The media's height over width from a create call's options: size "1024x1536", aspect_ratio "16:9" or

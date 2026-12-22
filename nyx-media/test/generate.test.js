@@ -55,7 +55,7 @@ function handle(res, path, method, body) {
 
   if (path.startsWith("/reapi/tasks/")) {
     if (state.job === "processing") {
-      return json(res, 200, { status: "IN_PROGRESS" });
+      return json(res, 200, Object.assign({ status: "IN_PROGRESS" }, state.progress === undefined ? {} : { progress: state.progress }));
     }
     if (state.job === "failed") {
       return json(res, 200, { status: "FAILURE", error: "the provider said no" });
@@ -519,6 +519,16 @@ server.listen(0, "127.0.0.1", async () => {
     assert.strictEqual(r.status, "processing");
     assert.strictEqual(r.artifacts, undefined, "no artifacts before completion");
     assert.strictEqual(state.gets, 1);
+  });
+
+  await test("job progress: the provider's percentage is passed on, a number or a string, and nothing is invented", async () => {
+    for (const [sent, expected] of [[42, 42], ["45%", 45], [0, 0], [undefined, undefined], ["soon", undefined], [900, undefined]]) {
+      reset("ok", "processing");
+      state.progress = sent;
+      const r = await generate.jobStatus({ provider: "reapi", jobId: "reapi-job-1" }, KEY);
+      assert.strictEqual(r.progress, expected, JSON.stringify(sent));
+    }
+    state.progress = undefined;
   });
 
   await test("job failed: FAILURE maps to failed", async () => {

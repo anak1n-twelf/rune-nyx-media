@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.13.0 - 2026-12-21
+
+### Added
+
+- **Nyx Media Studio:** a dialog to prepare a generation by hand (**New generation** in the panel, or the command):
+  type, provider, model, that model's own controls, presets and references. It saves a draft or generates.
+- **Google Gemini:** images (`gemini-*-image*`) and video (`gemini-omni-*`, `veo-*`) with your own key. Local images
+  can be used as references.
+- **OpenAI images can be generated**, with an API key or, in the new **Codex** mode, through your local Codex CLI and
+  ChatGPT subscription. CometAPI models that answer at once generate too; before, all of these were refused.
+- **Midjourney style library:** save `--sref` codes with a name and reuse them from the Studio.
+- **Default models** per type and per provider, in Settings.
+
+### Changed
+
+- **Progress is back, as a reveal:** a running job shows its percentage again. The indeterminate bar of 0.11.0 is
+  gone; the card is now a field of cells that lights up in a pattern of its own (`lib/reveal.js`), with exactly as
+  many cells lit as the percentage says. Grid tiles and list thumbnails use the same field, and a song fills its
+  waveform.
+- **The provider's own percentage** is read from the status poll when it sends one (CometAPI video). reAPI, and so
+  Midjourney, reports none: there the panel shows an estimate, marked `~`, with the time left. It learns from the
+  median of the same model's last finished runs and never reaches 100 % by itself.
+- **nyx-fetch** tries a second DNS-over-HTTPS resolver (`dns.google`), every address of the host, and a cut
+  connection up to three times.
+
 ## 0.12.0 - 2026-12-19
 
 ### Added

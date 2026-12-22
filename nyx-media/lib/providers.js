@@ -4,7 +4,7 @@
 // Source: the reAPI and CometAPI API references, checked against their documentation.
 // A claim the reference does not settle is marked UNVERIFIED, and no value is guessed for it.
 
-const PROVIDERS = ["reapi", "cometapi", "openai"];
+const PROVIDERS = ["reapi", "cometapi", "openai", "google"];
 const KINDS = ["image", "video", "music"];
 // What every builder shows in place of the key: a builder never sees or returns one.
 const REDACTED = "Bearer <redacted>";
@@ -14,6 +14,7 @@ const DEFAULTS = {
   reapi: "https://reapi.ai/api/v1",
   cometapi: "https://api.cometapi.com",
   openai: "https://api.openai.com/v1",
+  google: "https://generativelanguage.googleapis.com/v1beta",
 };
 
 // Test-only overrides: NYX_BASE_REAPI, NYX_BASE_COMETAPI, NYX_BASE_OPENAI point a check run at a local mock
@@ -38,10 +39,16 @@ function baseUrl(name) {
 }
 
 // The bases in use: the real URLs unless a test overrode them.
-const BASE_URLS = { reapi: baseUrl("reapi"), cometapi: baseUrl("cometapi"), openai: baseUrl("openai") };
+const BASE_URLS = {
+  reapi: baseUrl("reapi"),
+  cometapi: baseUrl("cometapi"),
+  openai: baseUrl("openai"),
+  google: baseUrl("google"),
+};
 const REAPI = BASE_URLS.reapi;
 const COMET = BASE_URLS.cometapi;
 const OPENAI = BASE_URLS.openai;
+const GOOGLE = BASE_URLS.google;
 // Fixed so a preview body is reproducible; a real send should use a fresh boundary.
 const BOUNDARY = "nyx-media-preview-boundary";
 
@@ -1114,6 +1121,149 @@ function openaiImageBody(model, prompt, options) {
   return body;
 }
 
+const LOCAL_IMAGE_EXT = /\.(png|jpe?g|webp|gif)$/i;
+
+function isLocalImagePath(value) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (trimmed === "" || /[\r\n'"]/.test(trimmed) || trimmed.includes("..")) return false;
+  if (!LOCAL_IMAGE_EXT.test(trimmed)) return false;
+  return /^[A-Za-z]:[\\/]/.test(trimmed) || trimmed.startsWith("/");
+}
+
+function googleImageList(name, value, where, max) {
+  if (!Array.isArray(value) || value.length < 1 || value.length > max) {
+    fail(`option ${name} must be an array of 1 to ${max} items for ${where}`);
+  }
+  return value.map((item) => {
+    if (
+      item &&
+      typeof item === "object" &&
+      !Array.isArray(item) &&
+      typeof item.mime_type === "string" &&
+      typeof item.data === "string" &&
+      item.data.length > 0
+    ) {
+      return { mime_type: item.mime_type, data: item.data };
+    }
+    if (isLocalImagePath(item)) {
+      return item.trim();
+    }
+    if (!isPublicHttpsUrl(item)) {
+      fail(`option ${name} entries must be public HTTPS URLs or local image paths for ${where}`);
+    }
+    return item;
+  });
+}
+
+function googleImageBody(model, prompt, options) {
+  const where = "google image " + model;
+  allow(options, ["aspect_ratio", "resolution", "image_urls"], where);
+  const imageConfig = {};
+  if (options.aspect_ratio !== undefined) {
+    oneOf(
+      "aspect_ratio",
+      options.aspect_ratio,
+      ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9", "1:4", "4:1", "1:8", "8:1"],
+      where,
+    );
+    imageConfig.aspectRatio = options.aspect_ratio;
+  }
+  if (options.resolution !== undefined) {
+    const raw = typeof options.resolution === "string" ? options.resolution.trim().toUpperCase() : options.resolution;
+    oneOf("resolution", raw, ["512", "1K", "2K", "4K", "8K"], where);
+    imageConfig.imageSize = raw;
+  }
+  const parts = [];
+  if (options.image_urls !== undefined) {
+    const imgs = googleImageList("image_urls", options.image_urls, where, 6);
+    for (const item of imgs) {
+      if (item && typeof item === "object") {
+        parts.push({ inlineData: { mimeType: item.mime_type, data: item.data } });
+      } else if (isLocalImagePath(item)) {
+        parts.push({ local_path: item });
+      } else {
+        parts.push({ fileData: { fileUri: item } });
+      }
+    }
+  }
+  parts.push({ text: prompt });
+  const generationConfig = { responseModalities: ["TEXT", "IMAGE"] };
+  if (Object.keys(imageConfig).length > 0) {
+    generationConfig.imageConfig = imageConfig;
+  }
+  return {
+    contents: [{ role: "user", parts: parts }],
+    generationConfig: generationConfig,
+  };
+}
+
+function googleOmniVideoBody(model, prompt, options) {
+  const where = "google video " + model;
+  allow(options, ["aspect_ratio", "duration", "resolution", "image_urls"], where);
+  const videoConfig = {};
+  if (options.aspect_ratio !== undefined) {
+    oneOf("aspect_ratio", options.aspect_ratio, ["16:9", "9:16"], where);
+    videoConfig.aspect_ratio = options.aspect_ratio;
+  }
+  if (options.duration !== undefined) {
+    int("duration", options.duration, 3, 15, where);
+    videoConfig.duration = options.duration;
+  }
+  if (options.resolution !== undefined) {
+    oneOf("resolution", options.resolution, ["360p", "720p", "1080p", "4k"], where);
+    videoConfig.resolution = options.resolution;
+  }
+  let input = prompt;
+  if (options.image_urls !== undefined) {
+    const imgs = googleImageList("image_urls", options.image_urls, where, 6);
+    if (imgs.length > 0) {
+      input = imgs
+        .map((item) => {
+          if (item && typeof item === "object") {
+            return { type: "image", mime_type: item.mime_type, data: item.data };
+          }
+          if (isLocalImagePath(item)) {
+            return { type: "image", local_path: item };
+          }
+          return { type: "image", uri: item };
+        })
+        .concat([{ type: "text", text: prompt }]);
+    }
+  }
+  const body = {
+    model: model,
+    input: input,
+    background: true,
+  };
+  if (Object.keys(videoConfig).length > 0) {
+    body.generation_config = videoConfig;
+  }
+  return body;
+}
+
+function googleVideoBody(model, prompt, options) {
+  const where = "google video " + model;
+  allow(options, ["aspect_ratio", "duration", "resolution"], where);
+  const parameters = { sampleCount: 1 };
+  if (options.aspect_ratio !== undefined) {
+    oneOf("aspect_ratio", options.aspect_ratio, ["16:9", "9:16"], where);
+    parameters.aspectRatio = options.aspect_ratio;
+  }
+  if (options.duration !== undefined) {
+    int("duration", options.duration, 4, 8, where);
+    parameters.durationSeconds = options.duration;
+  }
+  if (options.resolution !== undefined) {
+    oneOf("resolution", options.resolution, ["720p", "1080p"], where);
+    parameters.resolution = options.resolution;
+  }
+  return {
+    instances: [{ prompt: prompt }],
+    parameters: parameters,
+  };
+}
+
 // ---------------------------------------------------------------------------- entry point
 
 // The poll URL a job is checked with, without needing a body or a key. buildRequest uses it, and
@@ -1147,6 +1297,15 @@ function pollUrlFor(provider, kind, model) {
     return null;
   }
   // OpenAI answers in the POST.
+  if (provider === "google") {
+    if (kind === "video") {
+      if (typeof model === "string" && /^veo-/i.test(model.trim())) {
+        return { method: "GET", url: GOOGLE + "/operations/{id}" };
+      }
+      return { method: "GET", url: GOOGLE + "/interactions/{id}" };
+    }
+    return null;
+  }
   return null;
 }
 
@@ -1279,6 +1438,29 @@ function buildRequest(input) {
           "minimax-h3, minimax-h3-max, veo3.1, veo3.1-fast, kling-4.5, kling-*",
       );
     }
+  } else if (provider === "google") {
+    if (kind === "image") {
+      if (!/^gemini-[a-z0-9.-]+$/i.test(model)) {
+        fail(`unsupported google image model ${JSON.stringify(model)}; known: gemini-3.1-flash-image-preview, gemini-3-pro-image-preview, gemini-2.5-flash-image`);
+      }
+      url = GOOGLE + "/models/" + model + ":generateContent";
+      body = googleImageBody(model, prompt, options);
+      headers = { "Content-Type": "application/json", "x-goog-api-key": "<redacted>" };
+    } else if (kind === "video") {
+      if (/^gemini-omni-[a-z0-9.-]+$/i.test(model)) {
+        url = GOOGLE + "/interactions";
+        body = googleOmniVideoBody(model, prompt, options);
+        headers = { "Content-Type": "application/json", "x-goog-api-key": "<redacted>" };
+      } else if (/^veo-[a-z0-9.-]+$/i.test(model)) {
+        url = GOOGLE + "/models/" + model + ":predictLongRunning";
+        body = googleVideoBody(model, prompt, options);
+        headers = { "Content-Type": "application/json", "x-goog-api-key": "<redacted>" };
+      } else {
+        fail(`unsupported google video model ${JSON.stringify(model)}; known: gemini-omni-1.2-flash`);
+      }
+    } else {
+      fail("google does not have a music model in nyx-media; music is reapi only");
+    }
   } else {
     url = OPENAI + "/images/generations";
     body = openaiImageBody(model, prompt, options);
@@ -1297,6 +1479,7 @@ module.exports = {
   buildRequest,
   pollUrlFor,
   isPublicHttpsUrl,
+  isLocalImagePath,
   PROVIDERS,
   KINDS,
   REDACTED,

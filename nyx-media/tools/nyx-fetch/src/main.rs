@@ -32,7 +32,8 @@ use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::{EchConfigListBytes, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
-const DOH_HOST: &str = "cloudflare-dns.com";
+// (host, path prefix). Tried in order; a resolver that is cut or slow is skipped, never fatal.
+const DOH_RESOLVERS: [(&str, &str); 2] = [("cloudflare-dns.com", "/dns-query"), ("dns.google", "/resolve")];
 const USER_AGENT: &str = "nyx-fetch/0.1";
 const MAX_REDIRECTS: usize = 5;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -149,21 +150,25 @@ fn connect(url: &Url, config: Arc<ClientConfig>, deadline: Instant) -> Result<Tl
     if addrs.is_empty() {
         return fail(6, format!("could not resolve {}", url.host));
     }
-    let mut last = String::new();
-    let mut tcp = None;
+    // Each address gets a full try (TCP and TLS handshake): a cut on one address does not end the download.
+    let mut last: Option<Fail> = None;
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, remaining(deadline)?.min(Duration::from_secs(10))) {
-            Ok(s) => {
-                tcp = Some(s);
-                break;
+        match connect_addr(url, &addr, config.clone(), deadline) {
+            Ok(tls) => return Ok(tls),
+            Err(f) => {
+                if f.code == 28 || f.code == 60 {
+                    return Err(f);
+                }
+                last = Some(Fail { code: f.code, msg: format!("{} [{}]", f.msg, addr.ip()) });
             }
-            Err(e) => last = format!("{addr}: {e}"),
         }
     }
-    let tcp = match tcp {
-        Some(s) => s,
-        None => return fail(7, format!("could not connect to {}: {last}", url.host)),
-    };
+    Err(last.unwrap_or(Fail { code: 7, msg: format!("could not connect to {}", url.host) }))
+}
+
+fn connect_addr(url: &Url, addr: &std::net::SocketAddr, config: Arc<ClientConfig>, deadline: Instant) -> Result<Tls, Fail> {
+    let tcp = TcpStream::connect_timeout(addr, remaining(deadline)?.min(Duration::from_secs(10)))
+        .map_err(|e| Fail { code: 7, msg: format!("could not connect to {}: {e}", url.host) })?;
     let left = remaining(deadline)?;
     let _ = tcp.set_read_timeout(Some(left));
     let _ = tcp.set_write_timeout(Some(left));
@@ -304,7 +309,28 @@ fn copy_body(reader: &mut BufReader<Tls>, head: &Head, out: &mut dyn Write, dead
 
 // Reads the host's ECH config from its HTTPS record, over DNS-over-HTTPS. None when the site publishes none.
 fn lookup_ech(host: &str, roots: &Arc<RootCertStore>, deadline: Instant) -> Result<Option<Vec<u8>>, Fail> {
-    let url = Url { host: DOH_HOST.to_string(), port: 443, path: format!("/dns-query?name={host}&type=HTTPS") };
+    let mut last = None;
+    for round in 0..2 {
+        for (doh, path) in DOH_RESOLVERS {
+            match lookup_ech_at(host, doh, path, roots, deadline) {
+                Ok(v) => return Ok(v),
+                Err(f) => {
+                    if f.code == 28 {
+                        return Err(f);
+                    }
+                    last = Some(f);
+                }
+            }
+        }
+        if round == 0 {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+    Err(last.unwrap_or(Fail { code: 6, msg: "DNS-over-HTTPS lookup failed".into() }))
+}
+
+fn lookup_ech_at(host: &str, doh: &str, path: &str, roots: &Arc<RootCertStore>, deadline: Instant) -> Result<Option<Vec<u8>>, Fail> {
+    let url = Url { host: doh.to_string(), port: 443, path: format!("{path}?name={host}&type=HTTPS") };
     let tls = connect(&url, tls_config(roots, None)?, deadline)
         .map_err(|f| Fail { code: f.code, msg: format!("DNS-over-HTTPS lookup failed: {}", f.msg) })?;
     let mut reader = BufReader::new(tls);
@@ -402,8 +428,33 @@ fn download(first: Url, target: &Path, use_ech: bool, deadline: Instant) -> Resu
     let roots = roots()?;
     let mut url = first;
     for _ in 0..=MAX_REDIRECTS {
-        let ech = if use_ech { lookup_ech(&url.host, &roots, deadline).unwrap_or(None) } else { None };
-        let tls = connect(&url, tls_config(&roots, ech.as_deref())?, deadline)?;
+        let mut ech_note = String::new();
+        let ech = if use_ech {
+            match lookup_ech(&url.host, &roots, deadline) {
+                Ok(v) => v,
+                Err(f) => {
+                    ech_note = format!(" (the ECH config could not be read: {})", f.msg);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mut attempt = 0;
+        let tls = loop {
+            match connect(&url, tls_config(&roots, ech.as_deref())?, deadline) {
+                Ok(t) => break t,
+                Err(mut f) => {
+                    attempt += 1;
+                    if f.code == 35 && attempt < 3 && remaining(deadline).is_ok() {
+                        std::thread::sleep(Duration::from_millis(800));
+                        continue;
+                    }
+                    f.msg.push_str(&ech_note);
+                    return Err(f);
+                }
+            }
+        };
         let ech_used = matches!(tls.conn.ech_status(), EchStatus::Accepted);
         let mut reader = BufReader::new(tls);
         send_get(reader.get_mut(), &url, "*/*")?;

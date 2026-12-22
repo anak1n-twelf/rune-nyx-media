@@ -3,7 +3,7 @@
 // The Nyx Media side panel: one card per generation job, newest first.
 //
 // While a job runs its card is a skeleton the size of the result: a soft block with a light sweeping across it, a
-// progress bar and a shimmering line ("Creating your image…"); a song shows two track rows with a moving waveform.
+// field of cells that lights up with the progress (lib/reveal.js), the percentage and a shimmering line ("Creating your image…"); a song shows two track rows with a moving waveform.
 // When the job finishes the same card fills in: the saved image (from disk, so a filtered CDN does not matter), the
 // two tracks with a play button, or the video, plus the cost and buttons to reveal or open the files. A failed job
 // shows why, in a tinted box.
@@ -31,12 +31,19 @@
 //   nativeDetail(job) -> true handled                                     host detail/lightbox, else in-panel  optional
 //   createEditor(text) / searchEditor / ctx.CreateEditor                  editor for the gallery search field  optional
 
+const revealField = require("./reveal");
+
 const PANEL_ID = "jobs";
 
-// A typical run, by kind (seconds): the reduced-motion progress bar eases towards 95 % around this time and never
-// claims to be done.
+// A typical run, by kind (seconds), until this model has finished runs of its own to learn from.
 const TYPICAL_S = { image: 45, video: 240, music: 150 };
 const DEFAULT_TYPICAL_S = 60;
+// Midjourney takes far longer than the other image models.
+const MIDJOURNEY_TYPICAL_S = 150;
+// The estimate reads this many finished runs of the same model, the newest ones.
+const LEARN_RUNS = 9;
+// A run longer than this was most likely settled after the app had been closed, so it teaches nothing.
+const LEARN_MAX_S = { image: 900, video: 2700, music: 1800 };
 // reAPI: 1 credit = $0.001. Other providers report no credit price, so only credits are shown for them.
 const USD_PER_CREDIT = { reapi: 0.001 };
 const PROVIDER_NAME = { reapi: "reAPI", cometapi: "CometAPI", openai: "OpenAI", local: "Local" };
@@ -49,6 +56,8 @@ const VIDEO_EXT = /\.(mp4|webm|mov|m4v|mkv|avi)$/i;
 const SWEEP_MS = 1600;
 // One full drift of the glow behind a skeleton, in ms.
 const AURORA_MS = 9000;
+// One breath of the cells about to light, in ms.
+const BREATH_MS = 1800;
 
 // The status line of a skeleton changes every PHRASE_MS, like the thinking steps of a chat image maker. The first
 // step is always the plain label ("Creating your image…"); the next ones walk a pool in an order that is the
@@ -88,7 +97,7 @@ const KIND_ICON = { image: "outline-photo", music: "outline-audio", video: "outl
 
 // The panel's three views, each one a header toggle. The icons are the app's own, by their names in its catalog.
 const VIEWS = ["cards", "grid", "list"];
-const VIEW_ICON = { cards: "layout-bottom", grid: "playground-grid", list: "bullet-list" };
+const VIEW_ICON = { cards: "layout-bottom", grid: "dot-grid", list: "bullet-list" };
 const VIEW_NAME = { cards: "Cards", grid: "Grid", list: "List" };
 
 // The kind filter chips: All is always offered, the others only while they have items.
@@ -339,11 +348,42 @@ function phraseIndexOf(job, nowMs) {
   return ((h % pool.length) + step * stride) % pool.length;
 }
 
-// An honest estimate: eases towards 95 % around the kind's typical time, never 100 % before the provider says so.
-function progressOf(job, now) {
-  const typical = TYPICAL_S[job.kind] || DEFAULT_TYPICAL_S;
-  const elapsed = Math.max(0, (now - (Number(job.createdAt) || now)) / 1000);
-  return Math.max(3, Math.round(95 * (1 - Math.exp(-elapsed / typical))));
+// How long this model usually takes, in seconds: the median of its own finished runs, or the kind's default.
+function typicalSeconds(job, list) {
+  const limit = LEARN_MAX_S[job.kind] || LEARN_MAX_S.image;
+  const runs = (Array.isArray(list) ? list : [])
+    .filter((one) => one && one.state === "completed" && one.imported !== true && one.provider === job.provider && one.model === job.model && one.kind === job.kind)
+    .map((one) => ({ at: Number(one.finishedAt), s: (Number(one.finishedAt) - Number(one.createdAt)) / 1000 }))
+    .filter((run) => run.s >= 1 && run.s <= limit)
+    .sort((a, b) => b.at - a.at)
+    .slice(0, LEARN_RUNS)
+    .map((run) => run.s)
+    .sort((a, b) => a - b);
+  if (runs.length > 0) {
+    return runs[Math.floor(runs.length / 2)];
+  }
+  if (job.kind === "image" && /midjourney/i.test(job.model || "")) {
+    return MIDJOURNEY_TYPICAL_S;
+  }
+  return TYPICAL_S[job.kind] || DEFAULT_TYPICAL_S;
+}
+
+// Where a running job stands: { percent, measured, leftS }. The provider's own percentage wins (measured); without
+// one it is an estimate from the usual time: steady up to 90 % at that time, then ever slower. Never 100 % before
+// the provider says so. leftS is null when the provider measures it, and 0 once the usual time has passed.
+function progressInfo(job, nowMs, list) {
+  if (typeof job.progress === "number" && Number.isFinite(job.progress) && job.progress > 0) {
+    return { percent: Math.min(99, Math.max(1, Math.round(job.progress))), measured: true, leftS: null };
+  }
+  const typical = typicalSeconds(job, list);
+  const elapsed = Math.max(0, (nowMs - (Number(job.createdAt) || nowMs)) / 1000);
+  const percent =
+    elapsed <= typical ? (90 * elapsed) / typical : 90 + 9 * (1 - Math.exp(-(elapsed - typical) / (typical * 0.8)));
+  return { percent: Math.min(99, Math.max(1, Math.floor(percent))), measured: false, leftS: Math.max(0, typical - elapsed) };
+}
+
+function progressOf(job, nowMs, list) {
+  return progressInfo(job, nowMs, list).percent;
 }
 
 function costOf(job) {
@@ -1091,7 +1131,9 @@ function create(deps) {
         level = 0.2 + 0.8 * value * (0.55 + 0.45 * Math.abs(Math.sin(t * 3.1 + i * 0.55)));
       }
       const h = Math.max(3, Math.round(level * opts.height));
-      return ui.box({ w: 3, h: h, radius: 1.5, fill: opts.fill });
+      // While a song is made its waveform fills with the accent color up to the progress.
+      const lit = typeof opts.percent === "number" && ((i + 0.5) / heights.length) * 100 <= opts.percent;
+      return ui.box({ w: 3, h: h, radius: 1.5, fill: lit ? "accent" : opts.fill });
     });
     return ui.row({ h: opts.height, gap: 2, align: "center", clip: true }, bars);
   }
@@ -1137,37 +1179,52 @@ function create(deps) {
     return T("panel.skeleton." + kind, {}, fallback[kind] || fallback.image);
   }
 
-  // The progress track (contract 1.22 ui.progressBar) replaces the old ring when the host has it. Without
-  // reduced motion it sweeps indeterminately instead of inventing a percentage; with reduced motion it shows the
-  // static estimate. A host without progressBar keeps the progressCircle fallback.
-  function progressTrack(job, width, fallbackSize) {
-    const label = skeletonLabel(kindOf(job), job);
-    if (typeof ui.progressBar === "function") {
-      if (isReducedMotion()) {
-        return ui.progressBar({
-          w: width,
-          height: 4,
-          tone: "accent",
-          value: progressOf(job, now()),
-          max: 100,
-          label: label,
-        });
-      }
-      return ui.progressBar({
-        w: width,
-        height: 4,
-        tone: "accent",
-        indeterminate: true,
-        label: label,
-      });
+  const field = revealField.create({ images: images, now: now });
+
+  function progressNow(job) {
+    const list = deps.watcher && typeof deps.watcher.list === "function" ? deps.watcher.list() : [];
+    return progressInfo(Object.assign({}, job, { kind: kindOf(job) }), now(), list);
+  }
+
+  // "42%", or "~42%" while it is an estimate: the reader always knows which one it is.
+  function percentText(info) {
+    return (info.measured ? "" : "~") + info.percent + "%";
+  }
+
+  // The elapsed time, plus what is left when the job's usual time is all there is to go by.
+  function timeLine(job, info) {
+    const elapsed = formatDuration(now() - job.createdAt);
+    if (info.leftS === null) {
+      return elapsed;
     }
-    return ui.progressCircle({
-      percentage: progressOf(job, now()),
-      appearance: "indicator",
-      size: fallbackSize,
-      strokeWidth: 3,
-      progress: "accent",
-    });
+    if (info.leftS < 1) {
+      return elapsed + " · " + T("panel.progress.longer", {}, "longer than usual");
+    }
+    const left = formatDuration(info.leftS * 1000);
+    return elapsed + " · " + T("panel.progress.left", { time: left }, `about ${left} left`);
+  }
+
+  // The cells of a running job as layers for its box: the resting grid, the lit cells, and the next ones breathing.
+  function revealLayers(job, w, h, info, pitch, clear) {
+    const ids = field.draw(jobKey(job), { seed: job.jobId || "", w: w, h: h, pitch: pitch, percent: info.percent, clear: clear, dark: isDark() });
+    if (!ids) {
+      return [];
+    }
+    const layer = (id, opacity) => ui.image({ image: id, pin: { left: 0, top: 0 }, w: w, h: h, fit: "fill", opacity: opacity });
+    const breath = isReducedMotion() ? 0.35 : 0.12 + 0.7 * Math.pow(Math.sin((now() / BREATH_MS) * Math.PI), 2);
+    const layers = [];
+    if (ids.base !== null) {
+      layers.push(layer(ids.base, 1));
+    }
+    if (ids.lit !== null) {
+      layers.push(layer(ids.lit, 1), layer(ids.next, breath));
+    }
+    layers.push(...ids.warm.map((id) => layer(id, 0.01)));
+    return layers;
+  }
+
+  function percentLabel(info, size) {
+    return ui.text("{1}", { size: size, weight: "semibold", color: "text-strong", tabular: true, noWrap: true }, percentText(info));
   }
 
   // The media's height for a width: the job's own aspect, capped so one tall image cannot fill the panel.
@@ -1187,11 +1244,13 @@ function create(deps) {
     if (light) {
       children.push(light);
     }
+    const info = progressNow(job);
+    children.push(...revealLayers(job, w, h, info, 11, { rx: Math.min(130, w * 0.36), ry: Math.min(56, h * 0.42) }));
     children.push(
-      ui.col({ pin: { left: 0, top: 0 }, w: w, h: h, center: true, gap: 10 }, [
-        progressTrack(job, Math.min(120, Math.max(72, Math.round(w * 0.35))), 30),
+      ui.col({ pin: { left: 0, top: 0 }, w: w, h: h, center: true, gap: 6 }, [
+        percentLabel(info, 34),
         ui.shimmer(skeletonLabel(kind, job), { size: 13, color: "text-weak" }),
-        ui.text("{1}", { size: 11, color: "text-weaker", tabular: true }, formatDuration(now() - job.createdAt)),
+        ui.text("{1}", { size: 11, color: "text-weak", tabular: true }, timeLine(job, info)),
       ]),
     );
     return ui.box({ w: w, h: h, radius: 12, fill: "surface-2", clip: true }, children);
@@ -1340,7 +1399,7 @@ function create(deps) {
     } else {
       lines.push(ui.box({ w: Math.round(waveW * 0.45), h: 8, radius: 4, fill: "surface-3" }));
     }
-    lines.push(waveform(opts.seed, barCount(waveW), { height: 18, fill: opts.waveFill, animated: opts.animated }));
+    lines.push(waveform(opts.seed, barCount(waveW), { height: 18, fill: opts.waveFill, animated: opts.animated, percent: opts.percent }));
     const tile = ui.box(
       clean({
         w: 36,
@@ -1356,7 +1415,7 @@ function create(deps) {
       }),
       [
         opts.onPlay
-          ? ui.icon("media-play", { size: 16, color: "icon-on-accent" })
+          ? ui.icon("outline-arrow-right", { size: 16, color: "icon-on-accent" })
           : ui.icon("outline-audio", { size: 18, color: "icon-weak" }),
       ],
     );
@@ -1376,14 +1435,15 @@ function create(deps) {
   }
 
   function musicSkeleton(job, w) {
+    const info = progressNow(job);
     return ui.col({ w: w, gap: 8 }, [
       ui.row({ w: "full", h: 30, gap: 10, align: "center", px: 2 }, [
-        progressTrack(job, 32, 18),
+        percentLabel(info, 18),
         ui.box({ grow: 1, shrink: true, minW: 0, clip: true }, [ui.shimmer(skeletonLabel("music", job), { size: 13, color: "text-weak" })]),
-        ui.text("{1}", { size: 11, color: "text-weaker", tabular: true }, formatDuration(now() - job.createdAt)),
+        ui.text("{1}", { size: 11, color: "text-weaker", tabular: true, noWrap: true }, timeLine(job, info)),
       ]),
-      trackRow(w, { seed: job.jobId + ":1", animated: true, waveFill: "surface-4", tileFill: "surface-3" }),
-      trackRow(w, { seed: job.jobId + ":2", animated: true, waveFill: "surface-4", tileFill: "surface-3" }),
+      trackRow(w, { seed: job.jobId + ":1", animated: true, percent: info.percent, waveFill: "surface-4", tileFill: "surface-3" }),
+      trackRow(w, { seed: job.jobId + ":2", animated: true, percent: info.percent, waveFill: "surface-4", tileFill: "surface-3" }),
     ]);
   }
 
@@ -1406,7 +1466,16 @@ function create(deps) {
           waveFill: "accent",
           tileFill: "accent",
           playLabel: T("panel.action.play", {}, "Play"),
-          onPlay: () => (isLocal ? openFile(path) : system && system.OpenExternal && system.OpenExternal(path)),
+          onPlay: () => {
+            if (typeof deps.playAudio === "function" && deps.playAudio(path) === true) {
+              return;
+            }
+            if (isLocal) {
+              openFile(path);
+            } else if (system && system.OpenExternal) {
+              system.OpenExternal(path);
+            }
+          },
           trailing: isLocal
             ? ui.iconButton({
                 icon: "folder",
@@ -1487,13 +1556,43 @@ function create(deps) {
     return ui.col({ w: w, gap: 8 }, rows);
   }
 
+  function videoSourceFor(job, path) {
+    if (path && typeof deps.workspaceRelative === "function") {
+      try {
+        const rel = deps.workspaceRelative(path);
+        if (typeof rel === "string" && rel !== "") {
+          return rel;
+        }
+      } catch (err) {
+        // Fall through to artifact URL.
+      }
+    }
+    const arts = Array.isArray(job && job.artifacts) ? job.artifacts : [];
+    for (const u of arts) {
+      if (isPublicHttpsUrl(u)) {
+        return u;
+      }
+    }
+    return "";
+  }
+
   function videoDone(job, w, maxH) {
     const local = (job.files || []).filter((f) => VIDEO_EXT.test(baseName(f)));
-    if (local.length === 0) {
+    const remote = (job.artifacts || []).filter((u) => isPublicHttpsUrl(u));
+    if (local.length === 0 && remote.length === 0) {
       return missingTile(job, w);
     }
     const h = mediaHeight(job.aspect, w, 9 / 16, maxH);
-    const path = local[0];
+    const path = local[0] || "";
+    const src = videoSourceFor(job, path);
+    const failed =
+      src !== "" && images && typeof images.VideoFailed === "function" ? images.VideoFailed(src) === true : false;
+    if (typeof ui.video === "function" && src !== "" && !failed) {
+      return ui.box({ w: w, h: h, radius: 12, fill: "surface-2", clip: true }, [
+        ui.video({ src: src, w: w, h: h, fit: "contain", radius: 12, controls: true, playing: false, muted: false }),
+      ]);
+    }
+    const target = path || remote[0];
     return ui.box(
       {
         w: w,
@@ -1505,15 +1604,15 @@ function create(deps) {
         center: true,
         role: "button",
         label: T("panel.action.play", {}, "Play"),
-        help: baseName(path),
-        onPress: () => openFile(path),
+        help: baseName(target),
+        onPress: () => (path ? openFile(path) : system && system.OpenExternal && system.OpenExternal(target)),
       },
       [
         ui.col({ center: true, gap: 8 }, [
           ui.box({ w: 52, h: 52, radius: 26, fill: "accent", center: true, shadow: "raised" }, [
-            ui.icon("media-play", { size: 22, color: "icon-on-accent" }),
+            ui.icon("outline-video", { size: 22, color: "icon-on-accent" }),
           ]),
-          ui.text("{1}", { size: 11, color: "text-weak", truncate: true, maxW: w - 24 }, baseName(path)),
+          ui.text("{1}", { size: 11, color: "text-weak", truncate: true, maxW: w - 24 }, baseName(target)),
         ]),
       ],
     );
@@ -1547,15 +1646,12 @@ function create(deps) {
 
   function media(job, w, maxH) {
     const kind = kindOf(job);
-    if (job.state === "watching") {
+    if (job.state === "watching" || job.state === "sending") {
       return kind === "music" ? musicSkeleton(job, w) : visualSkeleton(job, kind, w, maxH);
     }
     if (job.state === "approval" || job.state === "cancelled") {
       // Nothing is being made yet (or ever will be): a still picture, never the animated skeleton.
       return staticTile(job, kind, w, maxH);
-    }
-    if (job.state === "sending") {
-      return sendingTile(job, kind, w, maxH);
     }
     if (job.state !== "completed") {
       return problemTile(job, w);
@@ -2095,6 +2191,9 @@ function create(deps) {
         ui.field({
           key: "nyx-search",
           editor: editor,
+          variant: "filter",
+          icon: "magnifying-glass",
+          clearable: true,
           placeholder: T("panel.search.placeholder", {}, "Search prompt or model…"),
           onSubmit: () => writePrefs({ search: editorText(editor) }),
         }),
@@ -2177,6 +2276,19 @@ function create(deps) {
         ui.text("{1}", { size: 11, color: "text-weaker", truncate: true }, parts.length > 0 ? parts.join(" · ") : T("panel.subtitle", {}, "Images, video and music")),
       ]),
     ];
+    if (typeof deps.openStudio === "function") {
+      top.push(
+        ui.iconButton({
+          key: "nyx-open-studio",
+          icon: "plus",
+          variant: "ghost",
+          size: "small",
+          label: T("studio.open", {}, "New generation"),
+          help: T("studio.open", {}, "New generation"),
+          onPress: () => deps.openStudio({ kind: choice.kind === "all" ? "image" : choice.kind }),
+        }),
+      );
+    }
     if (canClear && !clearAsking) {
       top.push(
         ui.iconButton({
@@ -2334,7 +2446,7 @@ function create(deps) {
     );
   }
 
-  // A square skeleton: the same sweep and ring as a card's, at the tile's size.
+  // A square skeleton: the same light, cells and percentage as a card's, at the tile's size.
   function skeletonTile(job, size) {
     const glow = aurora(size, size);
     const light = sweep(size, size);
@@ -2345,14 +2457,12 @@ function create(deps) {
     if (light) {
       children.push(light);
     }
+    const info = progressNow(job);
+    children.push(...revealLayers(job, size, size, info, 10, { rx: size * 0.33, ry: size * 0.2 }));
     children.push(
-      ui.col({ pin: { left: 0, top: 0 }, w: size, h: size, center: true, gap: 6 }, [
-        progressTrack(
-          job,
-          Math.max(28, Math.min(56, Math.round(size * 0.4))),
-          Math.max(20, Math.min(30, Math.round(size * 0.3))),
-        ),
-        ui.text("{1}", { size: 10, color: "text-weaker", tabular: true }, formatDuration(now() - job.createdAt)),
+      ui.col({ pin: { left: 0, top: 0 }, w: size, h: size, center: true, gap: 4 }, [
+        percentLabel(info, size >= 120 ? 24 : 16),
+        ui.text("{1}", { size: 10, color: "text-weak", tabular: true }, formatDuration(now() - job.createdAt)),
       ]),
     );
     return ui.box({ w: size, h: size, radius: 12, fill: "surface-2", clip: true }, children);
@@ -2419,6 +2529,22 @@ function create(deps) {
         got && got.id
           ? ui.image({ image: got.id, w: size, h: size, fit: "cover", radius: 12, placeholder: "surface-2", preview: true, label: label })
           : kindTile(kind, size);
+    } else if (kind === "video") {
+      thumb = ui.box(
+        {
+          w: size,
+          h: size,
+          radius: 12,
+          fill: "surface-2",
+          hover: "surface-hover",
+          center: true,
+          role: "button",
+          label: label,
+          help: label,
+          onPress: () => openDetail(job),
+        },
+        [kindTile(kind, size)],
+      );
     } else {
       thumb = kindTile(kind, size);
     }
@@ -2495,8 +2621,12 @@ function create(deps) {
 
   function listThumb(job, kind) {
     if (job.state === "watching") {
-      // The progress track keeps the progress visible in a dense row too.
-      return ui.box({ w: 48, h: 48, radius: 10, fill: "surface-2", center: true }, [progressTrack(job, 32, 26)]);
+      // A rim of cells around the percentage keeps the progress visible in a dense row too.
+      const info = progressNow(job);
+      return ui.box({ w: 48, h: 48, radius: 10, fill: "surface-2", clip: true }, [
+        ...revealLayers(job, 48, 48, info, 7, { rx: 21, ry: 11 }),
+        ui.col({ pin: { left: 0, top: 0 }, w: 48, h: 48, center: true }, [percentLabel(info, 11)]),
+      ]);
     }
     if (job.state === "completed" && kind === "image") {
       const path = firstFile(job, IMAGE_EXT);
@@ -2720,9 +2850,7 @@ function create(deps) {
       actionBtn(T("panel.detail.copyPath", {}, "Copy path"), Boolean(folderPath), () =>
         copyText(folderPath, "panel.copiedPath", "Path copied"),
       ),
-      // Repeat needs the original request: a completed job keeps no snapshot (lib/watch.js drops it, and
-      // the prompt alone is truncated for display), so without one the button stays disabled instead of
-      // promising a repeat it cannot faithfully build.
+      // Repeat uses the sanitised retry snapshot kept on completed and failed jobs.
       actionBtn(
         T("panel.detail.repeat", {}, "Repeat"),
         Boolean(repeatFn && job.prompt && (job.retryRequest || job.request)),
@@ -2842,6 +2970,20 @@ function create(deps) {
       body = cardsBody(jobs, width);
     }
     const children = [header(scoped, prefs, scope, counts, sessionId)];
+    // Never hide pending approval drafts behind a stale kind/state/favorites filter or grid/list view:
+    // pin them right under the header so Generate / Cancel are always one click away.
+    if (!detailJob) {
+      const shownSet = prefs.view === "cards" ? new Set(jobs.map((j) => jobKey(j))) : new Set();
+      const pinnedApprovals = list.filter((j) => j && j.state === "approval" && !shownSet.has(jobKey(j)));
+      if (pinnedApprovals.length > 0) {
+        children.push(
+          ui.col(
+            { key: "nyx-pinned-approvals", w: "full", px: 12, pt: 8, gap: 8 },
+            pinnedApprovals.map((j) => cardAt(j, Math.max(220, width - 24))),
+          ),
+        );
+      }
+    }
     if (!detailJob && selectedKeys.size > 0) {
       children.push(selectionBar(list));
     }
@@ -2875,7 +3017,7 @@ function create(deps) {
       job.credits === undefined ? "" : job.credits,
       job.error || "",
       job.downloadError || "",
-      job.state === "watching" ? Math.floor(now() / 50) : 0,
+      job.state === "watching" || job.state === "sending" ? Math.floor(now() / 50) : 0,
       imageKey(job),
       pendingDelete.has(jobKey(job)) ? "delete" : "",
       isFavoriteJob(job) ? "fav" : "",
@@ -2905,6 +3047,7 @@ function create(deps) {
   function renderPanel(view, props) {
     const list = deps.watcher ? deps.watcher.list() : [];
     pruneImages(list);
+    field.sweep();
     const width = Math.floor((props && props.width) || 360);
     // The routed session the side region shows: App.Route() through deps.sessionId (contract 1.22) wins, with
     // the panel's own props as the host fallback. The scope chip reads it, and a job keeps the one it came from.
@@ -2921,7 +3064,7 @@ function create(deps) {
     const sessionId = routed !== "" ? routed : props && typeof props.sessionId === "string" ? props.sessionId : "";
     const choice = readPrefs();
     const selected = selectJobs(list, sessionId, choice);
-    const running = selected.jobs.some((job) => job.state === "watching");
+    const running = selected.jobs.some((job) => job.state === "watching" || job.state === "sending");
     if (running && typeof deps.ensureTicker === "function") {
       deps.ensureTicker();
     }
@@ -3076,6 +3219,8 @@ module.exports = {
   kindCounts,
   formatDuration,
   progressOf,
+  progressInfo,
+  typicalSeconds,
   phraseIndexOf,
   PHRASES,
   PHRASE_MS,

@@ -69,13 +69,19 @@ async function request(options, hostHttp) {
   }
 
   // Scrub first, then clip, so a key cannot sit across the cut with its tail returned.
+  const jsonLimit =
+    typeof opts.maxJsonBytes === "number" && opts.maxJsonBytes > JSON_LIMIT
+      ? Math.floor(opts.maxJsonBytes)
+      : JSON_LIMIT;
+
   function finish(raw, status) {
     result.status = typeof status === "number" ? status : 0;
     result.ok = result.status >= 200 && result.status < 300;
     result.text = scrubString(raw, secret).slice(0, BODY_LIMIT);
-    if (raw.length <= JSON_LIMIT) {
+    if (raw.length <= jsonLimit) {
       try {
-        result.json = scrubJson(JSON.parse(raw), secret);
+        const parsed = JSON.parse(raw);
+        result.json = secret && raw.includes(secret) ? scrubJson(parsed, secret) : parsed;
       } catch (err) {
         result.json = null;
       }

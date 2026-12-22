@@ -49,7 +49,7 @@ console.log("catalog: lib/catalog.js + lib/presets.js\n");
 
 test("listCatalog covers every provider/kind branch the builders have, music only on reapi", () => {
   const all = catalog.listCatalog();
-  assert.strictEqual(all.length, 26);
+  assert.strictEqual(all.length, 28);
   assert.deepStrictEqual(
     all.filter((e) => e.kind === "music").map((e) => e.provider),
     ["reapi", "reapi"],
@@ -102,6 +102,7 @@ test("image control lists match each builder allow list exactly", () => {
     "cometapi|gpt-image-2.6": ["quality", "output_format", "background"],
     "cometapi|gpt-image": ["size", "quality", "output_format", "background"],
     "openai|gpt-image": ["size", "quality", "output_format"],
+    "google|gemini-image": ["aspect_ratio", "resolution", "image_urls"],
   };
   const images = catalog.listCatalog({ kind: "image" });
   assert.strictEqual(images.length, Object.keys(expected).length);
@@ -195,7 +196,7 @@ test("reference helpers: supports, limits and the reference-model list", () => {
   const withRefs = catalog.listImageModelsWithReferences();
   assert.deepStrictEqual(
     withRefs.map((e) => e.provider + "|" + e.family).sort(),
-    ["cometapi|nano-banana-3", "reapi|gpt-image", "reapi|midjourney", "reapi|nano-banana-2.1", "reapi|nano-banana-3"],
+    ["cometapi|nano-banana-3", "google|gemini-image", "reapi|gpt-image", "reapi|midjourney", "reapi|nano-banana-2.1", "reapi|nano-banana-3"],
   );
   assert.ok(withRefs.every((e) => e.kind === "image" && e.references.imageUrls));
   assert.strictEqual(catalog.listImageModelsWithReferences("cometapi").length, 1);
@@ -356,16 +357,15 @@ test("catalog and preset results are copies: mutating them changes nothing upstr
   assert.strictEqual(byId(presets.presetsFor("reapi", "gpt-image-2.4"), "wallpaper").options.size, "2048x1152");
 });
 
-test("cost: no per-generation price is known anywhere, so estimates stay unknown", () => {
-  const cases = [
+test("cost: audited Suno rates are known, everything else stays unknown", () => {
+  const unknownCases = [
     ["reapi", "image", "gpt-image-2.4"],
     ["reapi", "image", "nano-banana-3-official"],
     ["cometapi", "image", "seedream-5-0-pro-260628"],
     ["openai", "image", "gpt-image-2"],
     ["reapi", "video", "veo3.1-fast-official"],
-    ["reapi", "music", "suno-music"],
   ];
-  for (const c of cases) {
+  for (const c of unknownCases) {
     const cost = catalog.estimateCost(c[0], c[1], c[2]);
     assert.strictEqual(cost.known, false, c.join(" "));
     assert.strictEqual(cost.amountUsd, null, c.join(" "));
@@ -373,6 +373,14 @@ test("cost: no per-generation price is known anywhere, so estimates stay unknown
     assert.strictEqual(cost.reason, "no-deterministic-price");
     assert.strictEqual(cost.model, c[2]);
   }
+  const sunoMusic = catalog.estimateCost("reapi", "music", "suno-music");
+  assert.strictEqual(sunoMusic.known, true);
+  assert.strictEqual(sunoMusic.amountUsd, 0.06);
+  assert.strictEqual(sunoMusic.currency, "USD");
+  const sunoSounds = catalog.estimateCost("reapi", "music", "suno-sounds");
+  assert.strictEqual(sunoSounds.known, true);
+  assert.strictEqual(sunoSounds.amountUsd, 0.0125);
+  assert.strictEqual(sunoSounds.currency, "USD");
   assert.strictEqual(catalog.estimateCost({ provider: "reapi", kind: "image", model: "reapi-gpt-image-2.4" }).model, "gpt-image-2.4");
 });
 

@@ -17,6 +17,7 @@ const PATHS = {
   reapi: "/balance",
   cometapi: "/api/usage/token/",
   openai: "/models",
+  google: "/models",
 };
 
 function checkUrl(provider) {
@@ -30,10 +31,14 @@ function noteFor(provider, result) {
   if (result.ok) {
     return `accepted: the ${provider} endpoint answered HTTP ${result.status}`;
   }
-  if (result.status === 401 || result.status === 403 || result.status === 404) {
-    return `refused: the provider answered HTTP ${result.status}; the key is missing, wrong or not allowed`;
+  const detail =
+    result.json && result.json.error && typeof result.json.error.message === "string"
+      ? ": " + result.json.error.message.slice(0, 160)
+      : "";
+  if (result.status === 400 || result.status === 401 || result.status === 403 || result.status === 404) {
+    return `refused: the provider answered HTTP ${result.status}${detail || "; the key is missing, wrong or not allowed"}`;
   }
-  return `unexpected answer: HTTP ${result.status}`;
+  return `unexpected answer: HTTP ${result.status}${detail}`;
 }
 
 // options: { timeoutMs, http } — the timeout exists for tests; the tool uses the 15 s default, and http is
@@ -46,11 +51,15 @@ async function checkKey(provider, key, options) {
     throw new Error("a stored, non-empty key is required");
   }
   const opts = options && typeof options === "object" ? options : {};
+  const authHeaders =
+    provider === "google"
+      ? { "x-goog-api-key": key, Accept: "application/json" }
+      : { Authorization: "Bearer " + key, Accept: "application/json" };
   const result = await http.request(
     {
       method: "GET",
       url: checkUrl(provider),
-      headers: { Authorization: "Bearer " + key, Accept: "application/json" },
+      headers: authHeaders,
       secret: key,
       timeoutMs: opts.timeoutMs,
     },

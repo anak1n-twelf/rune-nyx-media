@@ -8,9 +8,13 @@
 // A value the provider reference does not settle is marked unverified:true here, as the builder
 // comments mark it UNVERIFIED. Nothing is guessed.
 //
-// Cost: providers.js publishes no per-generation price, so estimateCost() before a job exists is
-// always { known:false }. The only deterministic conversion in the plugin is the finished-job one
-// lib/panel.js already uses: reAPI reports usage.credits and 1 credit = USD 0.001 (reportedCost()).
+// Cost: verified per-request prices from the nyx-studio-rs PROVIDER-AUDIT (reAPI Suno V6 $0.06,
+// Suno Sounds $0.0125). Everything else stays { known:false } rather than inventing a tariff.
+// Finished-job conversion: reAPI reports usage.credits and 1 credit = USD 0.001 (reportedCost()).
+const VERIFIED_PER_REQUEST_USD = {
+  "reapi:suno-music": 0.06,
+  "reapi:suno-sounds": 0.0125,
+};
 //
 // Editing: no builder has a separate edit endpoint. Here editing means kind image and image_urls
 // accepted on the same generations endpoint. maskUrl says whether mask_url is also accepted;
@@ -157,7 +161,7 @@ const DEFS = [
   {
     provider: "reapi", kind: "image", family: "gpt-image",
     pattern: "gpt-image-<version>[-suffix] (reAPI regex)",
-    examples: ["gpt-image-2.4", "gpt-image-2.6-flare", "gpt-image-2.6-fast"],
+    examples: ["gpt-image-2.4", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "gpt-image-2.6-fast"],
     openEnded: true, required: [],
     controls: {
       size: ctlString("1536x1024", { pattern: "auto|WIDTHxHEIGHT" }),
@@ -213,7 +217,7 @@ const DEFS = [
   },
   {
     provider: "cometapi", kind: "image", family: "gpt-image-2.6",
-    pattern: "gpt-image-2.6*", examples: ["gpt-image-2.6-fast"], openEnded: true, required: [],
+    pattern: "gpt-image-2.6*", examples: ["gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "gpt-image-2.6-fast"], openEnded: true, required: [],
     fixedAspectRatio: "1:1",
     controls: {
       quality: ctlEnum(["auto", "low", "medium", "high"], "medium"),
@@ -238,7 +242,7 @@ const DEFS = [
   {
     provider: "openai", kind: "image", family: "gpt-image",
     pattern: "default OpenAI image branch (any model id except gpt-image-1)",
-    examples: ["gpt-image-2"], openEnded: true, required: [],
+    examples: ["gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "gpt-image-2.6-fast", "gpt-image-2"], openEnded: true, required: [],
     controls: {
       size: ctlEnum(GPT_IMAGE_SIZES, "1024x1024"),
       quality: ctlEnum(["auto", "low", "medium", "high"], "medium"),
@@ -249,6 +253,24 @@ const DEFS = [
       "response_format is never sent: GPT Image models return b64_json",
       "there is no background control on this builder",
     ],
+  },
+  // ---- Google Gemini image (Nano Banana) ----
+  {
+    provider: "google", kind: "image", family: "gemini-image",
+    pattern: "gemini-*",
+    examples: [
+      "gemini-nano-banana-3",
+      "gemini-3.1-flash-lite-image",
+      "gemini-3-pro-image-preview",
+      "gemini-2.5-flash-image",
+    ],
+    openEnded: true, required: [],
+    controls: {
+      aspect_ratio: ctlEnum(["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9", "1:4", "4:1", "1:8", "8:1"], "16:9"),
+      resolution: ctlEnum(["512", "1K", "2K", "4K", "8K"], "2K"),
+      image_urls: ctlUrlList(6),
+    },
+    notes: ["direct Google Gemini API (generateContent); answers inline in the POST (b64 inlineData), no poll; image_urls accepts HTTPS URLs or local PNG/JPG/WebP paths"],
   },
   // ---- reAPI video ----
   {
@@ -442,6 +464,20 @@ const DEFS = [
     },
     notes: ["for veo, size is the aspect ratio, not pixels; sent as multipart form fields, not JSON"],
   },
+  // ---- Google Gemini video (Gemini Omni 1.2 Flash — replaced retired Veo 3.1 previews) ----
+  {
+    provider: "google", kind: "video", family: "gemini-omni",
+    pattern: "gemini-omni-*",
+    examples: ["gemini-omni-1.2-flash"],
+    openEnded: true, required: [],
+    controls: {
+      aspect_ratio: ctlEnum(["16:9", "9:16"], "16:9"),
+      duration: ctlInt(3, 15, 5),
+      resolution: ctlEnum(["360p", "720p", "1080p", "4k"], "720p"),
+      image_urls: ctlUrlList(6),
+    },
+    notes: ["direct Google Gemini Interactions API (/v1beta/interactions); 3-15s with native audio (~$0.07/s 720p, ~$0.023/s 360p); image_urls accepts HTTPS URLs or local PNG/JPG/WebP paths for image-to-video"],
+  },
   // ---- reAPI music (Suno) ----
   {
     provider: "reapi", kind: "music", family: "suno-music",
@@ -563,6 +599,15 @@ function branchFor(provider, kind, rawModel) {
       if (/^seedance-2[.-]6$/.test(model)) return { def: defOf("seedance-2.6", provider, kind), wireModel: "seedance-2.6" };
       if (/^seedance/i.test(model)) return { def: defOf("seedance", provider, kind), wireModel: model };
       return null;
+    }
+    return null;
+  }
+  if (provider === "google") {
+    if (kind === "image" && /^gemini-[a-z0-9.-]+$/i.test(model)) {
+      return { def: defOf("gemini-image", provider, kind), wireModel: model };
+    }
+    if (kind === "video" && /^gemini-omni-[a-z0-9.-]+$/i.test(model)) {
+      return { def: defOf("gemini-omni", provider, kind), wireModel: model };
     }
     return null;
   }
@@ -693,11 +738,26 @@ function listImageModelsWithReferences(first, second) {
   return listCatalog(query).filter((entry) => entry.references.imageUrls);
 }
 
-// Pre-generation estimate. providers.js publishes no per-generation price for any provider, model
-// or options, so this never invents one: it answers { known:false } with the reason.
+// Pre-generation estimate. Returns verified per-request USD rates where audited (Suno V6 / Sounds);
+// every other provider/model stays { known:false } with the reason rather than inventing a price.
 function estimateCost(first, second, third) {
   const target = targetOf(first, second, third);
   const model = normalizeModel(target.provider, target.model);
+  const key = target.provider && model ? target.provider + ":" + model : "";
+  const verified = Object.prototype.hasOwnProperty.call(VERIFIED_PER_REQUEST_USD, key)
+    ? VERIFIED_PER_REQUEST_USD[key]
+    : null;
+  if (typeof verified === "number") {
+    return {
+      known: true,
+      provider: target.provider === undefined ? null : target.provider,
+      kind: target.kind === undefined ? null : target.kind,
+      model: model === "" ? null : model,
+      amountUsd: verified,
+      currency: "USD",
+      reason: "verified-per-request",
+    };
+  }
   return {
     known: false,
     provider: target.provider === undefined ? null : target.provider,

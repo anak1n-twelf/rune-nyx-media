@@ -43,6 +43,7 @@ const plugin = require("@opencode/plugin");
 const providers = require("./lib/providers");
 const check = require("./lib/check");
 const generate = require("./lib/generate");
+const codexMod = require("./lib/codex");
 const download = require("./lib/download");
 const balance = require("./lib/balance");
 const settingsPage = require("./lib/settings");
@@ -52,6 +53,8 @@ const panel = require("./lib/panel");
 const previews = require("./lib/previews");
 const catalog = require("./lib/catalog");
 const presets = require("./lib/presets");
+const studioMod = require("./lib/studio");
+const defaultsMod = require("./lib/defaults");
 const ui = require("@opencode/ui");
 
 // The tool-call budget the host allows is 30 to 45 s (measured); everything in one call stays under this.
@@ -115,7 +118,7 @@ function secretName(provider) {
 const PROVIDER_SCHEMA = {
   type: "string",
   enum: PROVIDER_LIST,
-  description: "reapi, cometapi or openai.",
+  description: "reapi, cometapi, openai or google.",
 };
 
 module.exports = plugin.defineWindow((ctx) => {
@@ -677,7 +680,7 @@ module.exports = plugin.defineWindow((ctx) => {
       try {
         while (
           !disposed &&
-          watcher.watchingCount() > 0 &&
+          (typeof watcher.runningCount === "function" ? watcher.runningCount() : watcher.watchingCount()) > 0 &&
           (panelVisible() || Date.now() - lastCodeRender < 2000)
         ) {
           await taskApi.wait(0.1);
@@ -863,10 +866,190 @@ module.exports = plugin.defineWindow((ctx) => {
     return null;
   }
 
+  // Writes a base64-encoded image returned inline by a synchronous provider (Google Gemini, OpenAI, CometAPI)
+  // via Process.RunAsync stdin so multi-megabyte 4K/8K images never hit Windows env/cmdline size limits.
+  async function writeBase64File(fullPath, b64) {
+    if (!processService || typeof processService.RunAsync !== "function") {
+      throw new Error("the host has no Process service, so inline images cannot be saved to disk");
+    }
+    if (typeof fullPath !== "string" || fullPath.trim() === "" || /[\r\n]/.test(fullPath)) {
+      throw new Error("invalid output file path");
+    }
+    const safePath = fullPath.replace(/'/g, "''");
+    const ps =
+      "$f = '" + safePath + "'; " +
+      "$raw = [Console]::In.ReadToEnd().Trim(); " +
+      "$b = [Convert]::FromBase64String($raw); " +
+      "[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($f)) | Out-Null; " +
+      "[IO.File]::WriteAllBytes($f, $b)";
+    const res = await processService.RunAsync({
+      program: "powershell.exe",
+      args: ["-NoProfile", "-NonInteractive", "-Command", ps],
+      stdin: String(b64 || ""),
+      timeout: 30,
+    });
+    if (!res || !(res.ok === true || res.code === 0)) {
+      const detail = String((res && (res.stderr || res.error)) || "").trim().slice(0, 240);
+      throw new Error("could not write image file" + (detail ? ": " + detail : ""));
+    }
+    return fullPath;
+  }
+
+  // OpenAI auth mode: "api" (api.openai.com key in OS keyring) or "codex" (local Codex CLI with ChatGPT sub).
+  let openaiModeValue = null;
+  let openaiModeMemory = "api";
+  try {
+    openaiModeValue = storeService ? storeService.Value("openaiMode", "api") : null;
+  } catch (err) {
+    openaiModeValue = null;
+  }
+  const openaiModeStore = {
+    get() {
+      const v = openaiModeValue ? openaiModeValue.Get() : openaiModeMemory;
+      return v === "codex" ? "codex" : "api";
+    },
+    set(next) {
+      const v = next === "codex" ? "codex" : "api";
+      if (openaiModeValue) {
+        openaiModeValue.Set(v);
+      } else {
+        openaiModeMemory = v;
+      }
+      if (changedSignal) changedSignal.Fire();
+    },
+  };
+  function isOpenAiCodex() {
+    return openaiModeStore.get() === "codex";
+  }
+
+  function mimeTypeForImagePath(filePath) {
+    const lower = String(filePath || "").toLowerCase();
+    if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+    if (lower.endsWith(".webp")) return "image/webp";
+    if (lower.endsWith(".gif")) return "image/gif";
+    return "image/png";
+  }
+
+  // Reads a local PNG/JPEG/WebP/GIF file into base64 for Google Gemini inline image-to-video / editing.
+  async function readLocalImageBase64(filePath) {
+    if (!processService || typeof processService.RunAsync !== "function") {
+      throw new Error("the host has no Process service, so local reference images cannot be read");
+    }
+    if (!providers.isLocalImagePath(filePath)) {
+      throw new Error("invalid local image path: " + String(filePath));
+    }
+    const safePath = filePath.trim().replace(/'/g, "''");
+    const ps =
+      "$f = '" + safePath + "'; " +
+      "if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { Write-Error 'file not found'; exit 2 }; " +
+      "$fi = Get-Item -LiteralPath $f; " +
+      "if ($fi.Length -gt 20971520) { Write-Error 'image exceeds 20 MB limit'; exit 3 }; " +
+      "[Convert]::ToBase64String([IO.File]::ReadAllBytes($f))";
+    const res = await processService.RunAsync({
+      program: "powershell.exe",
+      args: ["-NoProfile", "-NonInteractive", "-Command", ps],
+      timeout: 20,
+    });
+    if (!res || !(res.ok === true || res.code === 0) || typeof res.stdout !== "string" || res.stdout.trim() === "") {
+      const detail = String((res && (res.stderr || res.error)) || "").trim().slice(0, 200);
+      throw new Error("could not read local image " + filePath + (detail ? ": " + detail : ""));
+    }
+    return {
+      mime_type: mimeTypeForImagePath(filePath),
+      data: res.stdout.replace(/\s+/g, ""),
+    };
+  }
+
+  // Expands local image paths in options.image_urls into { mime_type, data } for Google Gemini requests
+  // without mutating the caller's options object (so drafts and retryRequest keep only the lightweight path).
+  async function resolveGoogleLocalImages(provider, options) {
+    if (provider !== "google" || !options || typeof options !== "object" || !Array.isArray(options.image_urls)) {
+      return options;
+    }
+    const hasLocal = options.image_urls.some((item) => providers.isLocalImagePath(item));
+    if (!hasLocal) {
+      return options;
+    }
+    const resolved = [];
+    for (const item of options.image_urls) {
+      if (providers.isLocalImagePath(item)) {
+        resolved.push(await readLocalImageBase64(item));
+      } else {
+        resolved.push(item);
+      }
+    }
+    return Object.assign({}, options, { image_urls: resolved });
+  }
+
+  // Runs a synchronous model (poll === null: Google Gemini, OpenAI, CometAPI gpt-image / gemini-nano-banana-3),
+  // saves its inline base64 images or artifact URLs to the download folder, and returns a completed payload
+  // suitable for watcher.approve() or watcher.recordCompleted().
+  async function executeSyncGeneration(req, key) {
+    if (req.provider === "openai" && isOpenAiCodex()) {
+      return codexMod.generateImage(req, downloads.folder(), processService);
+    }
+    const sendOptions = await resolveGoogleLocalImages(req.provider, req.options);
+    const out = await generate.runSyncJob(
+      {
+        provider: req.provider,
+        kind: req.kind,
+        model: req.model,
+        prompt: req.prompt,
+        options: sendOptions,
+        confirmSpend: true,
+      },
+      key,
+      { http: hostHttp, timeoutMs: 90000 },
+    );
+    const savedFiles = [];
+    let downloadError = "";
+    const folder = downloads.folder();
+    if (out.artifacts && out.artifacts.length > 0) {
+      try {
+        const dl = await saveArtifacts(out.artifacts, out.jobId, 45000);
+        if (dl && Array.isArray(dl.files)) {
+          for (const f of dl.files) savedFiles.push(f);
+        }
+        if (dl && typeof dl.downloadError === "string" && dl.downloadError !== "") {
+          downloadError = dl.downloadError;
+        }
+      } catch (err) {
+        downloadError = err && err.message ? err.message : String(err);
+      }
+    }
+    if (out.b64Images && out.b64Images.length > 0) {
+      if (!folder) {
+        downloadError = downloadError || "download folder is not set; configure it in Settings › Nyx Media";
+      } else {
+        for (let i = 0; i < out.b64Images.length; i += 1) {
+          const fileName = out.jobId + (out.b64Images.length > 1 ? "-" + (i + 1) : "") + "." + (out.ext || "png");
+          const fullPath = folder.replace(/[\\/]+$/, "") + "\\" + fileName;
+          try {
+            await writeBase64File(fullPath, out.b64Images[i]);
+            savedFiles.push(fullPath);
+          } catch (err) {
+            downloadError = downloadError || (err && err.message ? err.message : String(err));
+          }
+        }
+      }
+    }
+    return {
+      provider: out.provider,
+      model: out.model,
+      jobId: out.jobId,
+      completed: true,
+      files: savedFiles,
+      folder: folder || undefined,
+      artifacts: Array.isArray(out.artifacts) ? out.artifacts : [],
+      downloadError: downloadError || undefined,
+    };
+  }
+
   // The approval card's buttons (lib/panel.js), fire-and-forget: Generate launches one background task that
   // approves the draft through the watcher; the send reads the key at that moment and spends with the same
-  // createJob the tool path uses. The store changes fire changedSignal through watcher.onChange, so the card
-  // redraws from approval to sending to the live job on its own. Without taskApi (or a watcher) nothing happens.
+  // createJob (or executeSyncGeneration for poll===null models) the tool path uses. The store changes fire
+  // changedSignal through watcher.onChange, so the card redraws from approval to sending to the live/completed
+  // job on its own. Without taskApi (or a watcher) nothing happens.
   function approveDraft(job) {
     if (!taskApi || !watcher || typeof watcher.approve !== "function" || !job || typeof job !== "object") {
       return;
@@ -877,18 +1060,39 @@ module.exports = plugin.defineWindow((ctx) => {
     taskApi.spawn(async () => {
       try {
         await watcher.approve(job.provider, job.jobId, async (request) => {
-          const value = await secrets().GetAsync(secretName(job.provider));
-          if (typeof value !== "string" || value.length === 0) {
+          const useCodex = job.provider === "openai" && isOpenAiCodex();
+          const value = useCodex ? "" : await secrets().GetAsync(secretName(job.provider));
+          if (!useCodex && (typeof value !== "string" || value.length === 0)) {
             throw new Error(`no ${job.provider} key is stored; add it in Settings › Nyx Media first`);
           }
           const wanted = request && typeof request === "object" ? request : {};
+          const built = providers.buildRequest({
+            provider: job.provider,
+            kind: wanted.kind,
+            model: wanted.model,
+            prompt: wanted.prompt,
+            options: wanted.options,
+          });
+          if (!built.poll) {
+            return executeSyncGeneration(
+              {
+                provider: job.provider,
+                kind: wanted.kind,
+                model: wanted.model,
+                prompt: wanted.prompt,
+                options: wanted.options,
+              },
+              value,
+            );
+          }
+          const sendOptions = await resolveGoogleLocalImages(job.provider, wanted.options);
           return generate.createJob(
             {
               provider: job.provider,
               kind: wanted.kind,
               model: wanted.model,
               prompt: wanted.prompt,
-              options: wanted.options,
+              options: sendOptions,
               confirmSpend: true,
             },
             value,
@@ -1174,9 +1378,14 @@ module.exports = plugin.defineWindow((ctx) => {
             continue;
           }
           seen.add(url);
+          const shortPrompt = prompt.replace(/\s+/g, " ").trim().slice(0, 48);
+          const filePart = url.split(/[?#]/)[0].split("/").pop() || "";
+          const readable = shortPrompt !== ""
+            ? (model !== "" ? "[" + model + "] " : "") + shortPrompt + (prompt.trim().length > 48 ? "…" : "")
+            : (model !== "" ? "[" + model + "] " : "") + (filePart || url);
           const item = {
             id: String(job.provider || "nyx") + ":" + String(job.jobId || "") + ":" + url,
-            label: url,
+            label: readable,
             text: url,
           };
           if (model !== "") {
@@ -1252,31 +1461,24 @@ module.exports = plugin.defineWindow((ctx) => {
     if (presetId !== "") {
       options = presets.applyPreset(presetId, provider, wanted.model, options, wanted.prompt);
     }
-    const request = providers.buildRequest({
+    providers.buildRequest({
       provider: provider,
       kind: wanted.kind,
       model: wanted.model,
       prompt: wanted.prompt,
       options: options,
     });
-    if (!request.poll) {
-      throw new Error(
-        say(
-          "edit.unsupportedModel",
-          {},
-          "This model cannot be drafted here (it answers in the POST response, with no job to watch). Nothing was sent.",
-        ),
-      );
-    }
-    const value = await secrets().GetAsync(secretName(provider));
-    if (typeof value !== "string" || value.length === 0) {
-      throw new Error(
-        say(
-          "edit.noKey",
-          { provider: provider },
-          "No " + provider + " key is stored; add it in Settings › Nyx Media first. Nothing was sent.",
-        ),
-      );
+    if (!(provider === "openai" && isOpenAiCodex())) {
+      const value = await secrets().GetAsync(secretName(provider));
+      if (typeof value !== "string" || value.length === 0) {
+        throw new Error(
+          say(
+            "edit.noKey",
+            { provider: provider },
+            "No " + provider + " key is stored; add it in Settings › Nyx Media first. Nothing was sent.",
+          ),
+        );
+      }
     }
     return watcher.draft({
       provider: provider,
@@ -1306,6 +1508,40 @@ module.exports = plugin.defineWindow((ctx) => {
       .catch((err) => {
         toastErr(say("panel.title", {}, "Nyx Media"), err && err.message ? err.message : String(err));
       });
+  }
+
+  function varyJob(job) {
+    if (!job || typeof job !== "object") {
+      return;
+    }
+    if (panel.isSelectableImage(job)) {
+      openEdit([job]);
+      return;
+    }
+    const snap = watch.snapshotOf(job);
+    if (!snap) {
+      toastErr(say("panel.title", {}, "Nyx Media"), say("panel.vary.unavailable", {}, "This job cannot be varied."));
+      return;
+    }
+    const nextOptions = snap.options && typeof snap.options === "object" ? Object.assign({}, snap.options) : {};
+    const entry = catalog.catalogEntry({ provider: job.provider, kind: snap.kind, model: snap.model });
+    if (entry && entry.controls && entry.controls.seed) {
+      nextOptions.seed = Math.floor(Math.random() * 4294967295);
+    }
+    draftInBackground(
+      {
+        provider: job.provider,
+        kind: snap.kind,
+        model: snap.model,
+        prompt: snap.prompt,
+        options: nextOptions,
+        preset: snap.kind === "image" ? currentPanelPreset() : "",
+        sessionId:
+          typeof job.sessionId === "string" && job.sessionId !== "" ? job.sessionId : currentSessionId() || undefined,
+        retryOf: typeof job.jobId === "string" ? job.jobId : undefined,
+      },
+      "panel.vary.created",
+    );
   }
 
   function repeatJob(job) {
@@ -1733,6 +1969,233 @@ module.exports = plugin.defineWindow((ctx) => {
     return ui.col({ key: "nyx-edit", gap: 10, pad: 16, w: "full" }, children);
   }
 
+  // -----------------------------------------------------------------------------------------------------------
+  // Studio Composer dialog: contract-driven controls, multimodal references and Midjourney SREF library.
+  const STUDIO_DIALOG_ID = "studio";
+  let defaultsValue = null;
+  let defaultsMemory = "{}";
+  try {
+    defaultsValue = storeService ? storeService.Value("defaults", "{}") : null;
+  } catch (err) {
+    defaultsValue = null;
+  }
+  const defaultsStore = {
+    get() {
+      return defaultsValue ? defaultsValue.Get() : defaultsMemory;
+    },
+    set(raw) {
+      const text = typeof raw === "string" ? raw : JSON.stringify(raw || {});
+      if (defaultsValue) {
+        defaultsValue.Set(text);
+      } else {
+        defaultsMemory = text;
+      }
+      if (changedSignal) changedSignal.Fire();
+    },
+  };
+
+  let styleRefsValue = null;
+  let styleRefsMemory = "[]";
+  try {
+    styleRefsValue = storeService ? storeService.Value("styleRefs", "[]") : null;
+  } catch (err) {
+    styleRefsValue = null;
+  }
+  const styleRefsStore = {
+    get() {
+      return styleRefsValue ? styleRefsValue.Get() : styleRefsMemory;
+    },
+    set(raw) {
+      const text = typeof raw === "string" ? raw : JSON.stringify(raw || []);
+      if (styleRefsValue) {
+        styleRefsValue.Set(text);
+      } else {
+        styleRefsMemory = text;
+      }
+    },
+  };
+  const studioView = studioMod.create({
+    ui: ui,
+    t: (key, args, fallback) => say(key, args, fallback),
+    createEditor: (text) => ctx.CreateEditor(text),
+    refresh: () => {
+      if (changedSignal) changedSignal.Fire();
+    },
+    close: () => {
+      try {
+        const dialog = serviceOrNull("Dialog");
+        if (dialog && typeof dialog.Close === "function") dialog.Close(STUDIO_DIALOG_ID);
+      } catch (err) {
+        // Best effort.
+      }
+    },
+    galleryItems: () => {
+      if (!watcher || typeof watcher.list !== "function") return [];
+      const out = [];
+      const seen = new Set();
+      for (const job of watcher.list().slice().reverse()) {
+        if (!job || job.state !== "completed") continue;
+        const shortPrompt = String(job.prompt || "").replace(/\s+/g, " ").trim().slice(0, 36);
+        const urls = (Array.isArray(job.artifacts) ? job.artifacts : []).filter((u) => panel.isPublicHttpsUrl(u));
+        for (const u of urls) {
+          if (seen.has(u)) continue;
+          seen.add(u);
+          out.push({
+            url: u,
+            label: (job.model ? "[" + job.model + "] " : "") + (shortPrompt || u.split("/").pop() || u),
+          });
+          if (out.length >= 24) return out;
+        }
+        const files = (Array.isArray(job.files) ? job.files : []).filter((f) => providers.isLocalImagePath(f));
+        for (const f of files) {
+          if (seen.has(f)) continue;
+          seen.add(f);
+          const base = String(f).split(/[\\/]/).pop() || f;
+          out.push({
+            url: f,
+            label: "[local] " + (shortPrompt || base),
+          });
+          if (out.length >= 24) return out;
+        }
+      }
+      return out;
+    },
+    styleRefsStore: styleRefsStore,
+    defaultsStore: defaultsStore,
+    createDraft: (req) => {
+      draftInBackground(
+        {
+          provider: req.provider,
+          kind: req.kind,
+          model: req.model,
+          prompt: req.prompt,
+          options: req.options,
+          preset: req.preset || "",
+          sessionId: currentSessionId() || undefined,
+        },
+        "studio.created",
+      );
+      return true;
+    },
+    generateNow: (req) => {
+      const task = taskApi();
+      const run = async () => {
+        try {
+          const provider = providerOf(req.provider);
+          const useCodex = provider === "openai" && isOpenAiCodex();
+          const key = useCodex ? "" : await secrets().GetAsync(secretName(provider));
+          if (!useCodex && (typeof key !== "string" || key.length === 0)) {
+            toastErr(
+              say("studio.title", {}, "Nyx Media Studio"),
+              say("edit.noKey", { provider: providerLabel(provider) }, "No " + providerLabel(provider) + " key is stored; add it in Settings › Nyx Media first."),
+            );
+            return;
+          }
+          showPanel(true);
+          if (req.hasPoll === false) {
+            const pending = watcher && typeof watcher.beginRunning === "function"
+              ? watcher.beginRunning({
+                  provider: provider,
+                  kind: req.kind,
+                  model: req.model,
+                  prompt: req.prompt,
+                  options: req.options,
+                  sessionId: currentSessionId() || undefined,
+                })
+              : null;
+            if (pending) {
+              ensureTicker();
+            }
+            let out;
+            try {
+              out = await executeSyncGeneration(
+                {
+                  provider: provider,
+                  kind: req.kind,
+                  model: req.model,
+                  prompt: req.prompt,
+                  options: req.options,
+                },
+                key,
+              );
+            } catch (err) {
+              if (pending) {
+                watcher.failRunning(pending.provider, pending.jobId, err && err.message ? err.message : String(err));
+              }
+              throw err;
+            }
+            if (watcher && typeof watcher.recordCompleted === "function") {
+              (pending ? (a) => watcher.finishRunning(pending.provider, pending.jobId, a) : (a) => watcher.recordCompleted(a))({
+                provider: out.provider,
+                jobId: out.jobId,
+                kind: req.kind,
+                model: out.model,
+                prompt: req.prompt,
+                options: req.options,
+                files: out.files,
+                folder: out.folder,
+                artifacts: out.artifacts,
+                downloadError: out.downloadError,
+                sessionId: currentSessionId() || undefined,
+              });
+            } else {
+              toastOk(
+                say("watch.done", { model: out.model }, "Nyx Media: " + out.model + " is ready"),
+                out.files && out.files.length > 0
+                  ? say("watch.files", { count: out.files.length, folder: out.folder || "" }, out.files.length + " file(s) saved in " + (out.folder || ""))
+                  : out.downloadError || "",
+              );
+            }
+            refreshBalanceLater(provider);
+            return;
+          }
+          const sendOptions = await resolveGoogleLocalImages(provider, req.options);
+          const created = await generate.createJob(
+            {
+              provider: provider,
+              kind: req.kind,
+              model: req.model,
+              prompt: req.prompt,
+              options: sendOptions,
+              confirmSpend: true,
+            },
+            key,
+            { http: hostHttp, timeoutMs: CALL_BUDGET_MS },
+          );
+          withWatch(created, {
+            kind: req.kind,
+            prompt: req.prompt,
+            options: req.options,
+            preset: req.preset || "",
+            sessionId: currentSessionId() || undefined,
+          });
+        } catch (err) {
+          toastErr(say("studio.title", {}, "Nyx Media Studio"), err && err.message ? err.message : String(err));
+        }
+      };
+      if (task && typeof task.spawn === "function") {
+        task.spawn(run);
+      } else {
+        Promise.resolve().then(run);
+      }
+      return true;
+    },
+  });
+
+  function openStudio(opts) {
+    const dialog = serviceOrNull("Dialog");
+    if (!dialog || typeof dialog.Open !== "function" || typeof ctx.AddDialog !== "function") {
+      toastErr(say("studio.title", {}, "Nyx Media Studio"), say("studio.unavailable", {}, "Studio dialog is not available in this host."));
+      return;
+    }
+    studioView.open(opts || {});
+    try {
+      dialog.Open(STUDIO_DIALOG_ID);
+    } catch (err) {
+      toastErr(say("studio.title", {}, "Nyx Media Studio"), say("studio.unavailable", {}, "Studio dialog is not available in this host."));
+    }
+  }
+
   const panelView = panel.create({
     requestImage: requestImage,
     deleteFiles: deleteFiles,
@@ -1740,7 +2203,37 @@ module.exports = plugin.defineWindow((ctx) => {
     cancel: cancelDraft,
     useAsReference: useAsReference,
     edit: openEdit,
+    openStudio: openStudio,
+    workspaceRelative: (fullPath) => {
+      try {
+        const ws = serviceOrNull("Workspace");
+        const comp = serviceOrNull("Composer");
+        const dir = comp && typeof comp.Directory === "function" ? comp.Directory() : "";
+        if (ws && typeof ws.Relative === "function" && dir) {
+          return ws.Relative(fullPath, dir) || "";
+        }
+      } catch (err) {
+        // Not inside workspace.
+      }
+      return "";
+    },
+    playAudio: (path) => {
+      try {
+        const audio = serviceOrNull("Audio");
+        if (audio && typeof audio.PlayFileAsync === "function" && path) {
+          const task = taskApi();
+          const go = () => Promise.resolve(audio.PlayFileAsync(path)).catch(() => {});
+          if (task && typeof task.spawn === "function") task.spawn(go);
+          else go();
+          return true;
+        }
+      } catch (err) {
+        // Fall back to openFile.
+      }
+      return false;
+    },
     repeat: repeatJob,
+    vary: varyJob,
     retry: retryJob,
     recheck: recheckJob,
     stopWatching: (job) => {
@@ -1863,6 +2356,9 @@ module.exports = plugin.defineWindow((ctx) => {
     },
     call: async (args) => {
       const provider = providerOf(args.provider);
+      if (provider === "openai" && isOpenAiCodex()) {
+        return { provider: provider, configured: true, mode: "codex" };
+      }
       const value = await secrets().GetAsync(secretName(provider));
       return { provider: provider, configured: typeof value === "string" && value.length > 0 };
     },
@@ -1900,6 +2396,10 @@ module.exports = plugin.defineWindow((ctx) => {
     },
     call: async (args) => {
       const provider = providerOf(args.provider);
+      if (provider === "openai" && isOpenAiCodex()) {
+        const st = await codexMod.checkStatus(processService);
+        return { provider: provider, configured: st.ok, mode: "codex", status: st.ok ? 200 : 0, ok: st.ok, note: st.note };
+      }
       const value = await secrets().GetAsync(secretName(provider));
       if (typeof value !== "string" || value.length === 0) {
         return { provider: provider, configured: false };
@@ -1911,17 +2411,21 @@ module.exports = plugin.defineWindow((ctx) => {
   ctx.AddMcpTool({
     name: "nyx_media_generate",
     description:
-      "Create ONE billable media job at the provider and return at once, without waiting for it." +
+      "Create ONE billable media job at the provider. Always use this tool (never ad-hoc curl/python/shell scripts)" +
+      " for any supported image, video or music model so generations respect the user's approval guard, save into" +
+      " the Nyx Media download folder, and appear in the Nyx Media gallery." +
       " With 'Approve each generation' on (the default in Settings › Nyx Media), nothing is sent or charged yet:" +
       " this call validates the request, stores a draft and returns { provider, model, kind, draftId, status:" +
       " 'awaiting_approval', card, note }, and the user sends it by pressing Generate on the card; do not call" +
       " this tool again for the same request. With approval off (or no background watcher), confirmSpend must be" +
       " the boolean true: without it the call is refused before any request is sent, and there is no default;" +
-      " then it returns { provider, model, jobId, status, note } and the plugin watches the job. The body of the" +
-      " answer and the headers are never returned. The POST is never retried. provider is reapi or cometapi: a" +
-      " model that answers in the POST (openai, the CometAPI openai-image family) has no job to check and is" +
-      " refused. Check the job with nyx_media_pending in short calls. The approval card and the live job card are" +
-      " in the Nyx Media side panel; do not paste the returned card block in the chat.",
+      " then async jobs return { provider, model, jobId, status, note } and the plugin watches them, while" +
+      " synchronous models (google Gemini image models, openai, CometAPI gpt-image / gemini-nano-banana-3)" +
+      " complete in the POST, save their files and return { provider, model, jobId, status: 'completed', files }." +
+      " The body of the answer and the headers are never returned. The POST is never retried. provider is reapi," +
+      " cometapi, openai or google (omitting provider/model uses Settings › Nyx Media default models)." +
+      " Check async or approved jobs with nyx_media_pending in short calls. The approval card and the live job" +
+      " card are in the Nyx Media side panel; do not paste the returned card block in the chat.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1941,40 +2445,48 @@ module.exports = plugin.defineWindow((ctx) => {
             " guard, so a missing or non-true value sends nothing.",
         },
       },
-      required: ["provider", "kind", "model", "prompt"],
+      required: ["kind", "prompt"],
       additionalProperties: false,
     },
     call: async (args, context) => {
-      const provider = providerOf(args.provider);
+      const defs = defaultsMod.normalize(defaultsStore.get());
+      const resolvedGlobal = !args.provider ? defaultsMod.resolveGlobal(defs, args.kind) : null;
+      const rawProvider = args.provider || (resolvedGlobal ? resolvedGlobal.provider : "");
+      const provider = providerOf(rawProvider);
+      const model =
+        (typeof args.model === "string" && args.model.trim() !== "" ? args.model.trim() : "") ||
+        (!args.provider && resolvedGlobal && resolvedGlobal.provider === provider ? resolvedGlobal.model : "") ||
+        defaultsMod.resolveForProvider(defs, provider, args.kind);
       // The builder decides every model: an unknown provider, kind, model or option (or an empty prompt) throws
-      // here, before a draft exists or anything is sent. A model that answers in the POST has no job to check.
+      // here, before a draft exists or anything is sent.
       const request = providers.buildRequest({
         provider: provider,
         kind: args.kind,
-        model: args.model,
+        model: model,
         prompt: args.prompt,
         options: args.options,
       });
-      if (!request.poll) {
-        throw new Error(
-          `model ${request.model} answers in the POST with no job to check, so it is not in the generation path;` +
-            " nothing was sent",
-        );
-      }
-      const value = await secrets().GetAsync(secretName(provider));
-      if (typeof value !== "string" || value.length === 0) {
+      const useCodex = provider === "openai" && isOpenAiCodex();
+      const value = useCodex ? "" : await secrets().GetAsync(secretName(provider));
+      if (!useCodex && (typeof value !== "string" || value.length === 0)) {
         throw new Error(`no ${provider} key is stored; add it in Settings › Nyx Media first. Nothing was sent.`);
       }
+      const resolvedSessionId =
+        (context && typeof context.sessionId === "string" && context.sessionId.trim() !== ""
+          ? context.sessionId.trim()
+          : "") ||
+        currentSessionId() ||
+        undefined;
       // Approval on: store the draft and let the user spend from the card. Passing confirmSpend does not skip
       // the card; only the Generate button on it does, and it posts exactly once in the background.
       if (approvalOn() && watcher && typeof watcher.draft === "function") {
         const draft = watcher.draft({
           provider: provider,
           kind: args.kind,
-          model: args.model,
+          model: model,
           prompt: args.prompt,
           options: args.options,
-          sessionId: context && context.sessionId,
+          sessionId: resolvedSessionId,
         });
         showPanel(true);
         // In the app a toast; outside it (another window in front) a system notification, so the card is seen.
@@ -1993,7 +2505,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const card = panel.cardBlock(provider, draft.jobId);
         return {
           provider: provider,
-          model: args.model,
+          model: model,
           kind: args.kind,
           draftId: draft.jobId,
           status: "awaiting_approval",
@@ -2025,9 +2537,76 @@ module.exports = plugin.defineWindow((ctx) => {
             " Nothing was sent.",
         );
       }
-      const created = await generate.createJob(args, value, { http: hostHttp });
+      const resolvedArgs = {
+        provider: provider,
+        kind: args.kind,
+        model: model,
+        prompt: args.prompt,
+        options: args.options,
+        confirmSpend: true,
+      };
+      if (!request.poll) {
+        const pending = watcher && typeof watcher.beginRunning === "function"
+          ? watcher.beginRunning({
+              provider: provider,
+              kind: args.kind,
+              model: model,
+              prompt: args.prompt,
+              options: args.options,
+              sessionId: resolvedSessionId,
+            })
+          : null;
+        if (pending && typeof ensureTicker === "function") {
+          ensureTicker();
+        }
+        let out;
+        try {
+          out = await executeSyncGeneration(resolvedArgs, value);
+        } catch (err) {
+          if (pending) {
+            watcher.failRunning(pending.provider, pending.jobId, err && err.message ? err.message : String(err));
+          }
+          throw err;
+        }
+        const recordDone = pending ? (a) => watcher.finishRunning(pending.provider, pending.jobId, a) : watcher && typeof watcher.recordCompleted === "function" ? (a) => watcher.recordCompleted(a) : null;
+        if (recordDone) {
+          recordDone({
+            provider: out.provider,
+            jobId: out.jobId,
+            kind: args.kind,
+            model: out.model,
+            prompt: args.prompt,
+            options: args.options,
+            files: out.files,
+            folder: out.folder,
+            artifacts: out.artifacts,
+            downloadError: out.downloadError,
+            sessionId: resolvedSessionId,
+          });
+        }
+        refreshBalanceLater(provider);
+        return {
+          provider: out.provider,
+          model: out.model,
+          kind: args.kind,
+          jobId: out.jobId,
+          status: "completed",
+          files: out.files,
+          folder: out.folder,
+          artifacts: out.artifacts,
+          downloadError: out.downloadError,
+          note:
+            out.files && out.files.length > 0
+              ? "Generation completed and saved. Read its files so the chat shows the result."
+              : "Generation completed." + (out.downloadError ? " File save note: " + out.downloadError : ""),
+        };
+      }
+      const sendOptions = await resolveGoogleLocalImages(provider, resolvedArgs.options);
+      const created = await generate.createJob(Object.assign({}, resolvedArgs, { options: sendOptions }), value, {
+        http: hostHttp,
+      });
       adoptFromContext(created.provider, created.jobId, context);
-      return withWatch(created, args, context && context.sessionId);
+      return withWatch(created, resolvedArgs, resolvedSessionId);
     },
   });
 
@@ -2164,8 +2743,9 @@ module.exports = plugin.defineWindow((ctx) => {
         throw new Error("jobId must be a non-empty string");
       }
       adoptFromContext(provider, args.jobId.trim(), context);
-      const value = await secrets().GetAsync(secretName(provider));
-      if (typeof value !== "string" || value.length === 0) {
+      const useCodex = provider === "openai" && isOpenAiCodex();
+      const value = useCodex ? "" : await secrets().GetAsync(secretName(provider));
+      if (!useCodex && (typeof value !== "string" || value.length === 0)) {
         throw new Error(`no ${provider} key is stored; add it in Settings › Nyx Media first. Nothing was sent.`);
       }
       const out = await generate.jobStatus(args, value, { http: hostHttp });
@@ -2233,7 +2813,11 @@ module.exports = plugin.defineWindow((ctx) => {
       if (urls.length === 0) {
         throw new Error("no artifact URL to save");
       }
-      return saveArtifacts(urls, prefix, CALL_BUDGET_MS - (Date.now() - started));
+      const saved = await saveArtifacts(urls, prefix, CALL_BUDGET_MS - (Date.now() - started));
+      if (watcher && typeof watcher.importFiles === "function" && saved && Array.isArray(saved.files) && saved.files.length > 0) {
+        watcher.importFiles(saved.files.map((p) => ({ path: p, mtimeMs: Date.now() })));
+      }
+      return saved;
     },
   });
 
@@ -2277,6 +2861,60 @@ module.exports = plugin.defineWindow((ctx) => {
     },
   });
 
+  ctx.AddMcpTool({
+    name: "nyx_media_catalog",
+    description:
+      "List available Nyx Media models, supported controls, URL limits, shape presets and verified cost estimates." +
+      " Pure local lookup: sends no network request and requires no API key.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        provider: { type: "string", enum: providers.PROVIDERS, description: "Filter by provider: reapi, cometapi or openai." },
+        kind: { type: "string", enum: providers.KINDS, description: "Filter by kind: image, video or music." },
+        model: { type: "string", description: "Optional model id to inspect one entry in detail." },
+        editing: { type: "boolean", description: "When true, return only image models that accept reference images." },
+      },
+      additionalProperties: false,
+    },
+    call: (args) => {
+      const opts = args && typeof args === "object" ? args : {};
+      if (typeof opts.model === "string" && opts.model.trim() !== "") {
+        const entry = catalog.catalogEntry({
+          provider: opts.provider,
+          kind: opts.kind,
+          model: opts.model.trim(),
+        });
+        if (!entry) {
+          throw new Error("unknown model: " + opts.model);
+        }
+        return {
+          models: [entry],
+          presets: entry.kind === "image" ? presets.presetsFor(entry) : [],
+          estimate: catalog.estimateCost({ provider: entry.provider, kind: entry.kind, model: entry.model }),
+        };
+      }
+      const filter = {};
+      if (typeof opts.provider === "string") {
+        filter.provider = opts.provider;
+      }
+      if (typeof opts.kind === "string") {
+        filter.kind = opts.kind;
+      }
+      const models = opts.editing === true
+        ? catalog.listImageModelsWithReferences(filter)
+        : catalog.listCatalog(filter);
+      return {
+        models: models.map((entry) =>
+          Object.assign({}, entry, {
+            estimate: catalog.estimateCost({ provider: entry.provider, kind: entry.kind, model: entry.model }),
+          }),
+        ),
+        presets: presets.listPresets ? presets.listPresets() : presets.PRESETS,
+        defaults: defaultsMod.normalize(defaultsStore.get()),
+      };
+    },
+  });
+
   // -----------------------------------------------------------------------------------------------------------
   // Settings › Nyx Media (milestone 3): the same keys, pasted once in a secure field. The page is registered even
   // without the keyring, because it then says so in one line instead of showing key fields.
@@ -2288,6 +2926,9 @@ module.exports = plugin.defineWindow((ctx) => {
     secrets: secretsOrNull,
     secretName: secretName,
     checkValue: checkValue,
+    defaultsStore: defaultsStore,
+    openaiMode: openaiModeStore,
+    checkCodex: () => codexMod.checkStatus(processService),
     downloads: downloads,
     approval: { get: approvalMode, set: setApprovalMode },
     showComposerPill: { get: composerPillMode, set: setShowComposerPill },
@@ -2336,12 +2977,28 @@ module.exports = plugin.defineWindow((ctx) => {
         size: "medium",
         render: (view, props) => renderEditDialog(view, props),
       });
+      ctx.AddDialog({
+        id: STUDIO_DIALOG_ID,
+        title: say("studio.title", {}, "Nyx Media Studio"),
+        size: "tall",
+        render: (view) => {
+          if (changedSignal) changedSignal.Version();
+          return studioView.render(view);
+        },
+      });
     } catch (err) {
       // A host without dialogs keeps the gallery; Edit then only explains itself through the panel.
     }
   }
 
   if (typeof ctx.AddCommand === "function") {
+    ctx.AddCommand({
+      id: "open-studio",
+      title: say("studio.title", {}, "Nyx Media Studio") + ": " + say("studio.open", {}, "New generation"),
+      keywords: "nyx media studio create generate image video music sref crear generar",
+      section: "general",
+      run: () => openStudio({}),
+    });
     ctx.AddCommand({
       id: "open-panel",
       title: page.t("panel.open"),
@@ -2390,7 +3047,7 @@ module.exports = plugin.defineWindow((ctx) => {
             if (!composerPillOn()) {
               return null;
             }
-            return { icon: "window-analytics", label: page.t("panel.title"), title: page.t("panel.open") };
+            return { icon: "outline-photo", label: page.t("panel.title"), title: page.t("panel.open") };
           },
           run: () => openPanelWith({}),
         }) || null;
@@ -2418,6 +3075,14 @@ module.exports = plugin.defineWindow((ctx) => {
         icon: "outline-video",
         run: () => openPanelWith({ kind: "video", preset: "" }),
       });
+      ctx.AddMenuItem({
+        menu: "composer.add",
+        id: "nyx-composer-music",
+        order: 42,
+        title: page.t("composer.music"),
+        icon: "outline-audio",
+        run: () => openPanelWith({ kind: "music", preset: "" }),
+      });
     }
   } catch (err) {
     // A host without composer.add keeps the commands, pill and panel tab.
@@ -2444,7 +3109,7 @@ module.exports = plugin.defineWindow((ctx) => {
       if (!composerToolbarOn()) {
         return null;
       }
-      const count = watcher && typeof watcher.watchingCount === "function" ? watcher.watchingCount() : 0;
+      const count = watcher && typeof watcher.runningCount === "function" ? watcher.runningCount() : watcher && typeof watcher.watchingCount === "function" ? watcher.watchingCount() : 0;
       if (!(count > 0)) {
         return null;
       }
@@ -2461,7 +3126,7 @@ module.exports = plugin.defineWindow((ctx) => {
         if (compact) {
           return ui.iconButton({
             key: "nyx-composer-toolbar",
-            icon: "window-analytics",
+            icon: "outline-photo",
             label: label,
             help: label,
             variant: "ghost",
@@ -2485,7 +3150,7 @@ module.exports = plugin.defineWindow((ctx) => {
         children.push(
           ui.button({
             key: "nyx-composer-toolbar",
-            icon: "window-analytics",
+            icon: "outline-photo",
             text: label,
             help: label,
             variant: "ghost",

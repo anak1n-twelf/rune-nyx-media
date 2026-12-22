@@ -1,6 +1,6 @@
 # Nyx Media
 
-An OpenCode Rune plugin for the Nyx media providers: reAPI, CometAPI and OpenAI (images).
+An OpenCode Rune plugin for the Nyx media providers: reAPI, CometAPI, Google Gemini and OpenAI (images).
 It stores API keys, builds provider requests, checks a key with one free network call, enters the keys in
 **Settings › Nyx Media**, and can create a media job and check its status. Creating a job is the only part
 that spends money. By default nothing is spent until the user presses **Generate** on the job's approval card
@@ -8,7 +8,7 @@ that spends money. By default nothing is spent until the user presses **Generate
 returns, refusing the call unless it passes `confirmSpend: true`.
 
 **Platform:** Windows only (downloads use `curl.exe` and `nyx-fetch.exe`, deleting uses the Windows Recycle
-Bin), on the official OpenCode Rune app with JavaScript plugins (contract 1.22). Current version: **0.11.2**
+Bin), on the official OpenCode Rune app with JavaScript plugins (contract 1.22). Current version: **0.13.0**
 (see [CHANGELOG.md](CHANGELOG.md)).
 
 ## Installation
@@ -25,7 +25,7 @@ No npm install is needed.
 
 ## Entering the keys
 
-Settings › Nyx Media has one section per provider (reAPI, CometAPI, OpenAI), each with:
+Settings › Nyx Media has one section per provider (reAPI, CometAPI, Google Gemini, OpenAI), each with:
 
 - a **secure field**: paste the key once and press **Save** (or Enter). It is trimmed and validated
   and validated, written to the OS keyring as `nyx.<provider>.apiKey`, and the field is
@@ -56,7 +56,7 @@ the model provider. The chat tools read the same keyring entries.
 - `nyx_media_build_request(provider, kind, model, prompt, options)` — pure: returns
   `{ method, url, headers, body, poll }` with `Authorization: Bearer <redacted>`.
 - `nyx_media_check_key(provider)` — validates the stored key with **one free, read-only GET**
-  (`reapi` `/balance`, `cometapi` `/api/usage/token/`, `openai` `/models`). Returns
+  (`reapi` `/balance`, `cometapi` `/api/usage/token/`, `openai` and `google` `/models`). Returns
   `{ provider, configured, status, ok, note }`, or `{ provider, configured: false }` with no request when no key
   is stored. 15 s timeout, never retried, and the key is never returned.
 - `nyx_media_generate(provider, kind, model, prompt, options, confirmSpend?)` — with **Approve each generation**
@@ -84,8 +84,9 @@ Generation is two short calls, because the host cuts a tool call at 30 to 45 s:
    the job from there (see [Approval card](#approval-card-090)). With approval off,
    `nyx_media_generate(..., confirmSpend: true)` sends exactly one POST at once and returns immediately: the
    spend guard is the `confirmSpend` boolean, and missing, `false` or `"true"` sends nothing at all. Either
-   way a model the builder does not know is refused, as is any model that answers in the POST
-   (OpenAI, the CometAPI openai-image family), because there would be no job to check.
+   way a model the builder does not know is refused. A model that answers in the POST (OpenAI, Google Gemini
+   images, the CometAPI openai-image family) has no job to check: its files are saved as soon as it answers.
+   With OpenAI set to **Codex** in Settings, images come from your local Codex CLI and ChatGPT sign-in, with no API key.
    A reAPI model id is accepted with or without its catalog prefix: `reapi-gpt-image-2.6-flare` and
    `gpt-image-2.6-flare` both send the vendor name `gpt-image-2.6-flare` in `body.model`.
 2. `nyx_media_job_status(provider, jobId, model?)` sends exactly one GET to that job's poll URL and maps the
@@ -197,7 +198,7 @@ A generation job is no longer something the agent has to poll. `nyx_media_genera
 
 `lib/panel.js` adds a **Nyx Media** side panel (also in the + menu and the command palette) with one card per job, newest first. A new job opens it, behind the current tab when the side region is already open.
 
-- **While a job runs** the card is a skeleton the shape of the result (the `size` or `aspect_ratio` of the request): a soft block with a light sweeping across it, a progress bar, a shimmering line ("Creating your image…") and the elapsed time. A song shows two track rows with a moving waveform. With contract 1.22 the bar is `ui.progressBar`: it sweeps indeterminately, and with reduced motion on it shows a static estimate that never says 100 % before the provider does. The animation runs ten times a second only while a job runs and the panel is on screen.
+- **While a job runs** the card is a skeleton the shape of the result (the `size` or `aspect_ratio` of the request): a field of cells that lights up as the job advances, the percentage, a shimmering line ("Creating your image…") and the elapsed time. A song shows two track rows with a moving waveform. The percentage is the provider's own when it reports one (CometAPI video). Otherwise, as with Midjourney on reAPI, it is an estimate marked `~`, learned from the same model's finished runs, and it never says 100 % before the provider does. The animation runs ten times a second only while a job runs and the panel is on screen.
 - **When it finishes** the same card fills in: the saved image read from disk (`Images.LoadLocal`, so the filtered CDN does not matter; a press opens the app's image viewer), each MP3 as a track with Play and Show in folder, or the video with Play. Under it: the model, the prompt, the provider and the run time, and the cost (reAPI: credits × $0.001).
 - **A failed or stopped job** shows the reason in a tinted box.
 - Actions on hover: show in folder, copy the job id, remove the card (the files stay). The trash button in the header removes every finished card.

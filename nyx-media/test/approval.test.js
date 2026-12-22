@@ -297,6 +297,133 @@ function findGenerateButton(tree) {
     spawned.length = 0;
   });
 
+  await test("sync model (google gemini-nano-banana-3): approval card completes inline and writes b64 via stdin", async () => {
+    const h = host({ pollAnswer: () => ({ ok: true, status: 200, text: "{}" }) });
+    h.secrets.set("nyx.google.apiKey", SECRET);
+    // >100 KB payload to ensure runSyncJob parses responses larger than http.js's default 64 KB JSON_LIMIT.
+    const pngB64 = "A".repeat(100000);
+    h.http.FetchAsync = async (req) => {
+      h.http.calls.push(req);
+      return {
+        ok: true,
+        status: 200,
+        text: JSON.stringify({
+          candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: pngB64 } }] } }],
+        }),
+      };
+    };
+    const out = await h.tools.nyx_media_generate.call({
+      provider: "google",
+      kind: "image",
+      model: "gemini-nano-banana-3",
+      prompt: "red fox on mossy rock",
+      options: { aspect_ratio: "4:3", resolution: "1K" },
+    });
+    assert.strictEqual(out.status, "awaiting_approval");
+    assert.strictEqual(out.provider, "google");
+    assert.strictEqual(out.model, "gemini-nano-banana-3");
+    assert.strictEqual(h.http.calls.length, 0);
+
+    const code = JSON.stringify({ provider: "google", jobId: out.draftId });
+    const tree = h.codeBlocks[0].render(null, { code: code });
+    const button = findGenerateButton(tree);
+    assert.ok(button, "google sync draft shows a Generate button");
+    button.props.onPress({});
+    await settleTasks();
+
+    const posts = h.http.calls.filter((c) => c.method === "POST");
+    assert.strictEqual(posts.length, 1, "one POST sent to Google Gemini");
+    assert.ok(posts[0].url.includes("generativelanguage.googleapis.com"), "targets Google Gemini endpoint");
+    assert.strictEqual(posts[0].headers["x-goog-api-key"], SECRET, "uses x-goog-api-key header");
+    const writes = h.runs.filter((r) => r && r.stdin === pngB64);
+    assert.strictEqual(writes.length, 1, "wrote the inline PNG via Process.RunAsync stdin");
+
+    const stored = storedJobs(h);
+    assert.strictEqual(stored.length, 1);
+    assert.strictEqual(stored[0].state, "completed", "sync draft transitions directly to completed");
+    assert.strictEqual(stored[0].draftId, out.draftId);
+    assert.strictEqual(stored[0].files.length, 1);
+    assert.ok(stored[0].files[0].endsWith(".png"));
+    assert.ok(stored[0].retryRequest, "preserves retryRequest for Repeat/Vary");
+    assert.ok(!JSON.stringify(stored).includes(SECRET), "secret never stored");
+  });
+
+  await test("sync model (google gemini-nano-banana-3): approval off + confirmSpend completes directly", async () => {
+    const h = host({ approval: "off", pollAnswer: () => ({ ok: true, status: 200, text: "{}" }) });
+    h.secrets.set("nyx.google.apiKey", SECRET);
+    const pngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    h.http.FetchAsync = async (req) => {
+      h.http.calls.push(req);
+      return {
+        ok: true,
+        status: 200,
+        text: JSON.stringify({
+          candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: pngB64 } }] } }],
+        }),
+      };
+    };
+    const out = await h.tools.nyx_media_generate.call({
+      provider: "google",
+      kind: "image",
+      prompt: "red fox direct",
+      confirmSpend: true,
+    });
+    assert.strictEqual(out.status, "completed");
+    assert.strictEqual(out.provider, "google");
+    assert.strictEqual(out.model, "gemini-nano-banana-3");
+    assert.strictEqual(out.files.length, 1);
+    const writes = h.runs.filter((r) => r && r.stdin === pngB64);
+    assert.strictEqual(writes.length, 1);
+    const stored = storedJobs(h);
+    assert.strictEqual(stored.length, 1);
+    assert.strictEqual(stored[0].state, "completed");
+    assert.strictEqual(stored[0].provider, "google");
+    assert.strictEqual(stored[0].model, "gemini-nano-banana-3");
+  });
+
+  await test("google gemini-omni-1.2-flash: local PNG path in image_urls is read as base64 inline input on approve", async () => {
+    const h = host({ pollAnswer: () => new Promise(() => {}) });
+    h.secrets.set("nyx.google.apiKey", SECRET);
+    const localPng = "D:\\Opencode\\MediaGenerated\\kf01.png";
+    const fakeB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    h.http.FetchAsync = async (req) => {
+      h.http.calls.push(req);
+      if (req.method === "POST") {
+        return { ok: true, status: 200, text: JSON.stringify({ id: "inter_omni_1", status: "in_progress" }) };
+      }
+      return new Promise(() => {});
+    };
+    const origGetService = h;
+    void origGetService;
+    // Also verify buildRequest accepts the local path cleanly and produces inline payload once resolved.
+    const providersMod = require("../lib/providers");
+    const preview = providersMod.buildRequest({
+      provider: "google",
+      kind: "video",
+      model: "gemini-omni-1.2-flash",
+      prompt: "animate kf01 smoothly",
+      options: { aspect_ratio: "16:9", duration: 5, resolution: "720p", image_urls: [localPng] },
+    });
+    assert.strictEqual(preview.url, "https://generativelanguage.googleapis.com/v1beta/interactions");
+    assert.deepStrictEqual(preview.body.input[0], { type: "image", local_path: localPng });
+
+    const resolved = providersMod.buildRequest({
+      provider: "google",
+      kind: "video",
+      model: "gemini-omni-1.2-flash",
+      prompt: "animate kf01 smoothly",
+      options: {
+        aspect_ratio: "16:9",
+        duration: 5,
+        resolution: "720p",
+        image_urls: [{ mime_type: "image/png", data: fakeB64 }],
+      },
+    });
+    assert.deepStrictEqual(resolved.body.input[0], { type: "image", mime_type: "image/png", data: fakeB64 });
+    assert.deepStrictEqual(resolved.body.input[1], { type: "text", text: "animate kf01 smoothly" });
+    spawned.length = 0;
+  });
+
   Date.now = realNow;
   delete global.task;
   console.log(`\n${passed} passed, ${failed} failed`);

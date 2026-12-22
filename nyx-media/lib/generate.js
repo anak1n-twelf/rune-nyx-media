@@ -114,8 +114,28 @@ function rawStatusOf(body) {
   return "";
 }
 
+function applyAuth(provider, headers, key) {
+  if (provider === "google") {
+    delete headers.Authorization;
+    headers["x-goog-api-key"] = key;
+  } else {
+    headers.Authorization = "Bearer " + key;
+  }
+}
+
 // The create answer's id, checked against the job id grammar so a bad answer cannot become a poll URL.
 function readJobId(provider, body) {
+  if (provider === "google") {
+    const top = objectOf(body);
+    if (top && typeof top.id === "string" && JOB_ID_PATTERN.test(top.id.trim())) {
+      return top.id.trim();
+    }
+    const opName = top && typeof top.name === "string" ? top.name.trim() : "";
+    const match = opName.match(/(?:^|\/)(?:operations|interactions)\/([A-Za-z0-9._-]{1,200})$/);
+    if (match && JOB_ID_PATTERN.test(match[1])) {
+      return match[1];
+    }
+  }
   const fields = ID_FIELDS[provider] || ["id", "task_id"];
   for (const root of rootsOf(body)) {
     for (const field of fields) {
@@ -184,6 +204,21 @@ function artifactUrls(body) {
     }
   }
   return urls;
+}
+
+// The provider's own percentage for a running job (0 to 100, a number or "45%"), or null when it reports none.
+// CometAPI's video polls carry it; reAPI documents none, so the panel estimates there.
+function progressOf(body) {
+  const top = objectOf(body);
+  const roots = rootsOf(body).concat(top && Array.isArray(top.data) ? top.data.map(objectOf).filter(Boolean) : []);
+  for (const root of roots) {
+    const raw = root.progress;
+    const value = typeof raw === "string" && /^\s*\d+(\.\d+)?\s*%?\s*$/.test(raw) ? parseFloat(raw) : raw;
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100) {
+      return value;
+    }
+  }
+  return null;
 }
 
 // usage.credits, when the provider reports it. Absent is not zero, so this returns null and the field is omitted.
@@ -298,7 +333,7 @@ async function createJob(input, key, options) {
   for (const name of Object.keys(request.headers)) {
     headers[name] = request.headers[name];
   }
-  headers.Authorization = "Bearer " + key;
+  applyAuth(request.provider, headers, key);
   // The builder answers either an already-encoded multipart string or a JSON object, and the http layer sends
   // each in the field the host expects (`body` / `json`). The body travels unchanged: nothing is rebuilt here.
   const body = request.body;
@@ -344,6 +379,111 @@ async function createJob(input, key, options) {
     note:
       "job created at the provider; this call may already have spent credits. Check it with" +
       " nyx_media_job_status in short calls; no file is downloaded here.",
+  };
+}
+
+// Synchronous generation for models that answer directly in the POST (OpenAI gpt-image, CometAPI gpt-image-*
+// and CometAPI gemini-nano-banana-3). Same spend guard: confirmSpend === true, one POST, never retried.
+async function runSyncJob(input, key, options) {
+  const args = input && typeof input === "object" ? input : {};
+  if (args.confirmSpend !== true) {
+    throw new Error("confirmSpend must be the boolean true; nothing was sent.");
+  }
+  if (typeof key !== "string" || key.trim() === "") {
+    throw new Error("a stored, non-empty key is required; nothing was sent");
+  }
+  const request = providers.buildRequest({
+    provider: args.provider,
+    kind: args.kind,
+    model: args.model,
+    prompt: args.prompt,
+    options: args.options,
+  });
+  const opts = options && typeof options === "object" ? options : {};
+  const headers = {};
+  for (const name of Object.keys(request.headers)) {
+    headers[name] = request.headers[name];
+  }
+  applyAuth(request.provider, headers, key);
+  const body = request.body;
+  if (!(typeof body === "string" || (body && typeof body === "object"))) {
+    throw new Error("the request builder returned no usable body; nothing was sent");
+  }
+  const result = await http.request(
+    {
+      method: "POST",
+      url: request.url,
+      headers: headers,
+      body: body,
+      secret: key,
+      timeoutMs: opts.timeoutMs || 60000,
+      maxJsonBytes: 64 * 1024 * 1024,
+    },
+    opts.http,
+  );
+  if (result.error) {
+    throw new Error(`no answer from ${request.provider}: ${result.error}; nothing was retried`);
+  }
+  if (!result.ok) {
+    throw new Error(`the ${request.provider} create call failed with HTTP ${result.status}${refusalOf(result, key)}; nothing was retried`);
+  }
+  const artifacts = artifactUrls(result.json);
+  const b64Images = [];
+  let detectedExt = "";
+  const top = objectOf(result.json);
+  const list = top && Array.isArray(top.data) ? top.data : [];
+  for (const item of list) {
+    if (item && typeof item.b64_json === "string" && item.b64_json.length > 0) {
+      b64Images.push(item.b64_json);
+    }
+  }
+  // Google Gemini generateContent returns inlineData { mimeType, data } inside candidates[].content.parts[].
+  const candidates = top && Array.isArray(top.candidates) ? top.candidates : [];
+  for (const cand of candidates) {
+    const parts = cand && cand.content && Array.isArray(cand.content.parts) ? cand.content.parts : [];
+    for (const part of parts) {
+      const inline = part && (part.inlineData || part.inline_data);
+      if (inline && typeof inline.data === "string" && inline.data.length > 0) {
+        b64Images.push(inline.data);
+        const mime = String(inline.mimeType || inline.mime_type || "").toLowerCase();
+        if (!detectedExt) {
+          if (mime.includes("jpeg") || mime.includes("jpg")) detectedExt = "jpg";
+          else if (mime.includes("webp")) detectedExt = "webp";
+          else if (mime.includes("png")) detectedExt = "png";
+        }
+      }
+    }
+  }
+  const ext =
+    detectedExt ||
+    (args.options && typeof args.options.output_format === "string" && /^(png|jpe?g|webp)$/i.test(args.options.output_format)
+      ? args.options.output_format.toLowerCase().replace("jpeg", "jpg")
+      : "png");
+  if (artifacts.length === 0 && b64Images.length === 0) {
+    let reason = "";
+    if (candidates.length > 0) {
+      const c0 = candidates[0] || {};
+      const fin = typeof c0.finishReason === "string" ? c0.finishReason : "";
+      const parts0 = c0.content && Array.isArray(c0.content.parts) ? c0.content.parts : [];
+      const textPart = parts0.find((p) => p && typeof p.text === "string" && p.text.trim() !== "");
+      if (fin && fin !== "STOP") reason = "finishReason=" + fin;
+      if (textPart) reason = (reason ? reason + ": " : "") + scrub(textPart.text.trim(), key).slice(0, 180);
+    }
+    throw new Error(
+      `the ${request.provider} response contained no image or artifact URL` + (reason ? ` (${reason})` : ""),
+    );
+  }
+  const jobId = readJobId(request.provider, result.json) || "sync-" + Date.now().toString(36);
+  return {
+    provider: request.provider,
+    model: request.model,
+    jobId: jobId,
+    status: "completed",
+    sync: true,
+    artifacts: artifacts,
+    b64Images: b64Images,
+    ext: ext,
+    credits: creditsOf(result.json),
   };
 }
 
@@ -395,13 +535,16 @@ async function jobStatus(input, key, options) {
   const url = poll.url.split("{id}").join(encodeURIComponent(jobId));
 
   const opts = options && typeof options === "object" ? options : {};
+  const pollHeaders = { Accept: "application/json" };
+  applyAuth(provider, pollHeaders, key);
   const result = await http.request(
     {
       method: "GET",
       url: url,
-      headers: { Authorization: "Bearer " + key, Accept: "application/json" },
+      headers: pollHeaders,
       secret: key,
       timeoutMs: opts.timeoutMs,
+      maxJsonBytes: provider === "google" ? 64 * 1024 * 1024 : undefined,
     },
     opts.http,
   );
@@ -411,6 +554,58 @@ async function jobStatus(input, key, options) {
   }
   if (!result.ok) {
     throw new Error(`the ${provider} job lookup failed with HTTP ${result.status}`);
+  }
+
+  if (provider === "google") {
+    const top = objectOf(result.json);
+    const urls = [];
+    let status = "processing";
+    if (top && typeof top.status === "string") {
+      // Interactions API (gemini-omni-1.2-flash)
+      const st = top.status.trim().toLowerCase();
+      if (st === "completed" || st === "active" || st === "succeeded") status = "completed";
+      else if (st === "failed" || st === "cancelled" || st === "canceled" || st === "error") status = "failed";
+      else status = "processing";
+      const outputs = Array.isArray(top.outputs) ? top.outputs : [];
+      for (const item of outputs) {
+        const uri =
+          item && typeof item.uri === "string"
+            ? item.uri
+            : item && item.video && typeof item.video.uri === "string"
+              ? item.video.uri
+              : item && typeof item.url === "string"
+                ? item.url
+                : "";
+        if (/^https?:\/\//i.test(uri) && !urls.includes(uri)) urls.push(uri);
+      }
+      if (top.output_video && typeof top.output_video.uri === "string" && /^https?:\/\//i.test(top.output_video.uri)) {
+        if (!urls.includes(top.output_video.uri)) urls.push(top.output_video.uri);
+      }
+    } else {
+      // Legacy predictLongRunning operations API
+      const done = top && top.done === true;
+      const failed = top && top.error != null;
+      status = failed ? "failed" : done ? "completed" : "processing";
+      const samples =
+        top &&
+        top.response &&
+        top.response.generateVideoResponse &&
+        Array.isArray(top.response.generateVideoResponse.generatedSamples)
+          ? top.response.generateVideoResponse.generatedSamples
+          : [];
+      for (const s of samples) {
+        const uri = s && s.video && typeof s.video.uri === "string" ? s.video.uri : "";
+        if (/^https?:\/\//i.test(uri) && !urls.includes(uri)) urls.push(uri);
+      }
+    }
+    const out = {
+      provider: provider,
+      jobId: jobId,
+      status: status,
+      note: status === "completed" ? noteForCompleted(urls.length) : NOTE_BY_STATUS[status],
+    };
+    if (status === "completed") out.artifacts = urls;
+    return out;
   }
 
   const raw = rawStatusOf(result.json);
@@ -424,6 +619,12 @@ async function jobStatus(input, key, options) {
   if (raw) {
     out.providerStatus = raw;
   }
+  if (status === "processing" || status === "queued") {
+    const progress = progressOf(result.json);
+    if (progress !== null) {
+      out.progress = progress;
+    }
+  }
   if (status === "completed") {
     out.artifacts = artifactUrls(result.json);
     const credits = creditsOf(result.json);
@@ -436,6 +637,7 @@ async function jobStatus(input, key, options) {
 
 module.exports = {
   createJob,
+  runSyncJob,
   jobStatus,
   mapStatus,
   readJobId,

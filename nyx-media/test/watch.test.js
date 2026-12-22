@@ -92,6 +92,53 @@ function harness(options) {
     assert.strictEqual(watch.intervalFor(120), 15);
   });
 
+  await test("beginRunning: a synchronous generation is visible while it runs, then becomes the finished job", async () => {
+    const h = harness({ poll: () => ({ status: "processing" }) });
+    const pending = h.watcher.beginRunning({ provider: "google", kind: "image", model: "gemini-2.5-flash-image", prompt: "a fox", options: { aspect_ratio: "1:1" } });
+    assert.strictEqual(pending.state, "sending");
+    assert.strictEqual(h.watcher.runningCount(), 1);
+    assert.strictEqual(h.watcher.watchingCount(), 0, "nothing is polled");
+    const startedAt = pending.createdAt;
+    await h.state.clock;
+    const done = h.watcher.finishRunning("google", pending.jobId, {
+      provider: "google", jobId: "gen-1", kind: "image", model: "gemini-2.5-flash-image", prompt: "a fox", files: ["D:\\out\\a.png"], folder: "D:\\out",
+    });
+    assert.strictEqual(done.state, "completed");
+    const list = h.stored();
+    assert.strictEqual(list.length, 1, "the pending entry is gone");
+    assert.strictEqual(list[0].jobId, "gen-1");
+    assert.strictEqual(list[0].createdAt, startedAt, "the run keeps its start time");
+    assert.strictEqual(h.watcher.runningCount(), 0);
+  });
+
+  await test("failRunning: a synchronous generation that throws is stored as failed with its error", async () => {
+    const h = harness({ poll: () => ({ status: "processing" }) });
+    const pending = h.watcher.beginRunning({ provider: "google", kind: "image", model: "gemini-2.5-flash-image", prompt: "a fox" });
+    h.watcher.failRunning("google", pending.jobId, "quota exceeded");
+    const list = h.stored();
+    assert.strictEqual(list.length, 1);
+    assert.strictEqual(list[0].state, "failed");
+    assert.ok(/quota exceeded/.test(list[0].error));
+    assert.strictEqual(h.watcher.runningCount(), 0);
+  });
+
+  await test("progress: the provider's percentage is stored while the job runs", async () => {
+    let h = null;
+    let seen = null;
+    h = harness({
+      poll: (n) => {
+        if (n < 2) {
+          return { status: "processing", progress: 30 };
+        }
+        seen = h.stored()[0].progress;
+        return { status: "completed", artifacts: [CDN] };
+      },
+    });
+    h.watcher.track({ provider: "cometapi", jobId: "v1", model: "seedance", kind: "video" });
+    await h.settle();
+    assert.strictEqual(seen, 30);
+  });
+
   await test("completed: polls until done, saves the files, notifies once, and stores the result", async () => {
     const h = harness({
       poll: (n) => (n < 3 ? { status: "processing" } : { status: "completed", artifacts: [CDN], credits: 66 }),
@@ -482,7 +529,7 @@ function harness(options) {
     assert.strictEqual(fresh.retryOf, "slow1");
   });
 
-  await test("recheck: a timed-out job that completed settles completed, saves files and notifies; the snapshot goes", async () => {
+  await test("recheck: a timed-out job that completed settles completed, saves files and notifies; keeps snapshot for repeat", async () => {
     const h = harness({
       initial: [{ provider: "reapi", jobId: "late1", model: "m1", kind: "image", state: "timeout", createdAt: 1, finishedAt: 2, error: "still not finished", retryRequest: { kind: "image", model: "m1", prompt: "x", options: {} } }],
       poll: () => ({ status: "completed", artifacts: [CDN], credits: 12 }),
@@ -494,7 +541,7 @@ function harness(options) {
     assert.deepStrictEqual(h.state.notified, ["completed"]);
     const stored = h.stored()[0];
     assert.strictEqual(stored.credits, 12);
-    assert.strictEqual(stored.retryRequest, undefined, "a completed job keeps no retry snapshot");
+    assert.deepStrictEqual(stored.retryRequest, { kind: "image", model: "m1", prompt: "x", options: {} }, "a completed job keeps its snapshot for repeat");
     assert.strictEqual(typeof stored.recheckedAt, "number");
     assert.strictEqual(h.watcher.retry("reapi", "late1"), null, "completed is not retryable");
     const again = await h.watcher.recheck("reapi", "late1");

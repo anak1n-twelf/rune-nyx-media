@@ -2,7 +2,7 @@
 
 # Nyx Media para OpenCode Rune
 
-**Genera imágenes, vídeo y música desde el chat de OpenCode con reAPI, CometAPI y OpenAI, y aprueba cada
+**Genera imágenes, vídeo y música desde el chat de OpenCode con reAPI, CometAPI, Google Gemini y OpenAI, y aprueba cada
 generación con un clic antes de que se cobre nada.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -109,7 +109,8 @@ se verifican. Es opcional y solo hace falta en redes que bloquean ese servidor. 
 | --- | --- |
 | [reAPI](https://reapi.ai) | Imágenes, vídeo y música (Suno). Saldo visible en Ajustes. |
 | [CometAPI](https://www.cometapi.com) | Imágenes y vídeo. Saldo visible en Ajustes con un token de uso. |
-| [OpenAI](https://platform.openai.com) | Guardar y comprobar la clave, y construir peticiones de imagen. |
+| [OpenAI](https://platform.openai.com) | Imágenes, con clave de API o con tu suscripción de ChatGPT mediante Codex CLI. |
+| [Google Gemini](https://ai.google.dev) | Imágenes y vídeo. |
 
 Modelos que el plugin conoce hoy, por proveedor y tipo:
 
@@ -131,15 +132,17 @@ Modelos que el plugin conoce hoy, por proveedor y tipo:
 | CometAPI | Vídeo | `veo3.1`, `veo3.1-fast` | Duración y tamaño |
 | CometAPI | Vídeo | `minimax-h3`, `minimax-h3-max` | Duración y tamaño |
 | CometAPI | Vídeo | `kling-*` | Relación de aspecto, duración, standard / pro, sonido |
-| OpenAI | Imagen | `gpt-image-2` y posteriores | Construcción de peticiones y comprobación de la clave |
+| OpenAI | Imagen | `gpt-image-2` y posteriores | Clave de API o Codex CLI |
+| Google | Imagen | `gemini-*-image*` | Imágenes de referencia locales o públicas |
+| Google | Vídeo | `gemini-omni-1.2-flash`, `veo-*` | Imágenes de referencia locales o públicas |
 
 **Esta lista irá creciendo.** Añadimos modelos y proveedores a medida que salen; sigue las
 [releases](https://github.com/anak1n-twelf/rune-nyx-media/releases) o abre un issue para pedir uno.
 
 Las opciones se comprueban contra cada modelo antes de enviar nada: una opción que el modelo no admite, o un valor
 fuera de su rango, se rechaza con la lista de valores válidos, así que una errata nunca cuesta créditos. Los
-modelos que responden en la misma petición (OpenAI, y la familia GPT Image y Nano Banana 3 de CometAPI) no tienen un trabajo que
-seguir, así que la herramienta de generar los rechaza; sus peticiones se pueden construir e inspeccionar igualmente.
+modelos que responden en la misma petición (OpenAI, las imágenes de Gemini, y la familia GPT Image y Nano Banana 3 de
+CometAPI) se guardan en cuanto responden.
 
 ## Instalación
 

@@ -502,19 +502,22 @@ function imageJob(jobId, url) {
     assert.strictEqual(draft.sessionId, "ses_route", "the routed session from App.Route() wins");
   });
 
-  await test("composer.add menu: Image and Video open the panel filtered to that kind", async () => {
+  await test("composer.add menu: Image, Video and Music open the panel filtered to that kind", async () => {
     const h = host({ jobs: [imageJob("task_a", URL_A)] });
     const items = h.menuItems.filter((item) => item.menu === "composer.add");
-    assert.strictEqual(items.length, 2, "two composer.add items");
+    assert.strictEqual(items.length, 3, "three composer.add items");
     const image = items.find((item) => item.id === "nyx-composer-image");
     const video = items.find((item) => item.id === "nyx-composer-video");
-    assert.ok(image && video, "Image and Video are registered");
+    const music = items.find((item) => item.id === "nyx-composer-music");
+    assert.ok(image && video && music, "Image, Video and Music are registered");
     image.run();
     assert.strictEqual(storedPrefs(h).kind, "image");
     assert.strictEqual(storedPrefs(h).preset, "");
     video.run();
     assert.strictEqual(storedPrefs(h).kind, "video");
-    assert.ok(h.layout.opens.length >= 2 && h.layout.opens.every((open) => open[0] === "jobs"), "the panel opened");
+    music.run();
+    assert.strictEqual(storedPrefs(h).kind, "music");
+    assert.ok(h.layout.opens.length >= 3 && h.layout.opens.every((open) => open[0] === "jobs"), "the panel opened");
     assert.strictEqual(h.http.calls.length, 0, "nothing was generated or sent");
   });
 
@@ -549,7 +552,7 @@ function imageJob(jobId, url) {
     assert.ok(!urls.includes(URL_B), "a job still watching is not offered");
     const image = all.find((item) => item.text === URL_A);
     assert.strictEqual(image.note, "gpt-image-2.6-flare");
-    assert.strictEqual(image.label, URL_A);
+    assert.strictEqual(image.label, "[gpt-image-2.6-flare] a blue apple");
     const video = all.find((item) => item.text === "https://cdn.example.com/v.mp4");
     assert.strictEqual(video.note, "veo-3");
     const filtered = provider.query("img:waves", {});

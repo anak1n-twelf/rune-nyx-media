@@ -1,6 +1,6 @@
 # Nyx Media para OpenCode Rune
 
-Genera imágenes, vídeo y música desde el chat de OpenCode con reAPI, CometAPI y OpenAI, y aprueba cada generación
+Genera imágenes, vídeo y música desde el chat de OpenCode con reAPI, CometAPI, Google Gemini y OpenAI, y aprueba cada generación
 con un clic antes de que se cobre nada.
 
 [English](README.md) · [Repositorio (README completo en español)](../README.es.md) · [Privacidad](PRIVACY.md) · [Cambios](CHANGELOG.md)
@@ -135,7 +135,8 @@ verifican. Es opcional.
 | reAPI | Música | `suno-music` (V6, V6 Mini, V6 Wild), `suno-sounds` |
 | CometAPI | Imagen | `seedream-*`, `flux-*`, `gemini-nano-banana-3` (solo construcción de la petición) |
 | CometAPI | Vídeo | `seedance-2-5`, `seedance-2.6` (próximamente; alias `seedance-2-6`), `veo3.1`, `veo3.1-fast`, `minimax-h3`, `minimax-h3-max`, `kling-4.5`, `kling-*` |
-| OpenAI | Imagen | `gpt-image-2` y posteriores (construcción de peticiones y comprobación de clave) |
+| OpenAI | Imagen | `gpt-image-2` y posteriores con clave de API o con tu Codex CLI (suscripción de ChatGPT) |
+| Google | Imagen y vídeo | `gemini-*-image*`; `gemini-omni-1.2-flash`, `veo-*` |
 
 **La lista irá creciendo**: añadimos modelos y proveedores a medida que salen. Sigue las
 [releases](https://github.com/anak1n-twelf/rune-nyx-media/releases) o abre un issue para pedir uno. La tabla

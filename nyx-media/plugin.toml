@@ -1,6 +1,6 @@
 id = "nyx-media"
 name = "Nyx Media"
-version = "0.12.0"
+version = "0.13.0"
 contract = "1.22"
 description = "Stores Nyx media provider keys in the OS keyring, builds reAPI, CometAPI and OpenAI media requests, creates and checks media jobs with an explicit spend guard, saves the generated files, and shows each provider's balance."
 entry = "init.js"
@@ -26,3 +26,12 @@ name = "showComposerToolbar"
 
 [[stores]]
 name = "autoImport"
+
+[[stores]]
+name = "styleRefs"
+
+[[stores]]
+name = "defaults"
+
+[[stores]]
+name = "openaiMode"

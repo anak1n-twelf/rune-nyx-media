@@ -227,7 +227,7 @@ async function main() {
     assert.strictEqual(typeof page.render, "function");
     assert.deepStrictEqual(
       page.entries.map((entry) => entry.id),
-      ["interface", "downloads", "generation", "reapi", "cometapi", "openai"],
+      ["interface", "downloads", "generation", "reapi", "cometapi", "openai", "google"],
     );
   });
 
@@ -244,6 +244,7 @@ async function main() {
         "nyx_media_job_status",
         "nyx_media_download",
         "nyx_media_build_request",
+        "nyx_media_catalog",
       ],
     );
   });
@@ -253,7 +254,7 @@ async function main() {
     await tick();
     const all = collect(tree, "field");
     const fields = all.filter((field) => field.props.key.startsWith("nyx-field-"));
-    assert.strictEqual(fields.length, 4);
+    assert.strictEqual(fields.length, 5);
     assert.deepStrictEqual(
       all.filter((field) => !field.props.key.startsWith("nyx-field-")).map((field) => [field.props.key, !!field.props.secure]),
       [["nyx-downloads-folder", false], ["nyx-downloads-proxy", true]],
@@ -261,7 +262,7 @@ async function main() {
     );
     assert.deepStrictEqual(
       fields.map((field) => field.props.key),
-      ["nyx-field-reapi", "nyx-field-cometapi", "nyx-field-usage-cometapi", "nyx-field-openai"],
+      ["nyx-field-reapi", "nyx-field-cometapi", "nyx-field-usage-cometapi", "nyx-field-openai", "nyx-field-google"],
     );
     for (const field of fields) {
       assert.strictEqual(field.props.secure, true, "every field must be secure");
