@@ -87,6 +87,53 @@ async function test(name, fn) {
     );
   });
 
+  await test("generateImage: the PowerShell script is constant, the folder and job travel in env, and stdin/stdout are UTF-8", async () => {
+    let seen = null;
+    const folder = "D:\\Opencode\\O'Brien \u2019; Write-Output INJECTED $x";
+    const fakeProcess = {
+      RunAsync: async (spec) => {
+        seen = spec;
+        return { ok: true, code: 0, stdout: "NYX_SAVED:D:\\out\\c.png\n", stderr: "" };
+      },
+    };
+    const out = await codex.generateImage({ prompt: "un ni\u00f1o con crisantemos \u4f60\u597d", options: {} }, folder, fakeProcess);
+    assert.strictEqual(seen.args[seen.args.length - 1], codex.GENERATION_SCRIPT);
+    assert.ok(!seen.args.join(" ").includes("INJECTED"), "the folder never enters the command line");
+    assert.strictEqual(seen.env.NYX_DEST, folder);
+    assert.ok(/^codex-[a-z0-9]+$/.test(seen.env.NYX_JOB), seen.env.NYX_JOB);
+    assert.ok(seen.stdin.includes("un ni\u00f1o con crisantemos"), "the prompt is passed unchanged on stdin");
+    assert.strictEqual(out.completed, true);
+    const script = codex.GENERATION_SCRIPT;
+    assert.ok(script.includes("New-Object Text.UTF8Encoding $false"));
+    assert.ok(script.includes("$OutputEncoding = $utf8"));
+    assert.ok(script.includes("[Console]::OutputEncoding = $utf8"));
+    assert.ok(script.includes("OpenStandardInput(), $utf8"));
+    assert.ok(script.includes("OpenStandardOutput(), $utf8"));
+    assert.ok(script.includes("Local\\nyx-media-codex"), "a mutex serializes generations across windows");
+    assert.ok(!script.includes(".codex\\generated_images") || !script.includes("foundDest"), "the any-new-image fallback is gone");
+    assert.ok(!script.includes("$foundDest"));
+  });
+
+  await test("generateImage: two generations in one window never overlap", async () => {
+    let active = 0;
+    let peak = 0;
+    const fakeProcess = {
+      RunAsync: async (spec) => {
+        active += 1;
+        peak = Math.max(peak, active);
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        active -= 1;
+        return { ok: true, code: 0, stdout: "NYX_SAVED:D:\\out\\" + spec.env.NYX_JOB + ".png\n", stderr: "" };
+      },
+    };
+    const [a, b] = await Promise.all([
+      codex.generateImage({ prompt: "one" }, "D:\\out", fakeProcess),
+      codex.generateImage({ prompt: "two" }, "D:\\out", fakeProcess),
+    ]);
+    assert.strictEqual(peak, 1, "one Codex generation at a time (peak " + peak + ")");
+    assert.ok(a.files[0].endsWith(".png") && b.files[0].endsWith(".png"));
+  });
+
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exitCode = failed === 0 ? 0 : 1;
 })();

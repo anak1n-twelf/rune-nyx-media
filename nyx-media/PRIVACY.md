@@ -10,7 +10,7 @@ when you, or the agent on your behalf, use a feature that needs it.
 | A local reference image you add to a Google request | Google, inside the request | Same as above |
 | Your prompt and image options, in the OpenAI **Codex** mode | Your own Codex CLI, which sends them to OpenAI with your ChatGPT sign-in. The plugin never reads Codex's sign-in file | Same as above |
 | The file host's name (for reAPI, `file.deepytb.com`) | Cloudflare's DNS-over-HTTPS resolver (`cloudflare-dns.com`), or Google's (`dns.google`) if that one fails, to read its ECH config | When nyx-fetch downloads a file |
-| A plain GET for each generated file, with no credential | The provider's file host | When a finished job is saved |
+| A plain GET for each generated file, with no credential (Google's own API key only to `generativelanguage.googleapis.com` for its videos, never to a redirect host) | The provider's file host | When a finished job is saved |
 | Download traffic for `file.deepytb.com` | The proxy you set in Settings, if any | Only when the direct connection is cut |
 
 **Stored on your computer**

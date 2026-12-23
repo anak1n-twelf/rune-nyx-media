@@ -183,13 +183,13 @@ test("scan: kinds come from the extension and non-media files get no kind", () =
   assert.strictEqual(scan.stemOf("D:\\m\\nyx-1.final.png"), "nyx-1.final");
 });
 
-test("scan: listFolder refuses quotes and newlines, quotes the folder safely and parses the output", async () => {
-  assert.throws(() => scan.checkFolderForListing("D:\\O'Brien"), /single quote|newline/);
-  assert.throws(() => scan.checkFolderForListing("D:\\bad\nfolder"), /single quote|newline/);
+test("scan: listFolder keeps the folder out of the script, rejects newlines and UTF-8 output, and parses it", async () => {
+  assert.throws(() => scan.checkFolderForListing("D:\\bad\nfolder"), /newline/);
   assert.throws(() => scan.checkFolderForListing("relative\\folder"), /absolute/);
-  const script = scan.listingScript("D:\\MediaGenerated");
-  assert.ok(script.includes("-LiteralPath 'D:\\MediaGenerated'"), script);
-  assert.ok(script.includes("LastWriteTimeUtc"), script);
+  assert.strictEqual(scan.checkFolderForListing("D:\\O'Brien"), "D:\\O'Brien", "a quote is data for the env, not code");
+  assert.ok(scan.LISTING_SCRIPT.includes("$env:NYX_FOLDER"));
+  assert.ok(scan.LISTING_SCRIPT.includes("UTF8Encoding"));
+  assert.ok(scan.LISTING_SCRIPT.includes("LastWriteTimeUtc"));
 
   const runs = [];
   const proc = {
@@ -208,24 +208,25 @@ test("scan: listFolder refuses quotes and newlines, quotes the folder safely and
   assert.strictEqual(runs[0].program, "powershell.exe");
   assert.ok(runs[0].args.includes("-NoProfile"));
   assert.ok(runs[0].args.includes("-Command"));
-  assert.ok(runs[0].args[runs[0].args.length - 1].includes("'D:\\MediaGenerated'"));
+  assert.strictEqual(runs[0].args[runs[0].args.length - 1], scan.LISTING_SCRIPT);
+  assert.strictEqual(runs[0].env.NYX_FOLDER, "D:\\MediaGenerated");
+  assert.ok(!runs[0].args.join(" ").includes("MediaGenerated"), "the folder never enters the script");
   assert.deepStrictEqual(entries, [
     { path: "D:\\MediaGenerated\\nyx-1.png", mtime: 1700000000000 },
     { path: "D:\\MediaGenerated\\clip.mp4", mtime: 1700000001000 },
   ]);
 
-  let called = false;
-  await assert.rejects(
-    () =>
-      scan.listFolder("D:\\O'Brien", {
-        RunAsync: async () => {
-          called = true;
-          return { ok: true, code: 0, stdout: "" };
-        },
-      }),
-    /single quote|newline/,
-  );
-  assert.strictEqual(called, false, "an unsafe folder never reaches the process service");
+  const quoted = [];
+  const entries2 = await scan.listFolder("D:\\O'Brien \u2019; Write-Output INJECTED #", {
+    RunAsync: async (spec) => {
+      quoted.push(spec);
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    },
+  });
+  assert.deepStrictEqual(entries2, []);
+  assert.strictEqual(quoted.length, 1, "a folder with typographic quotes reaches the process as env data");
+  assert.strictEqual(quoted[0].env.NYX_FOLDER, "D:\\O'Brien \u2019; Write-Output INJECTED #");
+  assert.ok(!quoted[0].args.join(" ").includes("INJECTED"));
 });
 
 test("importFiles: dedupes by normalised path (case-insensitive on Windows), sets kinds and job shape", () => {

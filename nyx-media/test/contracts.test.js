@@ -723,12 +723,10 @@ test("buildOptions rejects invalid draft values and reference controls, and skip
   );
   assert.deepEqual(emptyOptions, {});
 
-  // -1 is listed as alsoAllow on doubao seedance duration, but the builder enforces the catalog min.
+  // -1 is listed as alsoAllow on doubao seedance duration ("default"), so the declared exception is accepted.
   const doubao = entry("reapi", "video", "doubao-seedance-2.5-face");
-  assert.throws(
-    () => contracts.buildOptions(doubao, { duration: "-1" }, []),
-    /must be >= 4/i,
-  );
+  assert.deepStrictEqual(contracts.buildOptions(doubao, { duration: "-1" }, []), { duration: -1 });
+  assert.throws(() => contracts.buildOptions(doubao, { duration: "3" }, []), /must be >= 4/i);
 });
 
 console.log("\ncontracts: " + passed + " passed, " + failed + " failed");

@@ -87,8 +87,14 @@ function argAfter(args, flag) {
       },
       { process: proc },
     );
-    assert.strictEqual(argAfter(proc.runs[0].args, "-x"), "http://10.0.0.5:3128");
-    assert.ok(!proc.runs[1].args.includes("-x"), "a CDN outside PROXY_HOSTS never uses the proxy");
+    assert.strictEqual(proc.runs[0].args[0], "-q", "curl ignores the user's .curlrc");
+    assert.ok(proc.runs[0].args.includes("--config"), "the proxy travels in a config read from stdin");
+    assert.strictEqual(proc.runs[0].args[proc.runs[0].args.indexOf("--config") + 1], "-");
+    assert.strictEqual(proc.runs[0].stdin, 'proxy = "http://10.0.0.5:3128"\n');
+    assert.ok(!proc.runs[0].args.includes("-x"), "the proxy is never on the command line");
+    assert.ok(!JSON.stringify(proc.runs[0].args).includes("10.0.0.5"));
+    assert.ok(!proc.runs[1].args.includes("--config"), "a CDN outside PROXY_HOSTS never uses the proxy");
+    assert.strictEqual(proc.runs[1].stdin, undefined);
     assert.strictEqual(argAfter(proc.runs[0].args, "-o"), "D:\\out\\job-1.png");
     assert.strictEqual(argAfter(proc.runs[1].args, "-o"), "D:\\out\\job-2.mp4");
   });
@@ -343,7 +349,10 @@ function argAfter(args, flag) {
     h.secrets.set("nyx.download.proxy", "http://10.0.0.5:3128");
     const out = await h.tools.nyx_media_job_status.call({ provider: "reapi", jobId: "task_abc" });
     const curl = h.proc.runs.find((r) => r.program.endsWith("curl.exe"));
-    assert.strictEqual(argAfter(curl.args, "-x"), "http://10.0.0.5:3128");
+    assert.strictEqual(curl.args[0], "-q");
+    assert.ok(curl.args.includes("--config"));
+    assert.strictEqual(curl.stdin, 'proxy = "http://10.0.0.5:3128"\n');
+    assert.ok(!curl.args.includes("-x"));
     assert.strictEqual(out.downloads.files[0].via, "proxy");
     assert.ok(/Encrypted Client Hello/.test(out.downloads.files[0].echError));
   });

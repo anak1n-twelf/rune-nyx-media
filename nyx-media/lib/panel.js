@@ -12,7 +12,7 @@
 //   ui          @opencode/ui
 //   images      Images service (LoadLocal, Load, State, FromSvg)        optional
 //   theme       Theme service (Resolve, IsDark, Current)                  optional
-//   system      System service (Reveal, OpenExternal, CopyText)          optional
+//   system      System service (Reveal, OpenPath, OpenExternal, CopyText) optional
 //   toast       Toast service (Success)                                   optional
 //   t(key, args, fallback)                                                the plugin's messages
 //   watcher     lib/watch.js instance, or null
@@ -28,6 +28,9 @@
 //   repeat(job) / vary(job)                                               detail actions (deps only)           optional
 //   useAsReference(jobs) / edit(jobs)                                     selection bar actions (deps only)    optional
 //   estimateCost(job) / balanceNotice(job)                                approval metadata hints              optional
+//   locale()                                                              the interface language, for the memo versions   optional
+//   defer(ms, fn) -> cancel()                                             runs fn later                        optional
+//   isLocalFile(text) / providerLabel(provider)                           how the request builders read a path  optional
 //   nativeDetail(job) -> true handled                                     host detail/lightbox, else in-panel  optional
 //   createEditor(text) / searchEditor / ctx.CreateEditor                  editor for the gallery search field  optional
 
@@ -105,7 +108,7 @@ const KIND_FILTERS = ["all", "image", "video", "music"];
 const KIND_FILTER_NAME = { all: "Everything", image: "Images", video: "Video", music: "Music" };
 
 // The state filter: "all" plus every state a job can be in, in panel order. Only states present in scope are offered.
-const STATE_FILTERS = ["all", "watching", "approval", "sending", "completed", "failed", "timeout", "error", "cancelled", "stopped"];
+const STATE_FILTERS = ["all", "watching", "approval", "sending", "completed", "failed", "timeout", "error", "unknown", "cancelled", "stopped"];
 
 // One tall image used to fill the whole 380 pt panel: a card caps its media, and a chat card may be a little taller.
 const CARD_MEDIA_MAX_H = 160;
@@ -118,13 +121,15 @@ const PROMPT_LINES = 2;
 // A compact card's padding, on every side.
 const CARD_PAD = 8;
 
+const SEARCH_MAX = 120;
+
 // The saved panel preferences: a view, a kind filter and a session scope. Anything else is the default.
 function prefsOf(value) {
   const raw = value && typeof value === "object" && !Array.isArray(value) ? value : {};
   const view = VIEWS.includes(raw.view) ? raw.view : "cards";
   const kind = KIND_FILTERS.includes(raw.kind) ? raw.kind : "all";
   const scope = raw.scope === "session" || raw.scope === "all" ? raw.scope : "";
-  const search = typeof raw.search === "string" ? raw.search.slice(0, 120) : "";
+  const search = typeof raw.search === "string" ? raw.search.slice(0, SEARCH_MAX) : "";
   const state = STATE_FILTERS.includes(raw.state) ? raw.state : "all";
   const favoritesOnly = raw.favoritesOnly === true;
   const preset = typeof raw.preset === "string" && raw.preset.trim() !== "" ? raw.preset.trim().slice(0, 32) : "";
@@ -576,8 +581,43 @@ function create(deps) {
     }
   }
 
+  // The search as typed. It filters at once from memory, and is saved once the typing pauses.
+  const SEARCH_SAVE_MS = 500;
+  let liveSearch = null;
+  let cancelSearchSave = null;
+
+  function saveSearch() {
+    if (cancelSearchSave) {
+      cancelSearchSave();
+      cancelSearchSave = null;
+    }
+    if (liveSearch !== null && liveSearch !== storedPrefs().search) {
+      savePrefs({ search: liveSearch });
+    }
+  }
+
+  function typeSearch(text) {
+    const next = String(text).slice(0, SEARCH_MAX);
+    if (next === readPrefs().search) {
+      return;
+    }
+    liveSearch = next;
+    if (typeof deps.defer === "function") {
+      if (cancelSearchSave) {
+        cancelSearchSave();
+      }
+      cancelSearchSave = deps.defer(SEARCH_SAVE_MS, () => {
+        cancelSearchSave = null;
+        saveSearch();
+      });
+    } else {
+      saveSearch();
+    }
+    bumpLocal();
+  }
+
   // The panel's own preferences, through deps.prefs: a plain store the host keeps between runs.
-  function readPrefs() {
+  function storedPrefs() {
     let value = {};
     try {
       value = deps.prefs && typeof deps.prefs.get === "function" ? deps.prefs.get() : {};
@@ -587,7 +627,15 @@ function create(deps) {
     return prefsOf(value);
   }
 
-  function writePrefs(patch) {
+  function readPrefs() {
+    const prefs = storedPrefs();
+    if (liveSearch !== null) {
+      prefs.search = liveSearch;
+    }
+    return prefs;
+  }
+
+  function savePrefs(patch) {
     const next = Object.assign(readPrefs(), patch);
     try {
       if (deps.prefs && typeof deps.prefs.set === "function") {
@@ -596,6 +644,13 @@ function create(deps) {
     } catch (err) {
       // A store that refuses the write leaves the panel on its current choice.
     }
+  }
+
+  function writePrefs(patch) {
+    if (typeof patch.search === "string") {
+      liveSearch = patch.search.slice(0, SEARCH_MAX);
+    }
+    savePrefs(patch);
     refresh();
   }
 
@@ -677,7 +732,7 @@ function create(deps) {
   }
 
   // Mirrors lib/watch.js RETRY_STATES / RECHECK_STATES gating; the watcher's own canRetry/canRecheck win when present.
-  const RETRYABLE_STATES = ["failed", "timeout", "error", "stopped"];
+  const RETRYABLE_STATES = ["failed", "timeout", "error", "stopped", "unknown"];
   const RECHECKABLE_STATES = ["timeout", "error", "stopped"];
 
   function canRetryJob(job) {
@@ -708,6 +763,11 @@ function create(deps) {
       }
     }
     return typeof job.jobId === "string" && job.jobId !== "" && job.jobId !== job.draftId;
+  }
+
+  function canSaveAgainJob(job) {
+    const watcher = deps.watcher;
+    return Boolean(watcher && typeof watcher.canSaveAgain === "function" && watcher.canSaveAgain(job));
   }
 
   function isSelectedJob(job) {
@@ -792,7 +852,7 @@ function create(deps) {
     }
     try {
       searchEditorConnection = editor.Changed.Connect((text) => {
-        writePrefs({ search: typeof text === "string" ? text : editorText(editor) });
+        typeSearch(typeof text === "string" ? text : editorText(editor));
       });
     } catch (err) {
       searchEditorConnection = null;
@@ -1023,6 +1083,16 @@ function create(deps) {
       } catch (err) {
         id = null;
       }
+      // The other theme's version of the same picture: the host keeps few live SVGs per plugin.
+      const name = key.split(":")[0] + ":";
+      for (const [other, old] of Array.from(svgCache)) {
+        if (other.startsWith(name)) {
+          svgCache.delete(other);
+          if (old !== null && old !== undefined && typeof images.Release === "function") {
+            images.Release(old);
+          }
+        }
+      }
       svgCache.set(key, id);
     }
     return svgCache.get(key);
@@ -1096,12 +1166,17 @@ function create(deps) {
       failed: "Failed",
       timeout: "Timed out",
       error: "No answer",
+      unknown: "Not confirmed",
       approval: "Awaiting approval",
       sending: "Sending…",
       cancelled: "Cancelled",
       stopped: "Watching stopped",
     };
     return T("panel.state." + state, {}, fallback[state] || state);
+  }
+
+  function providerName(provider) {
+    return PROVIDER_NAME[provider] || (typeof deps.providerLabel === "function" ? deps.providerLabel(provider) : provider);
   }
 
   function pill(fill, children) {
@@ -1151,13 +1226,14 @@ function create(deps) {
       }
     }
   }
+  // The host opens files of the workspace and of the plugin's own folder; for any other it answers false and the file
+  // manager shows it. A file: link would do nothing: OpenExternal only takes web and mail links.
   function openFile(path) {
     if (!path) {
       return;
     }
     try {
-      if (system && typeof system.OpenExternal === "function") {
-        system.OpenExternal(fileUrl(path));
+      if (system && typeof system.OpenPath === "function" && system.OpenPath(path) === true) {
         return;
       }
     } catch (err) {
@@ -1254,6 +1330,71 @@ function create(deps) {
       ]),
     );
     return ui.box({ w: w, h: h, radius: 12, fill: "surface-2", clip: true }, children);
+  }
+
+  // Everything the request sends besides the text: links and files the provider will read. A local file is uploaded, so
+  // the card names it in full, whatever option it travels in.
+  function referencesOf(job) {
+    const out = [];
+    const visit = (value) => {
+      if (typeof value === "string") {
+        const text = value.trim();
+        if (/^https?:\/\//i.test(text) || /^data:/i.test(text)) {
+          out.push({ text: text.startsWith("data:") ? text.slice(0, 40) + "…" : text, local: false });
+        } else if (isLocalPath(text)) {
+          out.push({ text: text, local: true });
+        }
+      } else if (value && typeof value === "object") {
+        Object.keys(value).forEach((key) => visit(value[key]));
+      }
+    };
+    visit(job.request && job.request.options);
+    return out;
+  }
+
+  function isLocalPath(text) {
+    if (typeof deps.isLocalFile === "function" && deps.isLocalFile(text)) {
+      return true;
+    }
+    return text !== "" && !/[\r\n]/.test(text) && /^([A-Za-z]:[\\/]|\\\\|file:|~[\\/])/i.test(text);
+  }
+
+  function referenceRows(job) {
+    const refs = referencesOf(job);
+    if (refs.length === 0) {
+      return [];
+    }
+    const rows = [
+      ui.text("{1}", { size: 11, weight: "medium", color: "text-weak" }, T("panel.approval.references", { count: refs.length }, `References sent (${refs.length})`)),
+    ];
+    if (refs.some((ref) => ref.local)) {
+      const provider = providerName(job.provider);
+      rows.push(
+        ui.text(
+          "{1}",
+          { size: 11, weight: "medium", color: "status-warning", wrap: true, w: "full" },
+          T("panel.approval.localFiles", { provider: provider }, `Files from this computer will be uploaded to ${provider}:`),
+        ),
+      );
+    }
+    refs
+      .slice()
+      .sort((a, b) => Number(b.local) - Number(a.local))
+      .forEach((ref) =>
+        rows.push(
+          ui.row({ w: "full", gap: 6, align: "center" }, [
+            ui.icon(ref.local ? "outline-hexagonal-warning" : "outline-photo", { size: 12, color: ref.local ? "status-warning" : "icon-weak" }),
+            ui.box({ grow: 1, shrink: true, minW: 0, clip: true, help: ref.text }, [
+              ui.text(
+                "{1}",
+                ref.local ? { size: 11, color: "text-base", wrap: true, w: "full" } : { size: 11, color: "text-weaker", truncate: true, w: "full" },
+                ref.text,
+              ),
+            ]),
+          ]),
+        ),
+      );
+    return [ui.col({ w: "full", gap: 3 }, rows)];
   }
 
   // The relevant draft options as one line ("size 1024x1024 · version v6"), or "" when the draft carries none.
@@ -1865,6 +2006,9 @@ function create(deps) {
         ),
       );
     }
+    if (canSaveAgainJob(job)) {
+      out.push(saveAgainButton(job));
+    }
     if (firstFile || job.folder) {
       out.push(
         ui.iconButton({
@@ -1940,13 +2084,36 @@ function create(deps) {
     return ui.box({ w: inner, radius: 12, clip: true }, [node, selectionBadge({ right: 8, bottom: 8 }, 22)]);
   }
 
+  // A finished job whose files did not all land: what is being done about it, or what the user can do.
+  function unsavedLine(job) {
+    if (job.saveState === "retrying" || job.saveState === "saving") {
+      return T("panel.save.retrying", {}, "Some files are not saved yet. Trying again in the background, at no cost.");
+    }
+    if (canSaveAgainJob(job)) {
+      return T("panel.save.failed", { error: job.downloadError }, `Some files could not be saved: ${job.downloadError}. Press Save again; it costs nothing.`);
+    }
+    return T("panel.noFile", { error: job.downloadError }, `Not saved: ${job.downloadError}`);
+  }
+
+  function saveAgainButton(job) {
+    const word = T("panel.action.saveAgain", {}, "Save again");
+    return ui.iconButton({
+      icon: "arrow-down-to-line",
+      variant: "ghost",
+      size: "small",
+      label: word,
+      help: word,
+      onPress: () => callJobCallback("saveAgain", job),
+    });
+  }
+
   function card(job, cardW, maxMediaH, inPanel) {
     const inner = cardW - CARD_PAD * 2;
     const kind = kindOf(job);
     const kindWord = T("panel.kind." + kind, {}, { image: "Image", video: "Video", music: "Song" }[kind]);
     const title = job.model || kindWord;
     const end = job.state === "watching" ? now() : Number(job.finishedAt) || now();
-    const metaParts = [PROVIDER_NAME[job.provider] || job.provider];
+    const metaParts = [providerName(job.provider)];
     // A job watched only after it had finished has no real run time: a second or two is not worth showing.
     const ran = end - job.createdAt;
     if (job.state === "watching" || ran >= 3000) {
@@ -1977,6 +2144,7 @@ function create(deps) {
       if (optionsLine) {
         info.push(ui.text("{1}", { size: 11, color: "text-weaker", wrap: true, w: "full", tabular: true }, optionsLine));
       }
+      info.push(...referenceRows(job));
       const presetLine = approvalPresetLine(job);
       if (presetLine) {
         info.push(ui.text("{1}", { size: 11, color: "text-weaker", wrap: true, w: "full" }, presetLine));
@@ -2044,6 +2212,20 @@ function create(deps) {
           ),
         ),
       );
+    } else if (job.state === "unknown") {
+      info.push(
+        ui.text(
+          "{1}",
+          { size: 11, color: "text-weaker", wrap: true, w: "full" },
+          T(
+            "panel.unknown.note",
+            {},
+            "The provider may have made and charged this. Check its dashboard or your balance before you retry; nothing is sent again by itself.",
+          ),
+        ),
+      );
+    } else if (job.state === "completed" && job.downloadError) {
+      info.push(ui.text("{1}", { size: 11, color: "status-warning", wrap: true, w: "full" }, unsavedLine(job)));
     } else if (canRetryJob(job)) {
       info.push(
         ui.text(
@@ -2416,7 +2598,12 @@ function create(deps) {
     const kind = kindOf(job);
     const local = kind === "music" ? firstFile(job, AUDIO_EXT) : kind === "video" ? firstFile(job, VIDEO_EXT) : "";
     if (local) {
-      return () => openFile(local);
+      return () => {
+        if (kind === "music" && typeof deps.playAudio === "function" && deps.playAudio(local) === true) {
+          return;
+        }
+        openFile(local);
+      };
     }
     if (kind === "music" && system && typeof system.OpenExternal === "function") {
       const remote = (job.artifacts || []).find((path) => AUDIO_EXT.test(baseName(path)));
@@ -2715,38 +2902,96 @@ function create(deps) {
   // ---------------------------------------------------------------------------------------------------------------
   // The three bodies. A view is rebuilt from the same jobs; only how they are laid out changes.
 
-  function cardsBody(jobs, width) {
+  // From this many rows on the host builds only the ones in view, so a long history neither lays out nor loads what
+  // nobody is looking at.
+  const VIRTUAL_MIN_ROWS = 12;
+
+  // The scrolling list of a view. Each row is memoized by its own version, so while a job runs only its row is built.
+  // A long list also hands the host only the rows in view (ui.virtualList, contract 1.22).
+  function rowsBody(name, rows, opts, part) {
+    const props = { w: "full", grow: 1, minH: 0, px: 12, pb: 16, gap: opts.gap, key: name };
+    if (rows.length > VIRTUAL_MIN_ROWS && typeof ui.virtualList === "function") {
+      const keys = rows.map(opts.key);
+      return ui.virtualList(
+        Object.assign(props, {
+          count: rows.length,
+          estimatedRowHeight: opts.height,
+          version: [name, opts.width].concat(keys).join("|"),
+          rowVersions: rows.map(opts.version),
+          rowKey: (index) => keys[index],
+          renderRow: (index) => drawRow(() => opts.build(rows[index])),
+        }),
+      );
+    }
+    // The host has no ui.each: each row is its own nested Memo (keyed by the row's identity and version).
+    const keep = part || ((_key, _version, make) => make());
+    const nodes = rows.map((row) => keep("row-" + name + "-" + opts.key(row), opts.version(row), () => opts.build(row)));
+    return ui.col(Object.assign(props, { scrollY: true }), nodes);
+  }
+
+  function isVirtual(count) {
+    return count > VIRTUAL_MIN_ROWS && typeof ui.virtualList === "function";
+  }
+
+  const rowKeyOf = (job) => "job:" + jobKey(job);
+
+  function cardsBody(jobs, width, part) {
     const cardW = Math.max(220, width - 24);
-    return ui.col(
-      { w: "full", grow: 1, minH: 0, scrollY: true, px: 12, pb: 16, gap: 10, key: "cards" },
-      ui.each
-        ? ui.each(
-            jobs,
-            (job) => "job:" + job.provider + ":" + job.jobId,
-            (job) => cardVersion(job, width),
-            (job) => card(job, cardW, CARD_MEDIA_MAX_H, true),
-          )
-        : jobs.map((job) => card(job, cardW, CARD_MEDIA_MAX_H, true)),
+    return rowsBody(
+      "cards",
+      jobs,
+      {
+        gap: 10,
+        height: 300,
+        width: width,
+        key: rowKeyOf,
+        version: (job) => cardVersion(job, width),
+        build: (job) => card(job, cardW, CARD_MEDIA_MAX_H, true),
+      },
+      part,
     );
   }
 
-  function gridBody(jobs, width) {
-    const cols = width >= GRID_MIN_W ? 3 : 2;
+  function gridColumns(width) {
+    return width >= GRID_MIN_W ? 3 : 2;
+  }
+
+  function gridBody(jobs, width, part) {
+    const cols = gridColumns(width);
     const gap = 8;
     const size = Math.max(96, Math.floor((Math.max(120, width - 24) - gap * (cols - 1)) / cols));
     const rows = [];
     for (let i = 0; i < jobs.length; i += cols) {
-      rows.push(
-        ui.row({ w: "full", gap: gap }, jobs.slice(i, i + cols).map((job) => gridTile(job, size))),
-      );
+      rows.push(jobs.slice(i, i + cols));
     }
-    return ui.col({ w: "full", grow: 1, minH: 0, scrollY: true, px: 12, pb: 16, gap: gap, key: "grid" }, rows);
+    return rowsBody(
+      "grid",
+      rows,
+      {
+        gap: gap,
+        height: size,
+        width: width,
+        key: (row) => "row:" + jobKey(row[0]),
+        version: (row) => row.map((job) => jobKey(job) + "=" + cardVersion(job, width, 1)).join(";"),
+        build: (row) => ui.row({ w: "full", gap: gap }, row.map((job) => gridTile(job, size))),
+      },
+      part,
+    );
   }
 
-  function listBody(jobs) {
-    return ui.col(
-      { w: "full", grow: 1, minH: 0, scrollY: true, px: 12, pb: 16, gap: 6, key: "list" },
-      jobs.map((job) => listItem(job)),
+  function listBody(jobs, width, part) {
+    return rowsBody(
+      "list",
+      jobs,
+      {
+        gap: 6,
+        height: 64,
+        width: width,
+        key: (job) => "list:" + jobKey(job),
+        version: (job) => cardVersion(job, width, 1),
+        build: listItem,
+      },
+      part,
     );
   }
 
@@ -2798,7 +3043,7 @@ function create(deps) {
     const kindWord = T("panel.kind." + kind, {}, { image: "Image", video: "Video", music: "Song" }[kind]);
     const filePath = (job.files || []).find((path) => typeof path === "string" && path !== "") || "";
     const folderPath = filePath || job.folder || "";
-    const providerModel = [PROVIDER_NAME[job.provider] || job.provider, job.model || kindWord].filter(Boolean).join(" · ");
+    const providerModel = [providerName(job.provider), job.model || kindWord].filter(Boolean).join(" · ");
     const metaLines = [providerModel];
     const created = dateText(job.createdAt);
     if (created) {
@@ -2939,7 +3184,9 @@ function create(deps) {
     return ui.row({ w: "full", px: 12, pb: 8, gap: 6, align: "center", wrap: true }, row);
   }
 
-  function build(list, width, sessionId, choice, selected) {
+  // `part` memoizes a piece that does not move with the clock; without it (tests) every piece is built.
+  function build(list, width, sessionId, choice, selected, part) {
+    const still = part || ((key, make) => make());
     const { prefs, scope, scoped, jobs } = selected || selectJobs(list, sessionId, choice);
     const counts = kindCounts(scoped);
     // A selection cannot outlive its job (or its public URL); prune it here so the bar never counts it.
@@ -2963,13 +3210,13 @@ function create(deps) {
     } else if (jobs.length === 0) {
       body = filteredEmpty();
     } else if (prefs.view === "grid") {
-      body = gridBody(jobs, width);
+      body = gridBody(jobs, width, still);
     } else if (prefs.view === "list") {
-      body = listBody(jobs);
+      body = listBody(jobs, width, still);
     } else {
-      body = cardsBody(jobs, width);
+      body = cardsBody(jobs, width, still);
     }
-    const children = [header(scoped, prefs, scope, counts, sessionId)];
+    const children = [still("head", () => header(scoped, prefs, scope, counts, sessionId))];
     // Never hide pending approval drafts behind a stale kind/state/favorites filter or grid/list view:
     // pin them right under the header so Generate / Cancel are always one click away.
     if (!detailJob) {
@@ -2977,66 +3224,120 @@ function create(deps) {
       const pinnedApprovals = list.filter((j) => j && j.state === "approval" && !shownSet.has(jobKey(j)));
       if (pinnedApprovals.length > 0) {
         children.push(
-          ui.col(
-            { key: "nyx-pinned-approvals", w: "full", px: 12, pt: 8, gap: 8 },
-            pinnedApprovals.map((j) => cardAt(j, Math.max(220, width - 24))),
+          still("approvals", () =>
+            ui.col(
+              { key: "nyx-pinned-approvals", w: "full", px: 12, pt: 8, gap: 8 },
+              pinnedApprovals.map((j) => cardAt(j, Math.max(220, width - 24))),
+            ),
           ),
         );
       }
     }
     if (!detailJob && selectedKeys.size > 0) {
-      children.push(selectionBar(list));
+      children.push(still("selection", () => selectionBar(list)));
     }
     children.push(body);
     return ui.col({ w: "full", h: "full", fill: "bg-base" }, children);
   }
 
-  function imageKey(job, limit) {
+  // The state of a finished job's previews, for its version. `peek` only looks at the ones already asked for.
+  function imageKey(job, limit, peek) {
     if (job.state !== "completed" || kindOf(job) !== "image") {
       return "";
     }
     const states = [];
     for (const path of job.files || []) {
       if (!IMAGE_EXT.test(baseName(path))) continue;
-      const got = imageFor(path);
-      states.push(got ? (got.pending ? "p" : got.state.status) : "x");
+      if (peek && !localImages.has(path) && !fallbacks.has(path)) {
+        states.push("-");
+      } else {
+        const got = imageFor(path);
+        states.push(got ? (got.pending ? "p" : got.state.status) : "x");
+      }
       if (states.length === (limit || 4)) break;
     }
     return states.join(",");
   }
 
+  // A row of a virtual list is built after the panel's own render, so an image it asks for is new to that render: one
+  // redraw lets the panel follow its state.
+  let redrawAsked = false;
+  function drawRow(build) {
+    const before = localImages.size + fallbacks.size;
+    const node = build();
+    if (localImages.size + fallbacks.size !== before && !redrawAsked && typeof deps.defer === "function") {
+      redrawAsked = true;
+      deps.defer(0, () => {
+        redrawAsked = false;
+        refresh();
+      });
+    }
+    return node;
+  }
+
+  // The host tells whether a video could not be played; the card then offers to open it instead.
+  function videoKey(job) {
+    if (job.state !== "completed" || kindOf(job) !== "video" || !images || typeof images.VideoFailed !== "function") {
+      return "";
+    }
+    const src = videoSourceFor(job, firstFile(job, VIDEO_EXT));
+    return src !== "" && images.VideoFailed(src) === true ? "novideo" : "";
+  }
+
   // A card is rebuilt when its job changes, its image lands, or (while it runs) the clock moves. The jobId is
   // part of it: approving a draft keeps the entry but swaps the draft id for the provider's real one.
-  function cardVersion(job, width) {
+  function cardVersion(job, width, imageLimit) {
     return [
       job.state,
       job.jobId || "",
       job.draftId || "",
       job.finishedAt || 0,
-      (job.files || []).length,
+      (job.files || []).join("<"),
       job.credits === undefined ? "" : job.credits,
       job.error || "",
       job.downloadError || "",
-      job.state === "watching" || job.state === "sending" ? Math.floor(now() / 50) : 0,
-      imageKey(job),
+      job.saveState || "",
+      job.missing ? job.missing.join(",") : "",
+      job.inlineResult === true ? "inline" : "",
+      job.folder || "",
+      job.retryRequest ? "retry" : "",
+      isRunning(job) ? Math.floor(now() / 50) : 0,
+      job.state === "approval" ? approvalCostLine(job) + balanceNoticeOf(job) : "",
+      imageKey(job, imageLimit, peekImages),
+      videoKey(job),
       pendingDelete.has(jobKey(job)) ? "delete" : "",
       isFavoriteJob(job) ? "fav" : "",
       isSelectedJob(job) ? "sel" : "",
       width,
+      look,
     ].join("|");
   }
 
-  function themeKey() {
-    try {
-      const current = theme && typeof theme.Current === "function" ? theme.Current() : null;
-      return `${current && current.id ? current.id : ""}:${isDark() ? "d" : "l"}`;
-    } catch (err) {
-      return "";
-    }
+  function isRunning(job) {
+    return Boolean(job) && (job.state === "watching" || job.state === "sending");
   }
+
+  // The language and the theme: everything drawn depends on them. Read once per render, for all the versions in it.
+  let look = "";
+  function lookNow() {
+    let locale = "";
+    let id = "";
+    try {
+      locale = typeof deps.locale === "function" ? String(deps.locale()) : "";
+      const current = theme && typeof theme.Current === "function" ? theme.Current() : null;
+      id = current && current.id ? current.id : "";
+    } catch (err) {
+      // Drawn as before; the next change of anything else redraws it.
+    }
+    return `${id}:${isDark() ? "d" : "l"}:${locale}`;
+  }
+
+  // While true, versions do not ask for images: the rows of a virtual list ask for their own as they come into view.
+  let peekImages = false;
 
   function render(view, props) {
     frame = new Map();
+    look = lookNow();
     try {
       return renderPanel(view, props);
     } finally {
@@ -3064,26 +3365,36 @@ function create(deps) {
     const sessionId = routed !== "" ? routed : props && typeof props.sessionId === "string" ? props.sessionId : "";
     const choice = readPrefs();
     const selected = selectJobs(list, sessionId, choice);
-    const running = selected.jobs.some((job) => job.state === "watching" || job.state === "sending");
+    const detail = detailKey ? list.filter((job) => jobKey(job) === detailKey) : [];
+    const shown = detail.length > 0 ? detail : selected.jobs;
+    const running = shown.some(isRunning);
     if (running && typeof deps.ensureTicker === "function") {
       deps.ensureTicker();
     }
     // Computing the key starts image reads. Only touch files this view can draw, newest first.
-    const limit = choice.view === "cards" ? 4 : 1;
-    const images = selected.jobs.map((job) => imageKey(job, limit)).join(";");
-    const version = [
+    const limit = choice.view === "cards" || detail.length > 0 ? 4 : 1;
+    const rows = choice.view === "grid" ? Math.ceil(selected.jobs.length / gridColumns(width)) : selected.jobs.length;
+    peekImages = detail.length === 0 && isVirtual(rows);
+    const media = shown.map((job) => imageKey(job, limit, peekImages) + videoKey(job)).join(";");
+    const base = [
       deps.changed ? deps.changed.Version() : 0,
-      running && deps.clock ? deps.clock.Version() : 0,
       width,
-      themeKey(),
-      images,
+      look,
       choice.view + "/" + choice.kind + "/" + choice.scope + "/" + choice.state + "/" + (choice.favoritesOnly ? "fav" : "") + "/" + choice.search,
       detailKey,
       localVersion,
       sessionId,
+      list.map((job) => (job.state === "approval" ? approvalCostLine(job) + balanceNoticeOf(job) : "")).join(""),
     ].join("|");
+    const version = [base, running && deps.clock ? deps.clock.Version() : 0, media].join("|");
     if (view && typeof view.Memo === "function") {
-      return view.Memo("nyx-panel", version, () => build(list, width, sessionId, choice, selected));
+      // The clock is in the root version, but what does not move with it keeps its own (`part`) and is not rebuilt.
+      // part(key, make) caches on base; part(key, extraVersion, make) adds the piece's own version (row cards).
+      const part = (key, makeOrExtra, maybeMake) =>
+        typeof maybeMake === "function"
+          ? view.Memo("nyx-panel-" + key, base + "|" + makeOrExtra, maybeMake)
+          : view.Memo("nyx-panel-" + key, base, makeOrExtra);
+      return view.Memo("nyx-panel", version, () => build(list, width, sessionId, choice, selected, part));
     }
     return build(list, width, sessionId, choice, selected);
   }
@@ -3095,7 +3406,7 @@ function create(deps) {
   // as its own gallery), so the card does not repeat them. Model, provider, run time, cost, file count, folder.
   function compactDone(job) {
     const kind = kindOf(job);
-    const parts = [job.model || T("panel.kind." + kind, {}, kind), PROVIDER_NAME[job.provider] || job.provider];
+    const parts = [job.model || T("panel.kind." + kind, {}, kind), providerName(job.provider)];
     const ran = (Number(job.finishedAt) || now()) - job.createdAt;
     if (ran >= 3000) {
       parts.push(formatDuration(ran));
@@ -3116,6 +3427,9 @@ function create(deps) {
       ]),
       statePill(job),
     ];
+    if (canSaveAgainJob(job)) {
+      row.push(saveAgainButton(job));
+    }
     if (firstFile || job.folder) {
       row.push(
         ui.iconButton({
@@ -3155,19 +3469,25 @@ function create(deps) {
     const list = deps.watcher ? deps.watcher.list() : [];
     // A chat card is pasted with the draft id, and approving swaps the entry's jobId for the provider's: finding
     // by either id keeps the same card alive through approval, sending and watching.
-    const job = list.find((one) => one.provider === ref.provider && (one.jobId === ref.jobId || one.draftId === ref.jobId)) || null;
+    const job =
+      list.find(
+        (one) =>
+          one.provider === ref.provider &&
+          (one.jobId === ref.jobId || one.draftId === ref.jobId || one.pendingId === ref.jobId),
+      ) || null;
     // Outside the memoized build, once per job: the reply's session is given to a job that has none.
     adoptForCodeBlock(job, props && typeof props.sessionId === "string" ? props.sessionId : "");
-    const running = Boolean(job) && job.state === "watching";
+    const running = isRunning(job);
+    if (running && typeof deps.ensureTicker === "function") {
+      deps.ensureTicker();
+    }
+    look = lookNow();
+    // A finished job is one line here, with no picture to ask for.
+    peekImages = true;
     const version = [
       deps.changed ? deps.changed.Version() : 0,
       running && deps.clock ? deps.clock.Version() : 0,
-      job ? job.state : "missing",
-      job ? job.jobId || "" : "",
-      job ? job.draftId || "" : "",
-      job ? job.finishedAt || 0 : 0,
-      job ? (job.files || []).length : 0,
-      themeKey(),
+      job ? cardVersion(job, CODE_BLOCK_WIDTH) : "missing|" + look,
     ].join("|");
     const build = () => {
       if (!job) {
@@ -3181,7 +3501,15 @@ function create(deps) {
     return build();
   }
 
-  return { render, build, card, cardAt, renderCodeBlock };
+  // Saves a search still waiting for its pause; the editor goes with the plugin.
+  function dispose() {
+    saveSearch();
+    if (searchEditorConnection && typeof searchEditorConnection.Disconnect === "function") {
+      searchEditorConnection.Disconnect();
+    }
+  }
+
+  return { render, build, card, cardAt, renderCodeBlock, dispose };
 }
 
 // Luau leaves a nil field out of a props table; strict props want it absent too.

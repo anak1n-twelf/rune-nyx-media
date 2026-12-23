@@ -5,8 +5,8 @@
 // Workspace.ListDirAsync is confined to the workspace, so it cannot see the download folder. Like
 // lib/download.js, this module uses the host's Process service: one powershell.exe call lists the files and
 // their modified time (milliseconds since 1970-01-01 UTC), one per line as "fullPath|milliseconds".
-// The folder is passed inside a single-quoted PowerShell literal after rejecting any quote or newline, so the
-// folder text can never break out of the script.
+// The script is constant and the folder travels in an environment variable, so no folder text is ever read as code.
+// The listing is written as UTF-8, which is what the host reads: the console's own code page broke accented paths.
 
 const download = require("./download");
 
@@ -77,37 +77,35 @@ function parseListing(stdout) {
   return out;
 }
 
-// The folder must be a valid download folder and must not carry a quote or newline that could break out of
-// the single-quoted PowerShell literal.
+// The folder must be a valid download folder on one line (the listing is one path per line).
 function checkFolderForListing(folder) {
   if (typeof folder !== "string" || folder.trim() === "") {
     throw new Error("the download folder is empty; set one in Settings › Nyx Media");
   }
-  if (folder.includes("'") || /[\r\n]/.test(folder)) {
-    throw new Error("the download folder contains a single quote or a newline and cannot be listed safely");
+  if (/[\r\n]/.test(folder.trim())) {
+    throw new Error("the download folder contains a newline and cannot be listed");
   }
   return download.checkFolder(folder);
 }
 
-function listingScript(folder) {
-  const safe = checkFolderForListing(folder);
-  return (
-    "Get-ChildItem -LiteralPath '" +
-    safe +
-    "' -File | ForEach-Object { $_.FullName + '|' + [int64]($_.LastWriteTimeUtc - [datetime]'1970-01-01').TotalMilliseconds }"
-  );
-}
+const LISTING_SCRIPT =
+  "$ErrorActionPreference = 'Stop'; " +
+  "$out = New-Object IO.StreamWriter([Console]::OpenStandardOutput(), (New-Object Text.UTF8Encoding $false)); " +
+  "Get-ChildItem -LiteralPath $env:NYX_FOLDER -File | ForEach-Object { " +
+  "$out.WriteLine($_.FullName + '|' + [int64]($_.LastWriteTimeUtc - [datetime]'1970-01-01').TotalMilliseconds) }; " +
+  "$out.Flush()";
 
 // Lists the files in the folder through the host Process service. Returns the parsed entries
 // [{ path, mtime }]. Throws when the host has no Process service or the command fails.
 async function listFolder(folder, processService) {
-  const script = listingScript(folder);
+  const safe = checkFolderForListing(folder);
   if (!processService || typeof processService.RunAsync !== "function") {
     throw new Error("the host has no Process service, so the download folder cannot be listed");
   }
   const output = await processService.RunAsync({
     program: "powershell.exe",
-    args: ["-NoProfile", "-NonInteractive", "-Command", script],
+    args: ["-NoProfile", "-NonInteractive", "-Command", LISTING_SCRIPT],
+    env: { NYX_FOLDER: safe },
     timeout: 30,
   });
   if (!output || !(output.ok === true || output.code === 0)) {
@@ -124,7 +122,7 @@ module.exports = {
   stemOf,
   extensionOf,
   checkFolderForListing,
-  listingScript,
+  LISTING_SCRIPT,
   listFolder,
   IMAGE_EXTENSIONS,
   VIDEO_EXTENSIONS,

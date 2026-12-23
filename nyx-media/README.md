@@ -8,7 +8,7 @@ that spends money. By default nothing is spent until the user presses **Generate
 returns, refusing the call unless it passes `confirmSpend: true`.
 
 **Platform:** Windows only (downloads use `curl.exe` and `nyx-fetch.exe`, deleting uses the Windows Recycle
-Bin), on the official OpenCode Rune app with JavaScript plugins (contract 1.22). Current version: **0.13.0**
+Bin), on the official OpenCode Rune app with JavaScript plugins (contract 1.22). Current version: **0.14.0**
 (see [CHANGELOG.md](CHANGELOG.md)).
 
 ## Installation
@@ -31,7 +31,7 @@ Settings › Nyx Media has one section per provider (reAPI, CometAPI, Google Gem
   and validated, written to the OS keyring as `nyx.<provider>.apiKey`, and the field is
   cleared. The key is never shown again, and an error line appears if the write fails.
 - a **status line**, *Configured* or *Not configured*, read from the keyring — never the value.
-- **Delete**, which removes the key from the keyring and reloads the status.
+- **Delete**, which asks for confirmation and then removes the key from the keyring and reloads the status.
 - **Check**, which validates the stored key with one free, read-only GET (below) and shows the status and
   its note. This is the only button that sends a key anywhere. Check uses the host Http service
   (`ctx.GetService("Http")`), with global `fetch` only as a fallback.
@@ -52,7 +52,7 @@ the model provider. The chat tools read the same keyring entries.
 
 ## Tools
 - `nyx_media_key_status(provider)` — `{ provider, configured }`.
-- `nyx_media_delete_key(provider)` — removes the stored key.
+- `nyx_media_delete_key(provider)` — asks for confirmation in an app dialog, then removes the stored key (returns `deleted: false` with a note if declined or still waiting).
 - `nyx_media_build_request(provider, kind, model, prompt, options)` — pure: returns
   `{ method, url, headers, body, poll }` with `Authorization: Bearer <redacted>`.
 - `nyx_media_check_key(provider)` — validates the stored key with **one free, read-only GET**
@@ -96,8 +96,9 @@ Generation is two short calls, because the host cuts a tool call at 30 to 45 s:
 The agent rarely needs step 2: `nyx_media_generate` also starts the background watch, which polls the job,
 saves the files and notifies when it ends.
 
-If the create call times out or answers without a job id, the error says so plainly: the provider may still
-have created and charged the job, so check its dashboard or balance before sending the same request again.
+If the create call times out, gets a 5xx or answers without a job id, the error says so plainly and the job is
+stored as **Not confirmed** (`unknown`): the provider may still have created and charged it. Nothing is retried
+automatically, and Retry on it asks for confirmation first.
 
 The plugin calls the providers **directly** from the host's Http service (`ctx.GetService("Http")`), with
 `fetch` only as a fallback. The host Http path sends the HTTP method and the body: a string as `body`, a JSON
@@ -138,7 +139,9 @@ sound.
 `node test/watch.test.js` — the background watcher: budgets, errors, history limit, resume.
 `node test/approval.test.js` — the approval card: a draft with nothing sent, an unknown model and a missing key
 refused before any draft, approval off with and without `confirmSpend`, and Generate sending exactly one POST.
-`node test/panel.test.js` — the side panel and chat card states.
+`node test/panel.test.js` — the side panel and chat card states, open/reveal, references, memo and virtual list.
+`node test/overhaul.test.js` — HTTP/bytes failures, unknown outcomes, Kling/Flux/Google shapes, download secrets,
+  save retries and multi-window claims.
 `node test/build-request.test.js` — the 19 builders, no network.
 `node test/check-key.test.js` — the key check against a local 127.0.0.1 mock: 200, 401, timeout, redaction.
 `node test/settings.test.js` — the Settings page with `@opencode/plugin` and `@opencode/ui` stubbed and an
@@ -160,7 +163,7 @@ None of them needs an npm install, a real key or a provider. `NYX_BASE_REAPI`, `
 ## Downloads and balance (0.2.0)
 
 - `nyx_media_job_status` saves a completed job's files to the download folder (default `Downloads\nyx-media`, set in Settings › Nyx Media). Pass `download: false` to skip. `nyx_media_download` saves any artifact URLs, or looks a job up first.
-- Files are written by `curl.exe` through Rune's Process service, because the Http service returns text only. No API key or other credential is ever sent to a file server.
+- Files are written by `nyx-fetch` or `curl.exe` through Rune's Process service. No API key or other credential is sent to a file server, with one exception: Google's own API key is sent only to `generativelanguage.googleapis.com` to fetch the Google videos it made (never to a redirect host). The proxy and that key travel to curl on stdin, not in its command line.
 - Some networks cut the TLS connection to reAPI's artifact host `file.deepytb.com` by its server name (SNI). Only clients with ECH, such as Firefox, get through; curl, Node and Rune's Http do not. For those networks, set a **download proxy** (an http forward proxy you control) in Settings: it is used only for that host. The proxy URL is kept in the keyring.
 - Settings shows the reAPI and CometAPI balance (one free GET), with Refresh. It also refreshes after Check and whenever a job completes. CometAPI's balance is read from `GET https://api.cometapi.com/api/user/self/stats` (field `data.balance`). That endpoint needs a **personal access token** with Usage → View, not the API key: create it in Console → Personal Settings, paste it in the "Usage token" field under CometAPI in Settings, and it is stored as `nyx.cometapi.usageToken` in the keyring. The token goes in the Authorization header raw, without `Bearer`.
 
@@ -311,8 +314,8 @@ from its folder for full resolution. Rune handles the chat gallery separately.
   history limit; the state select filters by approval/sending/watching/finished states.
 - **Retry, check again, stop watching — three different honest actions.** **Retry generation** on a failed,
   timed-out, errored or locally stopped job creates a *new* approval draft from its sanitised snapshot
-  (bounded sizes, credential-shaped keys and Bearer strings dropped, long reference URLs kept whole up to
-  4096 chars); it sends nothing by itself. **Check again** spends one free status GET to settle a doubtful
+  (credential-shaped keys and Bearer strings dropped, the builders' full limits kept; a request too big for a
+  snapshot keeps none, so Retry is not offered with a shortened copy); it sends nothing by itself. **Check again** spends one free status GET to settle a doubtful
   job. **Stop watching** only stops this plugin from polling: no provider cancel endpoint is verified for
   any provider, so none is called and nothing claims the provider cancelled the job — it may still finish
   and still be charged. **Cancel** remains only for a draft still awaiting approval, before anything is sent.

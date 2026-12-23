@@ -77,9 +77,9 @@ function create(ctx, deps) {
 
   // A locale string when the host has one, the English fallback otherwise: a key the locales do not carry yet
   // (the host's T returns the key, and the test stub throws) must not break the page.
-  function say(key, fallback) {
+  function say(key, fallback, args) {
     try {
-      const text = t(key);
+      const text = t(key, args);
       if (typeof text === "string" && text !== key) {
         return text;
       }
@@ -96,6 +96,19 @@ function create(ctx, deps) {
       return;
     }
     Promise.resolve().then(fn);
+  }
+
+  // An action the user must confirm first. The host's dialog comes in through deps.confirm.
+  function afterConfirm(spec, action) {
+    if (typeof deps.confirm !== "function") {
+      action();
+      return;
+    }
+    spawn(async () => {
+      if (await deps.confirm(Object.assign({ destructive: true }, spec))) {
+        action();
+      }
+    });
   }
 
   function message(error) {
@@ -118,15 +131,45 @@ function create(ctx, deps) {
     state.reading[provider] = true;
     spawn(async () => {
       let configured = false;
+      let error;
       try {
         const value = await secrets.GetAsync(deps.secretName(provider));
         configured = typeof value === "string" && value.length > 0;
       } catch (err) {
-        state.error[provider] = t("error.keyring");
+        error = t("error.keyring");
       }
       state.reading[provider] = false;
-      state.stored[provider] = configured;
+      // A key saved or deleted meanwhile already said what is stored.
+      if (state.stored[provider] === undefined) {
+        state.stored[provider] = configured;
+        state.error[provider] = error;
+      }
       changed.Fire();
+    });
+  }
+
+  // Whether something on the page was never read. Drawing only asks; wantStatus reads, in a task of its own.
+  function needsStatus() {
+    return (
+      providers.PROVIDERS.some(
+        (provider) =>
+          (state.stored[provider] === undefined && state.reading[provider] !== true) ||
+          (state.stored[provider] === true && hasBalance(provider) && state.balance[provider] === undefined),
+      ) ||
+      Boolean(usageSecret && state.usageStored === undefined) ||
+      Boolean(downloads && state.proxy === undefined)
+    );
+  }
+
+  let statusAsked = false;
+  function askStatus() {
+    if (statusAsked || !needsStatus()) {
+      return;
+    }
+    statusAsked = true;
+    spawn(() => {
+      statusAsked = false;
+      wantStatus();
     });
   }
 
@@ -184,22 +227,30 @@ function create(ctx, deps) {
     // CometAPI reads its balance with the usage token; every other provider with its API key.
     const isCometApi = provider === "cometapi";
     const secretName = isCometApi ? usageSecret : deps.secretName(provider);
+    // A key saved or deleted meanwhile dropped this entry: its answer belongs to the old key.
+    const settle = (next) => {
+      if (state.balance[provider] === entry) {
+        state.balance[provider] = next;
+      }
+    };
     entry.promise = (async () => {
       try {
         const value = secretName ? await secrets.GetAsync(secretName) : null;
         if (typeof value !== "string" || value.length === 0) {
-          state.balance[provider] = {
+          settle({
             loading: false,
             error: t(isCometApi ? "balance.noUsageToken" : "check.noKey"),
-          };
+          });
         } else {
           const result = await deps.balance.fetchBalance(provider, value, { http: deps.http });
-          state.balance[provider] = result.ok
-            ? { loading: false, value: result.balance }
-            : { loading: false, value: entry.value, error: result.error };
+          settle(
+            result.ok
+              ? { loading: false, value: result.balance }
+              : { loading: false, value: entry.value, error: result.error },
+          );
         }
       } catch (err) {
-        state.balance[provider] = { loading: false, value: entry.value, error: message(err) };
+        settle({ loading: false, value: entry.value, error: message(err) });
       }
       changed.Fire();
     })();
@@ -251,10 +302,26 @@ function create(ctx, deps) {
     return run(provider, "deleting", async (secrets) => {
       await secrets.DeleteAsync(deps.secretName(provider));
       editors[provider].SetText("");
-      state.stored[provider] = false;
-      state.check[provider] = undefined;
-      state.balance[provider] = undefined;
+      forget(provider);
     });
+  }
+
+  function forget(provider) {
+    state.stored[provider] = false;
+    state.check[provider] = undefined;
+    state.balance[provider] = undefined;
+  }
+
+  function askRemove(title, action) {
+    afterConfirm(
+      {
+        title: title,
+        body: say("deleteKey.body", "The key cannot be recovered from here."),
+        confirmLabel: t("action.delete"),
+        cancelLabel: say("panel.approval.cancel", "Cancel"),
+      },
+      action,
+    );
   }
 
   // Saves or deletes CometAPI's usage token. The value is read from the editor and cleared; it is never kept here.
@@ -565,7 +632,8 @@ function create(ctx, deps) {
           size: "small",
           loading: state.deleting[provider] === true,
           disabled: !configured,
-          onPress: () => remove(provider),
+          onPress: () =>
+            askRemove(say("deleteKey.title", "Delete the key?", { provider: t("provider." + provider) }), () => remove(provider)),
         }),
       ]),
       ui.row({ key: "nyx-status-" + provider, gap: 6, align: "center" }, [
@@ -723,7 +791,8 @@ function create(ctx, deps) {
                 size: "small",
                 loading: state.usageDeleting.cometapi === true,
                 disabled: !stored,
-                onPress: () => deleteUsage(),
+                onPress: () =>
+                  askRemove(say("deleteKey.title", "Delete the key?", { provider: t("usage.field") }), () => deleteUsage()),
               }),
             ]),
             ui.text(stored ? t("usage.configured") : t("usage.notConfigured"), {
@@ -988,16 +1057,35 @@ function create(ctx, deps) {
     return rows.length ? nativeList(say("defaults.title", "Default models"), rows) : null;
   }
 
-  function render(_view) {
-    // Read the signal so the page redraws as a read, a save, a delete, a check or a balance lands.
-    const _ = changed.Version();
+  // Everything the page draws: the signal covers this module's state, the rest is what other windows can change.
+  function version() {
+    return [
+      changed.Version(),
+      typeof deps.look === "function" ? deps.look() : "",
+      deps.secrets() ? "keyring" : "",
+      downloads ? downloads.folder() : "",
+      approvalOn(),
+      composerPillOn(),
+      composerToolbarOn(),
+      deps.openaiMode && typeof deps.openaiMode.get === "function" ? deps.openaiMode.get() : "",
+      deps.defaultsStore ? deps.defaultsStore.get() : "",
+    ].join("|");
+  }
+
+  function render(view) {
+    if (deps.secrets()) {
+      askStatus();
+    }
+    return view && typeof view.Memo === "function" ? view.Memo("nyx-media-settings", version(), build) : build();
+  }
+
+  function build() {
     if (!deps.secrets()) {
       return ui.col({ key: "nyx-media-settings", gap: 16, pb: 24 }, [
         interfaceSection(),
         ui.text(t("page.unavailable"), { size: 12, color: "status-danger", wrap: true }),
       ]);
     }
-    wantStatus();
     // Where the generations are saved comes first, then how a generation is approved, then defaults, then provider keys.
     const children = [ui.text(t("page.intro"), { size: 12, color: "text-weak", wrap: true }), interfaceSection()];
     if (downloads) {
@@ -1028,6 +1116,11 @@ function create(ctx, deps) {
     render: render,
     entries: entries,
     refreshBalance: refreshBalance,
+    // A key deleted by the agent's tool.
+    keyDeleted: (provider) => {
+      forget(provider);
+      changed.Fire();
+    },
     // For tests.
     _actions: { save, remove, runCheck, saveFolder, saveProxy, deleteProxy, openFolder, rebuildFolder, saveUsage, deleteUsage, setApproval, setComposerPill, setComposerToolbar },
     _state: state,

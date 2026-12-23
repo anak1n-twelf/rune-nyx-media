@@ -99,6 +99,14 @@ function makeCtx(options) {
       return store.delete(name);
     },
   };
+  const confirm = {
+    calls: [],
+    answer: opts.confirmAnswer !== false,
+    ConfirmAsync: async (spec) => {
+      confirm.calls.push(spec);
+      return confirm.answer;
+    },
+  };
   const ctx = {
     contract: "1.15",
     AddSettingsPage: (spec) => {
@@ -145,10 +153,13 @@ function makeCtx(options) {
           },
         };
       }
+      if (name === "Dialog") {
+        return confirm;
+      }
       throw new Error("no service " + name);
     },
   };
-  return { ctx: ctx, pages: pages, tools: tools, editors: editors, secrets: secrets, store: store, values: values, signal: signal };
+  return { ctx: ctx, pages: pages, tools: tools, editors: editors, secrets: secrets, store: store, values: values, signal: signal, confirm: confirm };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -404,10 +415,18 @@ async function main() {
     assert.ok(texts(after).join("\n").includes("apiKey must be 1 to 2560 bytes"));
   });
 
-  await test("delete: the key is removed through the Secrets service and the status reloads", async () => {
+  await test("delete: asks first, and the key is removed through the Secrets service and the status reloads", async () => {
     const tree = page.render(undefined, 420);
     await tick();
+    host.confirm.answer = false;
     await byKey(tree, "button", "nyx-delete-reapi").props.onPress();
+    await tick();
+    assert.strictEqual(host.secrets.calls.filter((call) => call.call === "DeleteAsync").length, 0, "a declined dialog deletes nothing");
+    assert.ok(host.confirm.calls.length >= 1 && host.confirm.calls[0].destructive === true, "the dialog is destructive");
+    host.confirm.answer = true;
+    await byKey(tree, "button", "nyx-delete-reapi").props.onPress();
+    await tick();
+    await tick();
     const deletes = host.secrets.calls.filter((call) => call.call === "DeleteAsync");
     assert.strictEqual(deletes.length, 1);
     assert.strictEqual(deletes[0].name, "nyx.reapi.apiKey");
@@ -534,6 +553,38 @@ async function main() {
     assert.ok(!JSON.stringify(calls).includes(SECRET), "the API key is never sent to the balance endpoint");
     assert.strictEqual(h.store.get("nyx.cometapi.usageToken"), USAGE);
     assert.ok(!shown.includes(USAGE) && !shown.includes(SECRET), "no secret in the page");
+  });
+
+  await test("balance: an answer from the old key never overwrites the new key's balance", async () => {
+    const resolvers = [];
+    const httpStub = { FetchAsync: () => new Promise((resolve) => resolvers.push(resolve)) };
+    const h = makeCtx({ http: httpStub });
+    require("../init.js")(h.ctx);
+    const p = h.pages[0];
+    let tree = p.render(undefined, 420);
+    await tick();
+    byKey(tree, "field", "nyx-field-reapi").props.editor.SetText(SECRET);
+    await byKey(tree, "button", "nyx-save-reapi").props.onPress();
+    tree = p.render(undefined, 420);
+    await tick();
+    await tick();
+    assert.strictEqual(resolvers.length, 1, "the first balance read is pending");
+    byKey(tree, "field", "nyx-field-reapi").props.editor.SetText(SECRET);
+    await byKey(tree, "button", "nyx-save-reapi").props.onPress();
+    tree = p.render(undefined, 420);
+    await tick();
+    await tick();
+    assert.strictEqual(resolvers.length, 2, "saving a new key starts a new balance read");
+    resolvers[1]({ ok: true, status: 200, text: JSON.stringify({ balance: 222 }) });
+    await tick();
+    await tick();
+    let shown = texts(p.render(undefined, 420)).join("\n");
+    assert.ok(shown.includes("Balance: 222"), shown);
+    resolvers[0]({ ok: true, status: 200, text: JSON.stringify({ balance: 111 }) });
+    await tick();
+    await tick();
+    shown = texts(p.render(undefined, 420)).join("\n");
+    assert.ok(shown.includes("Balance: 222") && !shown.includes("Balance: 111"), "the old answer is ignored: " + shown);
   });
 
   await test("no keyring: the interface switches and one text line, and no key field at all", async () => {

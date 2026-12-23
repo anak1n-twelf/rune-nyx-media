@@ -428,7 +428,8 @@ function harness(options) {
     }
   });
 
-  await test("sanitizeRequest: bounds sizes and depth, drops credential-shaped keys and Bearer strings", () => {
+  await test("sanitizeRequest: keeps builders' full sizes, drops credentials, and refuses an oversized request whole", () => {
+    const longUrl = "https://cdn.example.com/" + "a".repeat(600) + ".png";
     const snap = watch.sanitizeRequest({
       kind: "image",
       model: "m1",
@@ -439,24 +440,35 @@ function harness(options) {
         nested: { token: "TEST-SECRET-123", quality: "high", note: "Bearer abc.def" },
         list: Array.from({ length: 25 }, () => "x"),
         long: "y".repeat(600),
-        longUrl: "https://cdn.example.com/" + "a".repeat(600) + ".png",
-        deep: { a: { b: { c: { d: "too deep" } } } },
+        longUrl: longUrl,
         bad: Infinity,
         fn: () => "no",
       },
     });
-    assert.strictEqual(snap.prompt.length, watch.RETRY_PROMPT_MAX);
+    assert.strictEqual(snap.prompt.length, 5000, "5000-character lyrics are not truncated");
     assert.deepStrictEqual(snap.options.size, "1024x1024");
     assert.ok(!JSON.stringify(snap).includes("TEST-SECRET-123"), "no secret survives sanitising");
     assert.ok(!JSON.stringify(snap).includes("Bearer"), "no Bearer string survives");
     assert.deepStrictEqual(snap.options.nested, { quality: "high" });
-    assert.strictEqual(snap.options.list.length, 16);
-    assert.strictEqual(snap.options.long.length, 500);
-    assert.strictEqual(snap.options.longUrl.length, 628, "a long reference URL is kept whole, not truncated mid-token");
-    assert.ok(snap.options.longUrl.endsWith(".png"), "the URL tail survives sanitising");
-    assert.ok(!JSON.stringify(snap.options.deep).includes("too deep"), "beyond the depth cap is dropped");
+    assert.strictEqual(snap.options.list.length, 25);
+    assert.strictEqual(snap.options.long.length, 600);
+    assert.strictEqual(snap.options.longUrl, longUrl, "a long reference URL is kept whole");
     assert.strictEqual(snap.options.bad, undefined);
     assert.strictEqual(snap.options.fn, undefined);
+    // Silent clipping would send the user a different request: too big means no snapshot, so Retry is not offered.
+    assert.strictEqual(watch.sanitizeRequest({ kind: "image", model: "m", prompt: "p".repeat(watch.RETRY_PROMPT_MAX + 1) }), null);
+    assert.strictEqual(
+      watch.sanitizeRequest({ kind: "image", model: "m", prompt: "x", options: { long: "y".repeat(8001) } }),
+      null,
+    );
+    assert.strictEqual(
+      watch.sanitizeRequest({ kind: "image", model: "m", prompt: "x", options: { list: Array.from({ length: 65 }, () => "x") } }),
+      null,
+    );
+    assert.strictEqual(
+      watch.sanitizeRequest({ kind: "image", model: "m", prompt: "x", options: { deep: { a: { b: { c: { d: "too deep" } } } } } }),
+      null,
+    );
     assert.strictEqual(watch.sanitizeRequest({ kind: "audio", model: "m", prompt: "x" }), null);
     assert.strictEqual(watch.sanitizeRequest({ kind: "image", model: " ", prompt: "x" }), null);
     assert.strictEqual(watch.sanitizeRequest({ kind: "image", model: "m", prompt: "  " }), null);

@@ -20,6 +20,32 @@ const DEFAULT_TIMEOUT_MS = 15000;
 const BODY_LIMIT = 2048; // bytes kept from a body, per the milestone: 2 KB
 const JSON_LIMIT = 65536; // a bigger body is text only
 
+// A byte body to text. Latin-1 first, in chunks, because a multi-megabyte base64 answer is pure ASCII and a
+// loop over every byte would hold the window; only a body that really has other characters is decoded as UTF-8.
+const DECODE_CHUNK = 8192;
+function textOfBytes(bytes) {
+  const parts = [];
+  for (let i = 0; i < bytes.length; i += DECODE_CHUNK) {
+    parts.push(String.fromCharCode.apply(null, bytes.slice(i, i + DECODE_CHUNK)));
+  }
+  const raw = parts.join("");
+  if (!/[\u0080-\u00ff]/.test(raw)) {
+    return raw;
+  }
+  return raw.replace(/[\u00c2-\u00df][\u0080-\u00bf]|[\u00e0-\u00ef][\u0080-\u00bf]{2}|[\u00f0-\u00f4][\u0080-\u00bf]{3}/g, (seq) => {
+    const a = seq.charCodeAt(0);
+    let code = seq.length === 2 ? a & 0x1f : seq.length === 3 ? a & 0x0f : a & 0x07;
+    for (let i = 1; i < seq.length; i += 1) {
+      code = code * 64 + (seq.charCodeAt(i) & 0x3f);
+    }
+    if (code < 0x10000) {
+      return String.fromCharCode(code);
+    }
+    code -= 0x10000;
+    return String.fromCharCode(0xd800 + Math.floor(code / 1024), 0xdc00 + (code % 1024));
+  });
+}
+
 function scrubString(value, secret) {
   if (typeof value !== "string" || !secret) {
     return value;
@@ -48,7 +74,8 @@ function scrubJson(value, secret) {
   return value;
 }
 
-// options: { method, url, headers, body, secret, timeoutMs }
+// options: { method, url, headers, body, secret, timeoutMs, maxJsonBytes, largeBody }
+// largeBody asks the host for the answer as bytes: its text mode stops at 16 MiB, below a 4K or 8K image in base64.
 // hostHttp: the host's Http service, or null/undefined to use global fetch.
 // Returns { status, ok, json, text, error }: status 0 and error set when no answer arrived.
 //
@@ -116,6 +143,9 @@ async function request(options, hostHttp) {
       } else if (carriesBody && body !== null) {
         call.body = body;
       }
+      if (opts.largeBody === true) {
+        call.responseType = "bytes";
+      }
       res = await hostHttp.FetchAsync(call);
     } catch (err) {
       return failed((err && err.message) || err);
@@ -123,7 +153,16 @@ async function request(options, hostHttp) {
     if (!res || typeof res !== "object") {
       return failed("the Http service returned no answer object");
     }
-    const raw = typeof res.text === "string" ? res.text : "";
+    // The host does not throw when nobody answers: it resolves with status 0 and says why in `error`.
+    if (typeof res.status !== "number" || res.status <= 0) {
+      return failed(res.error || "no answer");
+    }
+    const hasBytes = Boolean(res.bytes && typeof res.bytes.length === "number" && res.bytes.length > 0);
+    const raw = hasBytes ? textOfBytes(res.bytes) : typeof res.text === "string" ? res.text : "";
+    // The headers arrived but the body did not (cut, or over the host's limit): the POST may have been charged.
+    if (res.error && raw === "") {
+      return failed(res.error);
+    }
     return finish(raw, res.status);
   }
 
@@ -164,4 +203,4 @@ async function request(options, hostHttp) {
   return finish(raw, response.status);
 }
 
-module.exports = { request, DEFAULT_TIMEOUT_MS, BODY_LIMIT };
+module.exports = { request, textOfBytes, DEFAULT_TIMEOUT_MS, BODY_LIMIT };

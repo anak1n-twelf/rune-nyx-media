@@ -215,10 +215,12 @@ function harness(options) {
     const h = harness({});
     const draftJob = h.watcher.draft({ provider: "reapi", kind: "image", model: "m1", prompt: "a cat" });
     const failedJob = await h.watcher.approve("reapi", draftJob.draftId, async () => ({ jobId: "../evil" }));
-    assert.strictEqual(failedJob.state, "failed");
+    assert.strictEqual(failedJob.state, "unknown", "an unusable answer does not prove nothing was charged");
     assert.ok(/invalid jobId/.test(failedJob.error), failedJob.error);
     assert.strictEqual(failedJob.request, undefined);
     assert.strictEqual(h.stored()[0].jobId, draftJob.draftId, "the draft id stays until a real jobId replaces it");
+    assert.strictEqual(h.watcher.retry("reapi", draftJob.draftId), null, "retrying an unknown outcome needs confirmation");
+    assert.ok(h.watcher.retry("reapi", draftJob.draftId, { confirmed: true }));
     await h.settle();
     assert.strictEqual(h.watcher.watchingCount(), 0);
   });
@@ -355,10 +357,10 @@ function harness(options) {
     h.watcher.resume();
     await h.settle();
     const sending = h.stored().find((job) => job.jobId === "draft-send");
-    assert.strictEqual(sending.state, "failed");
+    assert.strictEqual(sending.state, "unknown", "an interrupted send may have been charged, so it is not a plain failure");
     assert.strictEqual(
       sending.error,
-      "the app closed while this job was being sent; check the provider's dashboard or balance before generating it again",
+      "the app or its window closed while this job was being sent; check the provider's dashboard or balance before generating it again",
     );
     assert.strictEqual(typeof sending.finishedAt, "number");
     assert.strictEqual(sending.request, undefined, "the interrupted request is dropped, never sent again");
@@ -427,11 +429,12 @@ function harness(options) {
     h.watcher.resume();
     await h.settle();
     const failedJob = h.stored()[0];
-    assert.strictEqual(failedJob.state, "failed");
+    assert.strictEqual(failedJob.state, "unknown");
     assert.strictEqual(failedJob.request, undefined);
     assert.deepStrictEqual(failedJob.retryRequest, { kind: "image", model: "m", prompt: "maybe sent", options: { size: "512x512" } });
     assert.ok(!JSON.stringify(h.stored()).includes("TEST-SECRET-123"));
-    const fresh = h.watcher.retry("reapi", "draft-send");
+    assert.strictEqual(h.watcher.retry("reapi", "draft-send"), null, "no retry of an interrupted send without confirmation");
+    const fresh = h.watcher.retry("reapi", "draft-send", { confirmed: true });
     assert.ok(fresh);
     assert.strictEqual(fresh.state, "approval", "a fresh draft, never an automatic resend of the interrupted POST");
     assert.deepStrictEqual(h.state.polls, []);

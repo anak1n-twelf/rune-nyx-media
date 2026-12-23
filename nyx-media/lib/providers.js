@@ -49,8 +49,20 @@ const REAPI = BASE_URLS.reapi;
 const COMET = BASE_URLS.cometapi;
 const OPENAI = BASE_URLS.openai;
 const GOOGLE = BASE_URLS.google;
-// Fixed so a preview body is reproducible; a real send should use a fresh boundary.
-const BOUNDARY = "nyx-media-preview-boundary";
+// Fresh for every body, and checked against the values: with a fixed one a prompt could close its own part and add a
+// field (a longer video than the one approved).
+function freshBoundary(values) {
+  for (;;) {
+    let token = "";
+    while (token.length < 32) {
+      token += Math.floor(Math.random() * 36).toString(36);
+    }
+    const boundary = "nyx-media-" + token;
+    if (!values.some((value) => value.includes(boundary))) {
+      return boundary;
+    }
+  }
+}
 
 // ---------------------------------------------------------------------------- validation
 
@@ -1044,16 +1056,17 @@ function cometKling4Body(wire, prompt, options) {
 }
 
 function multipart(fields) {
+  const boundary = freshBoundary(Object.keys(fields).map((name) => String(fields[name])));
   const lines = [];
   for (const [name, value] of Object.entries(fields)) {
-    lines.push("--" + BOUNDARY);
+    lines.push("--" + boundary);
     lines.push(`Content-Disposition: form-data; name="${name}"`);
     lines.push("");
     lines.push(String(value));
   }
-  lines.push("--" + BOUNDARY + "--");
+  lines.push("--" + boundary + "--");
   lines.push("");
-  return lines.join("\r\n");
+  return { body: lines.join("\r\n"), boundary: boundary };
 }
 
 // Seedance 2.6 shares this multipart form with 2.5, minimax and veo. UNVERIFIED: CometAPI's public model
@@ -1128,6 +1141,8 @@ function isLocalImagePath(value) {
   const trimmed = value.trim();
   if (trimmed === "" || /[\r\n'"]/.test(trimmed) || trimmed.includes("..")) return false;
   if (!LOCAL_IMAGE_EXT.test(trimmed)) return false;
+  // Two leading separators name a network share: reading one would sign in to another computer.
+  if (/^[\\/]{2}/.test(trimmed)) return false;
   return /^[A-Za-z]:[\\/]/.test(trimmed) || trimmed.startsWith("/");
 }
 
@@ -1300,7 +1315,8 @@ function pollUrlFor(provider, kind, model) {
   if (provider === "google") {
     if (kind === "video") {
       if (typeof model === "string" && /^veo-/i.test(model.trim())) {
-        return { method: "GET", url: GOOGLE + "/operations/{id}" };
+        // The operation's full name is models/{model}/operations/{id}; the job keeps its last part only.
+        return { method: "GET", url: GOOGLE + "/models/" + encodeURIComponent(model.trim()) + "/operations/{id}" };
       }
       return { method: "GET", url: GOOGLE + "/interactions/{id}" };
     }
@@ -1313,8 +1329,8 @@ function jsonHeaders() {
   return { Authorization: REDACTED, "Content-Type": "application/json" };
 }
 
-function multipartHeaders() {
-  return { Authorization: REDACTED, "Content-Type": `multipart/form-data; boundary=${BOUNDARY}` };
+function multipartHeaders(boundary) {
+  return { Authorization: REDACTED, "Content-Type": `multipart/form-data; boundary=${boundary}` };
 }
 
 function buildRequest(input) {
@@ -1430,8 +1446,9 @@ function buildRequest(input) {
         model = "seedance-2.6";
       }
       url = COMET + "/v1/videos";
-      body = cometVideoForm(model, prompt, options);
-      headers = multipartHeaders();
+      const form = cometVideoForm(model, prompt, options);
+      body = form.body;
+      headers = multipartHeaders(form.boundary);
     } else {
       fail(
         `unsupported cometapi video model ${JSON.stringify(model)}; known: seedance-2-5, seedance-2.6, ` +

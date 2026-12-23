@@ -118,7 +118,8 @@ loops con tonalidad y tempo.
   la barra **Nyx: N en marcha** del composer se oculta al momento, sin reiniciar, y sigue apareciendo solo con
   trabajos en curso cuando está activada).
 - **Una sección por proveedor**: pega la clave una vez (va al llavero y el campo se vacía), **Check** con una
-  petición gratuita de solo lectura, **Delete**, y el saldo cuando el proveedor lo da.
+  petición gratuita de solo lectura, **Delete** (pide confirmación antes de borrarla), y el saldo cuando el
+  proveedor lo da.
 
 ### Descargas que llegan
 

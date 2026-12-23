@@ -25,9 +25,12 @@ const scan = require("./scan");
 //
 // This module holds no key and no UI. Everything that touches the host comes in through `deps`:
 //   poll(job)            -> { status, artifacts?, credits?, note?, progress? }  one GET; may throw (network, HTTP)
-//   finish(job, outcome) -> { folder?, files?, error? }               saves the files, refreshes the balance
+//   finish(job, outcome, only?) -> { folder?, files?, error?, missing? } saves the files, refreshes the balance;
+//                           missing lists the positions in outcome.artifacts still not on disk, and only asks for those
 //   notify(job)          -> void                                      tells the user; failures are swallowed
-//   store                -> { get(), set(list) }                       the persisted list of jobs
+//   store                -> { get(), set(list), read?() }              the persisted list of jobs; read() may answer a
+//                           shared snapshot that is never changed, so drawing does not parse the list each time
+//   claims, owner        -> { get(), set(map) }, string                who is working on what, shared by every window
 //   sleep(seconds)       -> Promise                                   the host's task.wait
 //   spawn(fn)            -> void                                      the host's task.spawn
 //   now()                -> milliseconds                              wall clock
@@ -61,20 +64,25 @@ const PROMPT_MAX = 240;
 // Bounds for the retry snapshot ("retryRequest"): a sanitised copy of the original request, kept only on
 // entries that finished without a result, so retry() can build a fresh approval draft. Size caps keep a
 // long prompt or a wide options object from bloating the store, and credential-shaped keys never survive.
-const RETRY_PROMPT_MAX = 4000;
-const RETRY_KEYS_MAX = 32;
-const RETRY_DEPTH_MAX = 3;
-const RETRY_ITEMS_MAX = 16;
-const RETRY_STRING_MAX = 500;
-// URLs keep more room: signed or CDN reference URLs routinely pass 500 chars, and truncating one mid-token
-// would silently corrupt the snapshot that retry() re-drafts. Still bounded, just at a URL-sane length.
-const RETRY_URL_MAX = 4096;
+// They sit above what every builder accepts (5000 characters of lyrics, 30 reference URLs). A request that still does
+// not fit keeps no snapshot at all: sending a shortened one would charge for something the user never asked for.
+const RETRY_PROMPT_MAX = 20000;
+const RETRY_KEYS_MAX = 64;
+const RETRY_DEPTH_MAX = 4;
+const RETRY_ITEMS_MAX = 64;
+const RETRY_STRING_MAX = 8000;
+const RETRY_URL_MAX = 8192;
+const DOES_NOT_FIT = { reason: "the request does not fit in a retry snapshot" };
 // States from which retry() may create a new draft. "watching", "sending" and "approval" are never
 // retryable (nothing more may be sent from them), a "completed" job already has its result, and a
 // "cancelled" draft was a deliberate pre-spend decline whose request is dropped, not kept.
-const RETRY_STATES = ["failed", "timeout", "error", "stopped"];
+// "unknown" is a send nobody answered: the job may exist and be charged, so retry() also asks for a confirmation.
+const RETRY_STATES = ["failed", "timeout", "error", "stopped", "unknown"];
 // States whose outcome is doubtful enough that one more free status GET (recheck) can settle them.
 const RECHECK_STATES = ["timeout", "error", "stopped"];
+// Waits before each new attempt to save the files of a finished job (seconds). After the last one the job keeps its
+// links and saveAgain() is the user's button.
+const SAVE_RETRY_S = [30, 120, 600];
 const SENSITIVE_KEY = /api[-_]?key|access[-_]?token|secret|password|passwd|credential|cookie|bearer|private[-_]?key|authorization|^auth$|^token$|^key$|^headers?$/i;
 
 // Same rule as generate.js: no slash, no whitespace, and not only dots, so a jobId cannot reshape a poll URL.
@@ -123,19 +131,22 @@ function mediaKindOf(path) {
   return "";
 }
 
-// One bounded, JSON-shaped copy of an options value: strings clipped, arrays and objects capped in size
-// and depth, credential-shaped keys and "Bearer ..." strings dropped, anything else (functions, class
-// instances, holes) left out. Returns undefined for a value that must not be kept.
+// One bounded, JSON-shaped copy of an options value: anything over a bound throws DOES_NOT_FIT, credential-shaped keys
+// and "Bearer ..." strings are dropped, and anything else (functions, class instances, holes) is left out. Returns
+// undefined for a value that must not be kept.
 function sanitizeValue(value, depth) {
   if (depth > RETRY_DEPTH_MAX) {
-    return undefined;
+    throw DOES_NOT_FIT;
   }
   if (typeof value === "string") {
     if (/^\s*Bearer\s+\S+/i.test(value)) {
       return undefined;
     }
     const limit = /^https:\/\//i.test(value.trim()) ? RETRY_URL_MAX : RETRY_STRING_MAX;
-    return value.slice(0, limit);
+    if (value.length > limit) {
+      throw DOES_NOT_FIT;
+    }
+    return value;
   }
   if (typeof value === "number") {
     return Number.isFinite(value) ? value : undefined;
@@ -144,8 +155,11 @@ function sanitizeValue(value, depth) {
     return value;
   }
   if (Array.isArray(value)) {
+    if (value.length > RETRY_ITEMS_MAX) {
+      throw DOES_NOT_FIT;
+    }
     const out = [];
-    for (const item of value.slice(0, RETRY_ITEMS_MAX)) {
+    for (const item of value) {
       const kept = sanitizeValue(item, depth + 1);
       if (kept !== undefined) {
         out.push(kept);
@@ -154,8 +168,12 @@ function sanitizeValue(value, depth) {
     return out;
   }
   if (value && typeof value === "object") {
+    const keys = Object.keys(value);
+    if (keys.length > RETRY_KEYS_MAX) {
+      throw DOES_NOT_FIT;
+    }
     const out = {};
-    for (const key of Object.keys(value).slice(0, RETRY_KEYS_MAX)) {
+    for (const key of keys) {
       if (SENSITIVE_KEY.test(key)) {
         continue;
       }
@@ -170,19 +188,27 @@ function sanitizeValue(value, depth) {
 }
 
 // The retry snapshot of a request: { kind, model, prompt, options } with every part bounded, or null when
-// the request cannot be re-sent as a draft (no usable kind, model or prompt). Options that do not survive
-// sanitising become {} rather than failing the whole snapshot.
+// the request cannot be re-sent as a draft (no usable kind, model or prompt, or a part over its bound). Options that
+// are not an object become {} rather than failing the whole snapshot.
 function sanitizeRequest(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return null;
   }
   const kind = raw.kind === "image" || raw.kind === "video" || raw.kind === "music" ? raw.kind : "";
   const model = typeof raw.model === "string" ? raw.model.trim() : "";
-  const prompt = typeof raw.prompt === "string" ? raw.prompt.trim().slice(0, RETRY_PROMPT_MAX) : "";
-  if (!kind || !model || !prompt) {
+  const prompt = typeof raw.prompt === "string" ? raw.prompt.trim() : "";
+  if (!kind || !model || !prompt || prompt.length > RETRY_PROMPT_MAX) {
     return null;
   }
-  const options = sanitizeValue(raw.options, 0);
+  let options;
+  try {
+    options = sanitizeValue(raw.options, 0);
+  } catch (err) {
+    if (err !== DOES_NOT_FIT) {
+      throw err;
+    }
+    return null;
+  }
   return {
     kind: kind,
     model: model,
@@ -221,8 +247,24 @@ function canRecheck(job) {
     RECHECK_STATES.includes(job.state) &&
     typeof job.jobId === "string" &&
     validJobId(job.jobId) &&
-    !(typeof job.draftId === "string" && job.draftId !== "" && job.jobId === job.draftId)
+    !(typeof job.draftId === "string" && job.draftId !== "" && job.jobId === job.draftId) &&
+    !(typeof job.pendingId === "string" && job.pendingId !== "" && job.jobId === job.pendingId)
   );
+}
+
+// Whether the files of a finished job can be fetched again for free: something is missing, and either its links or a
+// result the provider hands over with each status answer is still there.
+function canSaveAgain(job) {
+  if (!job || job.provider === "local" || job.state !== "completed") {
+    return false;
+  }
+  const missing = Boolean(job.downloadError) || (Array.isArray(job.missing) && job.missing.length > 0);
+  const source = (Array.isArray(job.artifacts) && job.artifacts.length > 0) || job.inlineResult === true;
+  return missing && source && !isSaving(job);
+}
+
+function isSaving(job) {
+  return Boolean(job) && (job.saveState === "retrying" || job.saveState === "saving");
 }
 
 // No provider cancel endpoint is verified anywhere in this plugin (lib/providers.js and lib/generate.js
@@ -248,6 +290,70 @@ function create(deps) {
   function load() {
     const value = deps.store.get();
     return Array.isArray(value) ? value : [];
+  }
+
+  // For reading only: the caller must not change what it gets.
+  function peek() {
+    if (typeof deps.store.read !== "function") {
+      return load();
+    }
+    const value = deps.store.read();
+    return Array.isArray(value) ? value : [];
+  }
+
+  // Every window runs its own watcher over the same stored list. A claim names the one that polls, sends or saves a
+  // job, so a second window neither repeats the work nor mistakes a send in progress for one that died. Claims live in
+  // the app's memory: they end with the process, and dispose() gives back this window's.
+  const owned = new Set();
+  let claimDepth = 0;
+  function setClaims(next) {
+    // Our own claim write fires the shared Changed signal too; resume() must not run inside the claim it belongs to.
+    claimDepth += 1;
+    try {
+      deps.claims.set(next);
+    } finally {
+      claimDepth -= 1;
+    }
+  }
+  function claim(id) {
+    if (!deps.claims) {
+      return true;
+    }
+    const all = deps.claims.get() || {};
+    if (typeof all[id] === "string" && all[id] !== deps.owner) {
+      return false;
+    }
+    owned.add(id);
+    if (all[id] !== deps.owner) {
+      setClaims(Object.assign({}, all, { [id]: deps.owner }));
+    }
+    return true;
+  }
+
+  function release(ids) {
+    const mine = ids.filter((id) => owned.has(id));
+    for (const id of mine) {
+      owned.delete(id);
+    }
+    if (!deps.claims || mine.length === 0) {
+      return;
+    }
+    const next = Object.assign({}, deps.claims.get() || {});
+    for (const id of mine) {
+      if (next[id] === deps.owner) {
+        delete next[id];
+      }
+    }
+    setClaims(next);
+  }
+
+  function claimedElsewhere(id) {
+    const all = deps.claims ? deps.claims.get() || {} : {};
+    return typeof all[id] === "string" && all[id] !== deps.owner;
+  }
+
+  function sendClaim(provider, draftId) {
+    return "send:" + keyOf(provider, draftId);
   }
 
   // A job in one of these states is unfinished: it is being watched, waiting for the approval click, or sending
@@ -290,7 +396,9 @@ function create(deps) {
   // Finds the entry a chat card points at: before approval its jobId is the draft id, after approval the jobId
   // is the provider's and the draft id is kept alongside, so either one finds the same entry.
   function findEntry(list, provider, id) {
-    return list.find((job) => job.provider === provider && (job.jobId === id || job.draftId === id));
+    return list.find(
+      (job) => job.provider === provider && (job.jobId === id || job.draftId === id || job.pendingId === id),
+    );
   }
 
   function makeDraftId() {
@@ -356,7 +464,7 @@ function create(deps) {
       return;
     }
     const id = keyOf(provider, jobId);
-    if (running.has(id)) {
+    if (running.has(id) || !claim(id)) {
       return;
     }
     running.add(id);
@@ -417,33 +525,15 @@ function create(deps) {
           return;
         }
         if (outcome && outcome.status === "completed") {
-          let saved = {};
-          try {
-            saved = (await deps.finish(job, outcome)) || {};
-          } catch (err) {
-            saved = { error: message(err) };
-          }
-          const fields = {
-            state: "completed",
-            finishedAt: deps.now(),
-            artifacts: Array.isArray(outcome.artifacts) ? outcome.artifacts : [],
-          };
-          if (typeof outcome.credits === "number") {
-            fields.credits = outcome.credits;
-          }
-          if (saved.folder) {
-            fields.folder = saved.folder;
-          }
-          if (Array.isArray(saved.files)) {
-            fields.files = saved.files;
-          }
-          if (saved.error) {
-            fields.downloadError = saved.error;
-          }
+          const fields = completedFields(outcome, await saveFiles(job, outcome));
           if (!stillWatching(provider, jobId)) {
             return;
           }
-          notify(update(provider, jobId, terminalFields(job, fields, true)));
+          const done = update(provider, jobId, terminalFields(job, fields, true));
+          notify(done);
+          if (isSaving(done)) {
+            deps.spawn(() => saveLoop(provider, jobId));
+          }
           return;
         }
         if (outcome && outcome.status === "failed") {
@@ -475,7 +565,161 @@ function create(deps) {
       }
     } finally {
       running.delete(id);
+      release([id]);
     }
+  }
+
+  async function saveFiles(job, outcome, only) {
+    try {
+      return (await deps.finish(job, outcome, only)) || {};
+    } catch (err) {
+      return { error: message(err) };
+    }
+  }
+
+  // What a finished job stores. Files that did not land start the save retries: the result is already paid for.
+  function completedFields(outcome, saved) {
+    const artifacts = Array.isArray(outcome.artifacts) ? outcome.artifacts : [];
+    const fields = {
+      state: "completed",
+      finishedAt: deps.now(),
+      artifacts: artifacts,
+    };
+    if (typeof outcome.credits === "number") {
+      fields.credits = outcome.credits;
+    }
+    if (saved.folder) {
+      fields.folder = saved.folder;
+    }
+    if (Array.isArray(saved.files)) {
+      fields.files = saved.files;
+    }
+    if (Array.isArray(outcome.inline) && outcome.inline.length > 0) {
+      fields.inlineResult = true;
+    }
+    if (saved.error) {
+      fields.downloadError = saved.error;
+      if (Array.isArray(saved.missing) && saved.missing.length > 0) {
+        fields.missing = saved.missing;
+      }
+      if (artifacts.length > 0 || fields.inlineResult) {
+        Object.assign(fields, nextSave(1));
+      }
+    }
+    return fields;
+  }
+
+  function nextSave(tries) {
+    const wait = SAVE_RETRY_S[tries - 1];
+    return wait === undefined
+      ? { saveState: "failed", saveTries: tries, saveNextAt: undefined }
+      : { saveState: "retrying", saveTries: tries, saveNextAt: deps.now() + wait * 1000 };
+  }
+
+  // Saves again, in the background, what a finished job is missing. Each pass asks the provider for fresh links (a free
+  // GET) and falls back to the stored ones, so an expired link is not the end of a paid result.
+  async function saveLoop(provider, jobId) {
+    const id = "save:" + keyOf(provider, jobId);
+    if (running.has(id) || !claim(id)) {
+      return;
+    }
+    running.add(id);
+    try {
+      while (!disposedFlag.value) {
+        const waiting = find(load(), provider, jobId);
+        if (!isSaving(waiting)) {
+          return;
+        }
+        const tries = typeof waiting.saveTries === "number" ? waiting.saveTries : 1;
+        const longest = SAVE_RETRY_S[Math.min(tries, SAVE_RETRY_S.length) - 1] || 0;
+        const left = ((waiting.saveNextAt || 0) - deps.now()) / 1000;
+        if (left > 0) {
+          await deps.sleep(Math.min(left, longest));
+          if (disposedFlag.value) {
+            return;
+          }
+        }
+        const job = update(provider, jobId, { saveState: "saving" });
+        if (!job) {
+          return;
+        }
+        const stored = Array.isArray(job.artifacts) ? job.artifacts : [];
+        let outcome = { artifacts: stored };
+        let lookupError = "";
+        try {
+          const fresh = await deps.poll(job);
+          if (fresh && fresh.status === "completed" && ((fresh.artifacts || []).length > 0 || (fresh.inline || []).length > 0)) {
+            outcome = fresh;
+          }
+        } catch (err) {
+          lookupError = message(err);
+        }
+        const nothing = (outcome.artifacts || []).length === 0 && (outcome.inline || []).length === 0;
+        const only = Array.isArray(job.missing) && (outcome.artifacts || []).length === stored.length ? job.missing : undefined;
+        const saved = nothing ? { error: lookupError || job.downloadError } : await saveFiles(job, outcome, only);
+        const current = find(load(), provider, jobId);
+        if (!current || !isSaving(current)) {
+          return;
+        }
+        const files = (Array.isArray(current.files) ? current.files : []).slice();
+        for (const file of Array.isArray(saved.files) ? saved.files : []) {
+          if (!files.includes(file)) {
+            files.push(file);
+          }
+        }
+        const fields = { files: files, folder: saved.folder || current.folder, artifacts: outcome.artifacts || stored };
+        if (!saved.error) {
+          Object.assign(fields, { downloadError: undefined, missing: undefined, saveState: undefined, saveTries: undefined, saveNextAt: undefined });
+          notify(update(provider, jobId, fields));
+          return;
+        }
+        Object.assign(fields, nextSave(tries + 1), {
+          downloadError: saved.error,
+          missing: Array.isArray(saved.missing) && saved.missing.length > 0 ? saved.missing : current.missing,
+        });
+        update(provider, jobId, fields);
+      }
+    } catch (err) {
+      update(provider, jobId, { saveState: "failed", downloadError: message(err) });
+    } finally {
+      running.delete(id);
+      release([id]);
+    }
+  }
+
+  // The user's "Save again": one more round of attempts, starting now. Free, and never a POST. Returns the job, or null
+  // when nothing is missing or a save is already under way.
+  function saveAgain(provider, jobId) {
+    if (!canSaveAgain(find(peek(), provider, jobId))) {
+      return null;
+    }
+    const job = update(provider, jobId, { saveState: "retrying", saveTries: 1, saveNextAt: deps.now() });
+    deps.spawn(() => saveLoop(provider, jobId));
+    return job;
+  }
+
+  // The files a tool call saved of a finished job: the card then shows them, and once none is missing the background
+  // attempts end. An unfinished job is left to its own watch, which finds the same files. Returns the stored job, or null.
+  function noteSaved(provider, jobId, saved) {
+    const job = find(peek(), provider, jobId);
+    if (!job || job.state !== "completed") {
+      return null;
+    }
+    const files = (Array.isArray(job.files) ? job.files : []).slice();
+    for (const file of saved.files) {
+      if (!files.includes(file)) {
+        files.push(file);
+      }
+    }
+    const settles = saved.complete === true && (job.downloadError !== undefined || job.saveState !== undefined);
+    if (files.length === (job.files || []).length && !settles) {
+      return job;
+    }
+    const fields = { files: files, folder: job.folder || saved.folder };
+    if (saved.complete === true) {
+      Object.assign(fields, { downloadError: undefined, missing: undefined, saveState: undefined, saveTries: undefined, saveNextAt: undefined });
+    }
+    return update(provider, jobId, fields);
   }
 
   function notify(job) {
@@ -634,15 +878,22 @@ function create(deps) {
     return job;
   }
 
-  // Marks a draft whose send failed (or whose answer carried no usable jobId) as failed and drops its request,
-  // so nothing can be sent from it again. Returns the stored job, or null if it has vanished.
-  function failSend(provider, draftId, errorText) {
+  // Marks a draft whose send failed as failed, or as unknown when the provider may still have created (and charged) the
+  // job, and drops its request, so nothing can be sent from it again. Returns the stored job, or null if it vanished.
+  function failSend(provider, draftId, errorText, unknownOutcome) {
     const list = load();
     const job = find(list, provider, draftId);
     if (!job) {
       return null;
     }
-    job.state = "failed";
+    markUnsent(job, errorText, unknownOutcome);
+    persist(list);
+    notify(job);
+    return job;
+  }
+
+  function markUnsent(job, errorText, unknownOutcome) {
+    job.state = unknownOutcome === true ? "unknown" : "failed";
     job.error = errorText;
     job.finishedAt = deps.now();
     const snap = snapshotOf(job);
@@ -650,8 +901,13 @@ function create(deps) {
       job.retryRequest = snap;
     }
     delete job.request;
-    persist(list);
-    return job;
+    if (job.direct === true) {
+      // A direct send keeps its pending id as an alias for the card drawn while it was in flight, but it is not a
+      // draft: nothing was waiting for approval, and its pending id is not a provider job to re-check.
+      job.pendingId = job.jobId;
+      delete job.draftId;
+      delete job.direct;
+    }
   }
 
   // Sends an approved draft's POST exactly once. The entry first moves to "sending" and is persisted before the
@@ -662,7 +918,7 @@ function create(deps) {
   async function approve(provider, draftId, send) {
     const list = load();
     const job = findEntry(list, provider, draftId);
-    if (!job || job.state !== "approval") {
+    if (!job || job.state !== "approval" || !claim(sendClaim(provider, job.jobId))) {
       return null;
     }
     const request = job.request;
@@ -670,20 +926,46 @@ function create(deps) {
     // The clock and progress bar run from the click, not from when the draft was made.
     job.createdAt = deps.now();
     persist(list);
+    return finishSend(provider, job.jobId, request, send);
+  }
+
+  // approve() without the draft step, for a generation the user (or, with approval off, the spend guard) already
+  // allowed: the entry is stored as "sending" before anything leaves, so it shows at once and no answer is lost.
+  // Returns { job, done }: the stored entry and the promise of the settled one, or null when the input is not usable.
+  function send(input, sendRequest) {
+    const job = beginRunning(input);
+    return job ? { job: job, done: finishSend(job.provider, job.jobId, job.request, sendRequest) } : null;
+  }
+
+  async function finishSend(provider, draftId, request, send) {
+    try {
+      return await settleSend(provider, draftId, request, send);
+    } finally {
+      release([sendClaim(provider, draftId)]);
+    }
+  }
+
+  async function settleSend(provider, draftId, request, send) {
     let result;
     try {
       result = await send(request);
     } catch (err) {
-      return failSend(provider, draftId, message(err));
+      return failSend(provider, draftId, message(err), Boolean(err && err.unknownOutcome));
     }
     const newJobId = result && typeof result.jobId === "string" ? result.jobId.trim() : "";
     if (!validJobId(newJobId)) {
-      return failSend(provider, draftId, `the provider returned an invalid jobId: ${JSON.stringify(result && result.jobId)}`);
+      return failSend(provider, draftId, `the provider returned an invalid jobId: ${JSON.stringify(result && result.jobId)}`, true);
     }
     const fresh = load();
     const entry = find(fresh, provider, draftId);
     if (!entry) {
       return null;
+    }
+    if (entry.direct === true) {
+      // A direct send was never a draft: keep the pending id only as the card alias (not reported as draftId).
+      entry.pendingId = draftId;
+      delete entry.draftId;
+      delete entry.direct;
     }
     entry.jobId = newJobId;
     if (result && typeof result.model === "string" && result.model !== "") {
@@ -694,6 +976,9 @@ function create(deps) {
       entry.retryRequest = snap;
     }
     delete entry.request;
+    // Another window may have called this send lost before its answer came.
+    delete entry.error;
+    delete entry.finishedAt;
     if (result && result.completed === true) {
       entry.state = "completed";
       entry.finishedAt = deps.now();
@@ -704,8 +989,17 @@ function create(deps) {
       }
       if (typeof result.downloadError === "string" && result.downloadError !== "") {
         entry.downloadError = result.downloadError;
+        if (Array.isArray(result.missing) && result.missing.length > 0) {
+          entry.missing = result.missing.slice();
+        }
+        if (entry.artifacts.length > 0) {
+          Object.assign(entry, nextSave(1));
+        }
       }
       persist(fresh);
+      if (isSaving(entry)) {
+        deps.spawn(() => saveLoop(provider, newJobId));
+      }
       if (typeof deps.onDone === "function") {
         try {
           deps.onDone(entry);
@@ -823,7 +1117,8 @@ function create(deps) {
 
   // Creates a NEW approval draft from a finished entry's sanitised snapshot, so the user can look the
   // attempt over and press Generate on the new card. retry() itself sends nothing and spends nothing: no
-  // POST, no provider call, and the original entry is left untouched. Refused (null) while an entry is
+  // POST, no provider call, and the original entry is left untouched. An "unknown" entry may already be charged, so it
+  // also needs extra.confirmed === true, which the caller sets only after asking the user. Refused (null) while an entry is
   // watching, sending or awaiting approval, and for completed or cancelled entries. Returns the new draft.
   function retry(provider, id, extra) {
     const job = findEntry(load(), provider, id);
@@ -839,6 +1134,9 @@ function create(deps) {
     // The chosen options pass through the same sanitiser as the snapshot, so a caller-supplied override
     // cannot smuggle credential-shaped keys or unbounded values into the stored draft either.
     const override = extra && typeof extra === "object" ? extra : {};
+    if (job.state === "unknown" && override.confirmed !== true) {
+      return null;
+    }
     const chosen =
       sanitizeRequest({
         kind: snap.kind,
@@ -876,7 +1174,7 @@ function create(deps) {
   }
 
   function isFavorite(provider, id) {
-    const job = findEntry(load(), provider, id);
+    const job = findEntry(peek(), provider, id);
     return !!job && job.favorite === true;
   }
 
@@ -908,37 +1206,18 @@ function create(deps) {
         return current || null;
       }
       if (outcome && outcome.status === "completed") {
-        let saved = {};
-        try {
-          saved = (await deps.finish(current, outcome)) || {};
-        } catch (err) {
-          saved = { error: message(err) };
-        }
-        const fields = {
-          state: "completed",
-          finishedAt: deps.now(),
-          recheckedAt: deps.now(),
-          recheckError: undefined,
-          artifacts: Array.isArray(outcome.artifacts) ? outcome.artifacts : [],
-        };
-        if (typeof outcome.credits === "number") {
-          fields.credits = outcome.credits;
-        }
-        if (saved.folder) {
-          fields.folder = saved.folder;
-        }
-        if (Array.isArray(saved.files)) {
-          fields.files = saved.files;
-        }
-        if (saved.error) {
-          fields.downloadError = saved.error;
-        }
+        const fields = completedFields(outcome, await saveFiles(current, outcome));
+        fields.recheckedAt = deps.now();
+        fields.recheckError = undefined;
         const settled = find(load(), provider, job.jobId);
         if (!settled || !canRecheck(settled)) {
           return settled || null;
         }
         const done = update(provider, job.jobId, terminalFields(settled, fields, true));
         notify(done);
+        if (isSaving(done)) {
+          deps.spawn(() => saveLoop(provider, job.jobId));
+        }
         return done;
       }
       if (outcome && outcome.status === "failed") {
@@ -970,25 +1249,26 @@ function create(deps) {
 
   // The entry a chat card points at, found by its jobId or by its draftId (the same entry after approval).
   function findCard(provider, id) {
-    return findEntry(load(), provider, id) || null;
+    return findEntry(peek(), provider, id) || null;
   }
 
-  // Starts a loop for every job a previous run left watching. A job left "sending" when the app closed may or
-  // may not have been posted (and charged), so it is marked failed instead of being sent again by resume; a job
-  // still waiting for approval stays in "approval" for the user to decide.
+  // Starts a loop for every job no window is working on: what a previous run left, or a window that just closed. A job
+  // left "sending" may or may not have been posted (and charged), so it becomes "unknown" instead of being sent again;
+  // one another window is sending right now is left to it. A job still waiting for approval stays for the user.
   function resume() {
-    const list = load();
+    if (disposedFlag.value || claimDepth > 0) {
+      return;
+    }
+    const pending = peek().some((job) => job.state === "sending" && !busyHere(job) && !claimedElsewhere(sendClaim(job.provider, job.jobId)));
+    const list = pending ? load() : peek();
     let changed = false;
     for (const job of list) {
-      if (job.state === "sending") {
-        job.state = "failed";
-        job.error = "the app closed while this job was being sent; check the provider's dashboard or balance before generating it again";
-        job.finishedAt = deps.now();
-        const snap = snapshotOf(job);
-        if (snap) {
-          job.retryRequest = snap;
-        }
-        delete job.request;
+      if (pending && job.state === "sending" && !busyHere(job) && !claimedElsewhere(sendClaim(job.provider, job.jobId))) {
+        markUnsent(
+          job,
+          "the app or its window closed while this job was being sent; check the provider's dashboard or balance before generating it again",
+          true,
+        );
         changed = true;
       }
     }
@@ -999,23 +1279,36 @@ function create(deps) {
       if (job.state === "watching" && job.provider !== "local") {
         const provider = job.provider;
         const jobId = job.jobId;
-        deps.spawn(() => watchLoop(provider, jobId));
+        if (!running.has(keyOf(provider, jobId)) && !claimedElsewhere(keyOf(provider, jobId))) {
+          deps.spawn(() => watchLoop(provider, jobId));
+        }
+      } else if (isSaving(job)) {
+        const provider = job.provider;
+        const jobId = job.jobId;
+        const id = "save:" + keyOf(provider, jobId);
+        if (!running.has(id) && !claimedElsewhere(id)) {
+          deps.spawn(() => saveLoop(provider, jobId));
+        }
       }
     }
   }
 
+  function busyHere(job) {
+    return owned.has(sendClaim(job.provider, job.jobId));
+  }
+
   function list() {
-    return load();
+    return peek();
   }
 
   function watchingCount() {
-    return load().filter((job) => job.state === "watching").length;
+    return peek().filter((job) => job.state === "watching").length;
   }
 
   // Jobs the panel animates: watched ones plus those whose request is out (a synchronous model answers in the
   // same call, so it stays "sending" for the whole generation).
   function runningCount() {
-    return load().filter((job) => job.state === "watching" || job.state === "sending").length;
+    return peek().filter((job) => job.state === "watching" || job.state === "sending").length;
   }
 
   // A synchronous generation (Google, OpenAI, ...) has no provider job to watch until it answers, so the panel
@@ -1039,6 +1332,7 @@ function create(deps) {
       model: typeof args.model === "string" ? args.model : "",
       kind: args.kind,
       state: "sending",
+      direct: true,
       createdAt: deps.now(),
       prompt: args.prompt.trim().slice(0, PROMPT_MAX),
       request: { kind: args.kind, model: typeof args.model === "string" ? args.model : "", prompt: args.prompt.trim(), options: options },
@@ -1050,6 +1344,7 @@ function create(deps) {
     if (typeof args.sessionId === "string" && args.sessionId !== "") {
       job.sessionId = args.sessionId;
     }
+    claim(sendClaim(job.provider, pendingId));
     const list = load();
     list.push(job);
     persist(list);
@@ -1078,7 +1373,7 @@ function create(deps) {
   }
 
   function failRunning(provider, pendingId, errorText) {
-    return failSend(provider, pendingId, errorText);
+    return failSend(provider, pendingId, errorText, false);
   }
 
   function onChange(listener) {
@@ -1261,9 +1556,10 @@ function create(deps) {
 
   function dispose() {
     disposedFlag.value = true;
+    release([...owned]);
   }
 
-  return { track, draft, approve, recordCompleted, cancel, cancelDraft: cancel, stopWatching, retry, recheck, canRetry, canRecheck, toggleFavorite, isFavorite, findCard, resume, list, watchingCount, runningCount, beginRunning, finishRunning, failRunning, onChange, remove, clearFinished, undoClear, importFiles, adoptSession, dispose, _watchLoop: watchLoop };
+  return { track, draft, approve, recordCompleted, cancel, cancelDraft: cancel, stopWatching, retry, recheck, saveAgain, noteSaved, send, canRetry, canRecheck, canSaveAgain, toggleFavorite, isFavorite, findCard, resume, list, watchingCount, runningCount, beginRunning, finishRunning, failRunning, onChange, remove, clearFinished, undoClear, importFiles, adoptSession, dispose, _watchLoop: watchLoop };
 }
 
 // The media's height over width from a create call's options: size "1024x1536", aspect_ratio "16:9" or
@@ -1286,4 +1582,4 @@ function aspectOf(options) {
   return undefined;
 }
 
-module.exports = { create, intervalFor, aspectOf, sanitizeRequest, snapshotOf, canRetry, canRecheck, hasVerifiedProviderCancel, pathKey, BUDGET_S, MAX_ERRORS, HISTORY_MAX, PROMPT_MAX, RETRY_PROMPT_MAX, RETRY_URL_MAX, RETRY_STATES, RECHECK_STATES };
+module.exports = { create, intervalFor, aspectOf, sanitizeRequest, snapshotOf, canRetry, canRecheck, canSaveAgain, isSaving, SAVE_RETRY_S, hasVerifiedProviderCancel, pathKey, BUDGET_S, MAX_ERRORS, HISTORY_MAX, PROMPT_MAX, RETRY_PROMPT_MAX, RETRY_URL_MAX, RETRY_STATES, RECHECK_STATES };

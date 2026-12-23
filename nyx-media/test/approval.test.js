@@ -112,6 +112,7 @@ function findGenerateButton(tree) {
     const runs = [];
     const notices = [];
     const toasts = [];
+    const confirmations = [];
     const tools = {};
     const panels = [];
     const codeBlocks = [];
@@ -158,6 +159,14 @@ function findGenerateButton(tree) {
           };
         }
         if (name === "Notifications") return { Notify: (spec) => notices.push(spec) };
+        if (name === "Dialog") {
+          return {
+            ConfirmAsync: async (spec) => {
+              confirmations.push(spec);
+              return opts.confirmAnswer !== false;
+            },
+          };
+        }
         if (name === "Toast") {
           return {
             Success: (title, body) => toasts.push(["success", title, body]),
@@ -174,7 +183,7 @@ function findGenerateButton(tree) {
     values.set("approval", opts.approval !== undefined ? opts.approval : "on");
     delete require.cache[require.resolve("../init.js")];
     require("../init.js")(ctx);
-    return { tools, http, runs, notices, toasts, values, secrets, panels, codeBlocks };
+    return { tools, http, runs, notices, toasts, confirmations, values, secrets, panels, codeBlocks };
   }
 
   function storedJobs(h) {
@@ -344,6 +353,9 @@ function findGenerateButton(tree) {
     assert.strictEqual(stored[0].draftId, out.draftId);
     assert.strictEqual(stored[0].files.length, 1);
     assert.ok(stored[0].files[0].endsWith(".png"));
+    assert.ok(h.notices.some((n) => /is ready/.test(n.title)), "a synchronous result announces completion: " + JSON.stringify(h.notices));
+    assert.strictEqual(writes[0].env.NYX_FILE, stored[0].files[0], "the output path travels in the environment");
+    assert.ok(!writes[0].args.join(" ").includes(stored[0].files[0]), "the output path never enters the PowerShell command");
     assert.ok(stored[0].retryRequest, "preserves retryRequest for Repeat/Vary");
     assert.ok(!JSON.stringify(stored).includes(SECRET), "secret never stored");
   });
@@ -422,6 +434,130 @@ function findGenerateButton(tree) {
     assert.deepStrictEqual(resolved.body.input[0], { type: "image", mime_type: "image/png", data: fakeB64 });
     assert.deepStrictEqual(resolved.body.input[1], { type: "text", text: "animate kf01 smoothly" });
     spawned.length = 0;
+  });
+
+  await test("google local reference path with a typographic quote never enters the PowerShell command", async () => {
+    const h = host({ approval: "off", pollAnswer: () => new Promise(() => {}) });
+    h.secrets.set("nyx.google.apiKey", SECRET);
+    const evil = "D:\\Opencode\\\u2019; Write-Output INJECTED; #.png";
+    const providersMod = require("../lib/providers");
+    assert.strictEqual(providersMod.isLocalImagePath(evil), true, "the path shape is accepted; the env keeps it data");
+    h.http.FetchAsync = async (req) => {
+      h.http.calls.push(req);
+      if (req.method === "POST") {
+        return { ok: true, status: 200, text: JSON.stringify({ id: "inter_1", status: "in_progress" }) };
+      }
+      return new Promise(() => {});
+    };
+    const out = await h.tools.nyx_media_generate.call({
+      provider: "google",
+      kind: "video",
+      model: "gemini-omni-1.2-flash",
+      prompt: "animate this frame",
+      options: { aspect_ratio: "16:9", duration: 5, resolution: "720p", image_urls: [evil] },
+      confirmSpend: true,
+    });
+    assert.strictEqual(out.watching, true);
+    const read = h.runs.find((r) => r && r.env && r.env.NYX_IMAGE);
+    assert.ok(read, "the local image was read through Process.RunAsync");
+    assert.strictEqual(read.env.NYX_IMAGE, evil, "the path travels verbatim in the environment");
+    assert.ok(!read.args.join(" ").includes("INJECTED"), "the path is not in the script");
+    assert.ok(!read.args.join(" ").includes(evil));
+    assert.ok(read.args[read.args.length - 1].includes("$env:NYX_IMAGE"));
+    spawned.length = 0;
+  });
+
+  await test("nyx_media_delete_key asks with a destructive dialog and deletes only when confirmed", async () => {
+    let h = host({ confirmAnswer: false });
+    h.secrets.set("nyx.reapi.apiKey", SECRET);
+    let out = await h.tools.nyx_media_delete_key.call({ provider: "reapi" });
+    assert.strictEqual(out.deleted, false);
+    assert.ok(h.secrets.has("nyx.reapi.apiKey"), "a declined delete keeps the key");
+    assert.strictEqual(h.confirmations.length, 1);
+    assert.strictEqual(h.confirmations[0].destructive, true);
+    h = host({ confirmAnswer: true });
+    h.secrets.set("nyx.reapi.apiKey", SECRET);
+    out = await h.tools.nyx_media_delete_key.call({ provider: "reapi" });
+    assert.strictEqual(out.deleted, true);
+    assert.strictEqual(h.secrets.has("nyx.reapi.apiKey"), false);
+  });
+
+  await test("sync URL result: saved files and stored jobs keep path strings, never { url, path, ok } objects", async () => {
+    const h = host({ approval: "off", pollAnswer: () => new Promise(() => {}) });
+    h.secrets.set("nyx.openai.apiKey", SECRET);
+    h.http.FetchAsync = async (req) => {
+      h.http.calls.push(req);
+      if (req.method === "POST") {
+        return { ok: true, status: 200, text: JSON.stringify({ data: [{ url: CDN }] }) };
+      }
+      return new Promise(() => {});
+    };
+    const out = await h.tools.nyx_media_generate.call({
+      provider: "openai",
+      kind: "image",
+      model: "gpt-image-2.6-flare",
+      prompt: "a red apple",
+      confirmSpend: true,
+    });
+    assert.strictEqual(out.status, "completed");
+    assert.strictEqual(out.files.length, 1);
+    assert.strictEqual(typeof out.files[0], "string", "the tool returns file paths: " + JSON.stringify(out.files));
+    const stored = storedJobs(h);
+    assert.strictEqual(stored.length, 1);
+    assert.strictEqual(stored[0].state, "completed");
+    assert.strictEqual(stored[0].files.length, 1);
+    assert.strictEqual(typeof stored[0].files[0], "string", "the stored job keeps paths: " + JSON.stringify(stored[0].files));
+    assert.ok(/[.]png$/.test(stored[0].files[0]), stored[0].files[0]);
+    assert.ok(!JSON.stringify(stored).includes('"ok":'), "no download entry objects in the job");
+  });
+
+  await test("nyx_media_download imports the saved paths and two unnamed calls do not share a key", async () => {
+    const h = host({ approval: "on", pollAnswer: () => new Promise(() => {}) });
+    const first = await h.tools.nyx_media_download.call({ urls: [CDN], name: "saved" });
+    assert.strictEqual(first.saved, 1);
+    assert.strictEqual(typeof first.files[0].path, "string");
+    const imported = storedJobs(h).filter((job) => job.provider === "local");
+    assert.strictEqual(imported.length, 1, "the saved file reaches the gallery as a local job");
+    assert.strictEqual(imported[0].files[0], first.files[0].path);
+
+    const before = h.runs.length;
+    const [a, b] = await Promise.all([
+      h.tools.nyx_media_download.call({ urls: [CDN] }),
+      h.tools.nyx_media_download.call({ urls: ["https://file.deepytb.com/media/tasks/task_abc/1.png"] }),
+    ]);
+    assert.ok(h.runs.length - before >= 2, "both downloads ran, not one shared result: " + (h.runs.length - before));
+    assert.strictEqual(a.saved, 1);
+    assert.strictEqual(b.saved, 1);
+    assert.notStrictEqual(a.files[0].url, b.files[0].url, "each answer belongs to its own URL list");
+    assert.ok(a.files[0].url.endsWith("0.png") && b.files[0].url.endsWith("1.png"));
+  });
+
+  await test("nyx_media_job_status saves an inline Google video to disk and never returns its base64", async () => {
+    const h = host({ approval: "on", pollAnswer: () => new Promise(() => {}) });
+    h.secrets.set("nyx.google.apiKey", SECRET);
+    const videoB64 = "AAAAIGZ0eXBpc29t";
+    h.http.FetchAsync = async (req) => {
+      h.http.calls.push(req);
+      return {
+        ok: true,
+        status: 200,
+        text: JSON.stringify({
+          id: "inter_1",
+          status: "completed",
+          steps: [{ type: "model_output", content: [{ type: "video", mime_type: "video/mp4", data: videoB64 }] }],
+        }),
+      };
+    };
+    const out = await h.tools.nyx_media_job_status.call({ provider: "google", jobId: "inter_1", kind: "video" });
+    assert.strictEqual(out.status, "completed");
+    assert.strictEqual(out.inline, undefined, "the base64 does not go back to the model");
+    assert.ok(!JSON.stringify(out).includes(videoB64));
+    assert.strictEqual(out.downloads.saved, 1);
+    const writes = h.runs.filter((r) => r && r.env && r.env.NYX_FILE);
+    assert.strictEqual(writes.length, 1, "the inline bytes were written through Process.RunAsync");
+    assert.ok(writes[0].env.NYX_FILE.endsWith(".mp4"), writes[0].env.NYX_FILE);
+    assert.strictEqual(writes[0].stdin, videoB64);
+    assert.ok(!writes[0].args.join(" ").includes("NYX_FILE=" + writes[0].env.NYX_FILE));
   });
 
   Date.now = realNow;

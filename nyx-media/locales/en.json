@@ -282,5 +282,21 @@
   "codex.title": "Codex CLI (ChatGPT)",
   "codex.help": "Generates images via your local Codex CLI login without an OpenAI API key.",
   "codex.ready": "Signed in via Codex CLI",
-  "codex.notReady": "Not verified yet — press Check"
+  "codex.notReady": "Not verified yet — press Check",
+  "watch.partial": "Some are still missing: {{error}}",
+  "watch.unknown": "Nyx Media: no confirmation for {{model}}",
+  "unknown.confirm.title": "This generation may already be charged",
+  "unknown.confirm.body": "The provider did not confirm the first attempt. Check its dashboard or your balance first: preparing it again can end in a second charge.",
+  "unknown.confirm.yes": "Prepare it again",
+  "deleteKey.title": "Delete the {{provider}} key?",
+  "deleteKey.body": "The key cannot be recovered from here.",
+  "deleteKey.agent": "The agent asked for this. The key cannot be recovered from here.",
+  "panel.state.unknown": "Not confirmed",
+  "panel.unknown.note": "The provider may have made and charged this. Check its dashboard or your balance before you retry; nothing is sent again by itself.",
+  "panel.approval.references": "References sent ({{count}})",
+  "panel.approval.localFiles": "Files from this computer will be uploaded to {{provider}}:",
+  "panel.save.retrying": "Some files are not saved yet. Trying again in the background, at no cost.",
+  "panel.save.failed": "Some files could not be saved: {{error}}. Press Save again; it costs nothing.",
+  "panel.action.saveAgain": "Save again",
+  "studio.noModel": "Select an available model first."
 }

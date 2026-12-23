@@ -17,12 +17,17 @@
 //   1. nyx-fetch (ECH), when it is installed; it falls back to plain TLS by itself for sites with no ECH record.
 //   2. curl.exe, when nyx-fetch is not installed, or when nyx-fetch was cut and a download proxy is set. The proxy
 //      (an http forward proxy the user sets in Settings) is used ONLY for the hosts in PROXY_HOSTS.
-// No Authorization, cookie or other credential is ever sent with a download: each client gets the URL and nothing
-// else.
+// No Authorization, cookie or other credential is sent with a download: each client gets the URL and nothing else.
+// One exception: Google's own API host serves the videos it made only with the API key it was asked with
+// (ai.google.dev/gemini-api/docs/veo, read 2026-12-22). The key goes to that exact host, never to where it redirects.
+//
+// Secrets (the proxy, which may hold a password, and that key) reach curl on stdin as a config file: a command line is
+// readable by every other program of the same user.
 //
 // Every download is bounded by a time budget, because the host cuts a tool call at 30 to 45 s.
 
 const PROXY_HOSTS = ["file.deepytb.com"];
+const GOOGLE_FILE_HOST = "generativelanguage.googleapis.com";
 
 const EXTENSIONS = [
   ".png", ".jpg", ".jpeg", ".webp", ".gif",
@@ -58,7 +63,7 @@ function parseUrl(url) {
   if (!m) {
     return null;
   }
-  return { host: m[1].toLowerCase(), path: m[3] || "/" };
+  return { host: m[1].toLowerCase(), port: m[2] || "", path: m[3] || "/" };
 }
 
 function extensionOf(path) {
@@ -150,10 +155,14 @@ function notStarted(output) {
 }
 
 // Runs the first program of the list that starts. Returns the host's ProcessOutput plus `started`.
-async function runFirst(processService, programs, args, timeoutSec) {
+async function runFirst(processService, programs, args, timeoutSec, stdin) {
   let last = null;
   for (const program of programs) {
-    const output = await processService.RunAsync({ program: program, args: args, timeout: timeoutSec + 3 });
+    const spec = { program: program, args: args, timeout: timeoutSec + 3 };
+    if (stdin) {
+      spec.stdin = stdin;
+    }
+    const output = await processService.RunAsync(spec);
     last = output || { ok: false, error: "no output" };
     // A program that could not start has `error` and no exit code: try the next one.
     if (!notStarted(last)) {
@@ -221,6 +230,9 @@ async function downloadOne(processService, job) {
   const now = typeof job.now === "function" ? job.now : () => Date.now();
   const started = now();
   let echFile = null;
+  if (needsGoogleKey(parsed, job)) {
+    return downloadGoogle(processService, job, parsed);
+  }
   if (Array.isArray(job.echPrograms) && job.echPrograms.length > 0) {
     echFile = await downloadEch(processService, job, parsed);
     // Use curl only when nyx-fetch is missing, or when it was cut and the proxy can take this host.
@@ -246,9 +258,69 @@ async function downloadOne(processService, job) {
 // The largest file saved (2 GiB); nyx-fetch has the same limit, so a runaway answer cannot fill the disk.
 const MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024;
 
+// One `name = "value"` line of a curl config file.
+function configLine(name, value) {
+  return name + ' = "' + String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"\n';
+}
+
+function needsGoogleKey(parsed, job) {
+  return (
+    typeof job.googleKey === "string" &&
+    /^[!-~]+$/.test(job.googleKey) &&
+    parsed.host === GOOGLE_FILE_HOST &&
+    (parsed.port === "" || parsed.port === "443")
+  );
+}
+
+// A file on Google's API host: the key is sent there and redirects are not followed by curl, which would repeat a
+// custom header to the next host. Where the answer points is downloaded as any other URL, without the key.
+async function downloadGoogle(processService, job, parsed) {
+  const args = [
+    "-q",
+    "--config", "-",
+    "-sS",
+    "--fail",
+    "--proto", "=https",
+    "--create-dirs",
+    "--remove-on-error",
+    "--max-time", String(Math.max(1, Math.floor(job.timeoutSec))),
+    "--max-filesize", String(MAX_FILE_BYTES),
+    "-o", job.target,
+    "-w", "%{http_code} %{size_download} %{redirect_url}",
+    job.url,
+  ];
+  const stdin = configLine("header", "x-goog-api-key: " + job.googleKey);
+  const output = await runFirst(processService, CURL_PROGRAMS, args, job.timeoutSec, stdin);
+  const file = { url: job.url, path: job.target, via: "curl", viaProxy: false };
+  if (!output || !output.ok) {
+    file.ok = false;
+    file.error = explain(output || {}, parsed.host, false);
+    return file;
+  }
+  const parts = String(output.stdout || "").trim().split(/\s+/);
+  file.httpStatus = Number(parts[0]) || 0;
+  if (file.httpStatus >= 300 && file.httpStatus < 400) {
+    const next = parseUrl(parts[2]);
+    if (!next) {
+      return Object.assign(file, { ok: false, error: "the file server redirected to an address that is not https" });
+    }
+    const followed = await downloadCurl(processService, Object.assign({}, job, { url: parts[2] }), next);
+    followed.url = job.url;
+    return followed;
+  }
+  file.bytes = Number(parts[1]) || 0;
+  file.ok = file.bytes > 0;
+  if (!file.ok) {
+    file.error = "the server answered with an empty file";
+  }
+  return file;
+}
+
 async function downloadCurl(processService, job, parsed) {
   const viaProxy = usesProxy(parsed.host, job.proxy);
+  // -q first: without it curl also reads the user's .curlrc, which could add options to this download.
   const args = [
+    "-q",
     "-sS",
     "-L",
     "--fail",
@@ -262,11 +334,12 @@ async function downloadCurl(processService, job, parsed) {
     "-w", "%{http_code} %{size_download} %{content_type}",
   ];
   if (viaProxy) {
-    args.push("-x", job.proxy);
+    args.push("--config", "-");
   }
   args.push(job.url);
 
-  const output = await runFirst(processService, CURL_PROGRAMS, args, job.timeoutSec);
+  const stdin = viaProxy ? configLine("proxy", job.proxy) : "";
+  const output = await runFirst(processService, CURL_PROGRAMS, args, job.timeoutSec, stdin);
   const file = { url: job.url, path: job.target, via: viaProxy ? "proxy" : "curl", viaProxy: viaProxy };
   if (output && output.ok) {
     const parts = String(output.stdout || "").trim().split(/\s+/);
@@ -287,7 +360,9 @@ async function downloadCurl(processService, job, parsed) {
   return file;
 }
 
-// input: { urls, folder, proxy, prefix, budgetSec, now }
+// input: { urls, folder, proxy, prefix, budgetSec, now, only?, googleKey?, defaultExt? }
+// only: positions in urls to save (a retry of the missing ones keeps the names of the first attempt).
+// defaultExt: used when the URL's path names no known media type, as Google's ":download" does.
 // deps: { process } — the host Process service.
 // Downloads the URLs one after the other until the budget runs out; the rest are reported as pending.
 async function downloadAll(input, deps) {
@@ -303,21 +378,31 @@ async function downloadAll(input, deps) {
   const started = now();
   const prefix = safePart(input.prefix, "nyx-" + started);
 
+  const only = Array.isArray(input.only) ? input.only : null;
+  const wanted = only ? urls.filter((url, i) => only.includes(i)).length : urls.length;
+  const defaultExt = EXTENSIONS.includes(input.defaultExt) ? input.defaultExt : "";
+
   const files = [];
   const pending = [];
   for (let i = 0; i < urls.length; i++) {
+    if (only && !only.includes(i)) {
+      continue;
+    }
     const left = Math.floor((budgetMs - (now() - started)) / 1000);
     if (left < 3) {
       pending.push(urls[i]);
       continue;
     }
     const parsed = parseUrl(urls[i]);
-    const name = prefix + (urls.length > 1 ? "-" + (i + 1) : "") + extensionOf(parsed.path);
+    const found = extensionOf(parsed.path);
+    const ext = found === ".bin" && defaultExt ? defaultExt : found;
+    const name = prefix + (urls.length > 1 ? "-" + (i + 1) : "") + ext;
     files.push(
       await downloadOne(processService, {
         url: urls[i],
         target: joinPath(folder, name),
         proxy: proxy,
+        googleKey: input.googleKey,
         timeoutSec: left,
         echPrograms: Array.isArray(input.echPrograms) ? input.echPrograms : [],
         now: now,
@@ -326,7 +411,7 @@ async function downloadAll(input, deps) {
   }
 
   const saved = files.filter((f) => f.ok).length;
-  let note = `${saved} of ${urls.length} file(s) saved in ${folder}`;
+  let note = `${saved} of ${wanted} file(s) saved in ${folder}`;
   if (pending.length > 0) {
     note += `; ${pending.length} not started for lack of time, call nyx_media_download with them`;
   }
@@ -344,6 +429,7 @@ module.exports = {
   parseUrl,
   extensionOf,
   echPrograms,
+  GOOGLE_FILE_HOST,
   ECH_PROGRAM,
   PROXY_HOSTS,
   CURL_PROGRAMS,

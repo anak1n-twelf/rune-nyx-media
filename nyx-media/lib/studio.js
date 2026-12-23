@@ -149,6 +149,8 @@ function create(deps) {
     srefEditorOpen: false,
     srefSv: "",
     srefError: "",
+    // "draft" or "generate" while that button's request is being checked.
+    busy: "",
   };
 
   let promptEditor = null;
@@ -253,6 +255,7 @@ function create(deps) {
   function open(opts) {
     const cfg = opts && typeof opts === "object" ? opts : {};
     ensureBaseEditors();
+    visit += 1;
     state.open = true;
     state.kind = KINDS.includes(cfg.kind) ? cfg.kind : "image";
     const defs = readDefaults();
@@ -316,7 +319,31 @@ function create(deps) {
     return out;
   }
 
+  // The chosen shape under the user's own controls: a size picked by hand wins over the preset's.
+  function withPreset(options, prompt) {
+    if (state.kind !== "image" || !state.preset || state.preset === "custom") {
+      return options;
+    }
+    const shaped = presets.applyPreset(state.preset, state.provider, state.model, options, prompt);
+    for (const key of presets.DIMENSION_KEYS) {
+      if (options[key] !== undefined) shaped[key] = options[key];
+    }
+    return shaped;
+  }
+
+  // Counts the times the dialog was opened, so an answer that comes late never closes a later one.
+  let visit = 0;
+
+  function failed(err) {
+    state.error = err && err.message ? err.message : String(err);
+    refresh();
+    return false;
+  }
+
+  // Hands the request over and closes. While the handler is still checking it (a promise) the dialog stays open and
+  // takes no second press; when it refuses, the error shows here and what was written is kept.
   function submit(mode) {
+    if (state.busy) return false;
     const entry = currentEntry();
     if (!entry) {
       state.error = T("studio.noModel", {}, "Select an available model first.");
@@ -330,16 +357,7 @@ function create(deps) {
       return false;
     }
     try {
-      const merged = Object.assign({}, readDraftValues(entry));
-      if (state.kind === "image" && state.preset && typeof presets.presetOptions === "function") {
-        const presetOpts = presets.presetOptions(entry, state.preset);
-        if (presetOpts && typeof presetOpts === "object") {
-          for (const [k, v] of Object.entries(presetOpts)) {
-            if (merged[k] === undefined || merged[k] === "") merged[k] = v;
-          }
-        }
-      }
-      const options = contracts.buildOptions(entry, merged, state.refs);
+      const options = withPreset(contracts.buildOptions(entry, readDraftValues(entry), state.refs), prompt);
       state.error = "";
       const payload = {
         provider: state.provider,
@@ -354,19 +372,31 @@ function create(deps) {
         mode === "generate" && typeof deps.generateNow === "function"
           ? deps.generateNow
           : deps.createDraft;
-      if (typeof handler === "function") {
-        const ok = handler(payload);
-        if (ok === false) return false;
+      const result = typeof handler === "function" ? handler(payload) : undefined;
+      if (result === false) return false;
+      if (result && typeof result.then === "function") {
+        const mine = visit;
+        state.busy = mode;
+        refresh();
+        return result.then(
+          () => {
+            state.busy = "";
+            if (state.open && visit === mine) close();
+            else refresh();
+            return true;
+          },
+          (err) => {
+            state.busy = "";
+            return failed(err);
+          },
+        );
       }
       close();
       return true;
     } catch (err) {
-      state.error = err && err.message ? err.message : String(err);
-      refresh();
-      return false;
+      return failed(err);
     }
   }
-
   function renderSrefSection(entry) {
     if (!entry || entry.family !== "midjourney") return null;
     const rows = loadStyleRefs();
@@ -745,8 +775,23 @@ function create(deps) {
     return ui.col({ w: "full", gap: 6 }, items);
   }
 
-  function render(_view) {
+  // Everything the dialog draws: refresh() covers this module's own state, and the prompt decides what the style
+  // section says.
+  function version() {
+    return [
+      typeof deps.version === "function" ? deps.version() : "",
+      JSON.stringify(state),
+      promptEditor && typeof promptEditor.Version === "function" ? promptEditor.Version() : editorText(promptEditor),
+      deps.styleRefsStore && typeof deps.styleRefsStore.get === "function" ? deps.styleRefsStore.get() : "",
+    ].join("|");
+  }
+
+  function render(view) {
     ensureBaseEditors();
+    return view && typeof view.Memo === "function" ? view.Memo("nyx-studio", version(), build) : build();
+  }
+
+  function build() {
     const entry = currentEntry();
     const provs = providersFor(state.kind);
     const models = state.provider ? modelOptionsFor(state.kind, state.provider) : [];
@@ -775,7 +820,7 @@ function create(deps) {
       ui.select({
         key: "studio-provider",
         value: state.provider,
-        options: provs.map((p) => ({ value: p, label: p })),
+        options: provs.map((p) => ({ value: p, label: typeof deps.providerLabel === "function" ? deps.providerLabel(p) : p })),
         onChange: (ev) => selectProvider(ev && ev.value),
       }),
       ui.select({
@@ -802,14 +847,14 @@ function create(deps) {
     }
 
     if (state.kind === "image" && entry && typeof presets.presetsFor === "function") {
-      const pList = presets.presetsFor(entry).filter((p) => p && p.supported !== false);
+      const pList = presets.presetsFor(state.provider, state.model).filter((p) => p.available);
       if (pList.length > 0) {
         body.push(
           ui.select({
             key: "studio-preset",
             value: state.preset,
             options: [{ value: "", label: T("studio.preset", {}, "Preset") + ": Auto" }].concat(
-              pList.map((p) => ({ value: p.id, label: p.name || p.id })),
+              pList.map((p) => ({ value: p.id, label: T(p.labelKey, {}, p.id) })),
             ),
             onChange: (ev) => {
               state.preset = ev && typeof ev.value === "string" ? ev.value : "";
@@ -850,6 +895,8 @@ function create(deps) {
           text: T("studio.saveDraft", {}, "Save draft"),
           variant: "neutral",
           size: "small",
+          loading: state.busy === "draft",
+          disabled: state.busy !== "",
           onPress: () => submit("draft"),
         }),
       );
@@ -860,6 +907,8 @@ function create(deps) {
         text: T("studio.generate", {}, "Generate"),
         variant: "contrast",
         size: "small",
+        loading: state.busy === "generate",
+        disabled: state.busy !== "",
         onPress: () => submit("generate"),
       }),
     );

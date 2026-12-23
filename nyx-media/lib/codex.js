@@ -129,70 +129,67 @@ function parseErrorLine(stdout) {
   return "";
 }
 
-function generationScript(folder, jobId) {
-  const safeFolder = download.checkFolder(folder);
-  if (safeFolder.includes("'") || /[\r\n]/.test(safeFolder)) {
-    throw new Error("the download folder contains a single quote or newline and cannot be used safely");
-  }
-  const safeJobId = String(jobId || "codex").replace(/[^A-Za-z0-9._-]/g, "");
-  return [
-    "$ErrorActionPreference = 'Continue'",
-    "$cmd = Get-Command codex.cmd, codex -ErrorAction SilentlyContinue | Select-Object -First 1",
-    "if (-not $cmd) { Write-Output ('" + ERR_PREFIX + "Codex CLI not found in PATH'); exit 127 }",
-    "$imgRoot = Join-Path $env:USERPROFILE '.codex\\generated_images'",
-    "$before = @{}",
-    "if (Test-Path $imgRoot) {",
-    "  Get-ChildItem -LiteralPath $imgRoot -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $before[$_.FullName] = $true }",
-    "}",
-    "$destDir = '" + safeFolder + "'",
-    "[IO.Directory]::CreateDirectory($destDir) | Out-Null",
-    "$beforeDest = @{}",
-    "Get-ChildItem -LiteralPath $destDir -File -ErrorAction SilentlyContinue | ForEach-Object { $beforeDest[$_.FullName] = $true }",
-    "$prompt = [Console]::In.ReadToEnd()",
-    "$out = $prompt | & $cmd.Source exec --skip-git-repo-check -C $destDir --sandbox workspace-write --enable image_generation -c model_reasoning_effort=low - 2>&1",
-    "$code = $LASTEXITCODE",
-    "$found = @()",
-    "if (Test-Path $imgRoot) {",
-    "  $found = @(Get-ChildItem -LiteralPath $imgRoot -Recurse -File -ErrorAction SilentlyContinue | Where-Object { -not $before.ContainsKey($_.FullName) -and $_.Extension -match '^\\.(png|jpe?g|webp)$' } | Sort-Object LastWriteTimeUtc -Descending)",
-    "}",
-    "if ($found.Count -gt 0) {",
-    "  $idx = 0",
-    "  foreach ($f in $found) {",
-    "    $idx++",
-    "    $ext = $f.Extension.ToLowerInvariant()",
-    "    $suffix = if ($found.Count -gt 1) { '-' + $idx } else { '' }",
-    "    $dest = Join-Path $destDir ('" + safeJobId + "' + $suffix + $ext)",
-    "    Copy-Item -LiteralPath $f.FullName -Destination $dest -Force",
-    "    Write-Output ('" + SAVED_PREFIX + "' + $dest)",
-    "  }",
-    "  exit 0",
-    "}",
-    "$foundDest = @(Get-ChildItem -LiteralPath $destDir -File -ErrorAction SilentlyContinue | Where-Object { -not $beforeDest.ContainsKey($_.FullName) -and $_.Extension -match '^\\.(png|jpe?g|webp)$' } | Sort-Object LastWriteTimeUtc -Descending)",
-    "if ($foundDest.Count -gt 0) {",
-    "  foreach ($f in $foundDest) { Write-Output ('" + SAVED_PREFIX + "' + $f.FullName) }",
-    "  exit 0",
-    "}",
-    "$msg = (($out | ForEach-Object { $_.ToString() }) -join ' ') -replace '\\s+', ' '",
-    "if ($msg.Length -gt 320) { $msg = $msg.Substring($msg.Length - 320) }",
-    "Write-Output ('" + ERR_PREFIX + "' + $msg.Trim())",
-    "if ($code -ne 0) { exit $code }",
-    "exit 2",
-  ].join("; ");
+// Constant: the folder and the job name travel in environment variables and the prompt on stdin, all as UTF-8, so
+// nothing the caller writes is ever read as code. The mutex runs one generation at a time across windows, because the
+// new image is found by comparing Codex's folder before and after.
+const GENERATION_SCRIPT = [
+  "$ErrorActionPreference = 'Continue'",
+  "$utf8 = New-Object Text.UTF8Encoding $false",
+  "$OutputEncoding = $utf8",
+  "try { [Console]::OutputEncoding = $utf8 } catch { }",
+  "$say = New-Object IO.StreamWriter([Console]::OpenStandardOutput(), $utf8)",
+  "$say.AutoFlush = $true",
+  "$prompt = (New-Object IO.StreamReader([Console]::OpenStandardInput(), $utf8)).ReadToEnd()",
+  "$cmd = Get-Command codex.cmd, codex -ErrorAction SilentlyContinue | Select-Object -First 1",
+  "if (-not $cmd) { $say.WriteLine('NYX_ERR:Codex CLI not found in PATH'); exit 127 }",
+  "$lock = New-Object Threading.Mutex($false, 'Local\\nyx-media-codex')",
+  "$mine = $false",
+  "try { $mine = $lock.WaitOne(190000) } catch [Threading.AbandonedMutexException] { $mine = $true }",
+  "if (-not $mine) { $say.WriteLine('NYX_ERR:another Codex generation is still running; nothing was started'); exit 3 }",
+  "$imgRoot = Join-Path $env:USERPROFILE '.codex\\generated_images'",
+  "$before = @{}",
+  "if (Test-Path -LiteralPath $imgRoot) { Get-ChildItem -LiteralPath $imgRoot -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $before[$_.FullName] = $true } }",
+  "$destDir = $env:NYX_DEST",
+  "[IO.Directory]::CreateDirectory($destDir) | Out-Null",
+  "$out = $prompt | & $cmd.Source exec --skip-git-repo-check -C $destDir --sandbox workspace-write --enable image_generation -c model_reasoning_effort=low - 2>&1",
+  "$code = $LASTEXITCODE",
+  "$found = @()",
+  "if (Test-Path -LiteralPath $imgRoot) { $found = @(Get-ChildItem -LiteralPath $imgRoot -Recurse -File -ErrorAction SilentlyContinue | Where-Object { -not $before.ContainsKey($_.FullName) -and $_.Extension -match '^\\.(png|jpe?g|webp)$' } | Sort-Object LastWriteTimeUtc -Descending) }",
+  "$lock.ReleaseMutex()",
+  "$idx = 0",
+  "foreach ($f in $found) { $idx++; $suffix = if ($found.Count -gt 1) { '-' + $idx } else { '' }; $dest = Join-Path $destDir ($env:NYX_JOB + $suffix + $f.Extension.ToLowerInvariant()); Copy-Item -LiteralPath $f.FullName -Destination $dest -Force; $say.WriteLine('NYX_SAVED:' + $dest) }",
+  "if ($found.Count -gt 0) { exit 0 }",
+  "$msg = (($out | ForEach-Object { $_.ToString() }) -join ' ') -replace '\\s+', ' '",
+  "if ($msg.Length -gt 320) { $msg = $msg.Substring($msg.Length - 320) }",
+  "$say.WriteLine('NYX_ERR:' + $msg.Trim())",
+  "if ($code -ne 0) { exit $code }",
+  "exit 2",
+].join("; ");
+
+// The host kills the process at this many seconds: the wait for another window's generation plus our own run.
+const GENERATION_TIMEOUT_S = 380;
+let lastGeneration = Promise.resolve();
+
+// One at a time in this window; the script's mutex covers the others.
+function generateImage(req, folder, processService) {
+  const run = lastGeneration.then(() => generateOne(req, folder, processService));
+  lastGeneration = run.catch(() => {});
+  return run;
 }
 
-async function generateImage(req, folder, processService) {
+async function generateOne(req, folder, processService) {
   if (!processService || typeof processService.RunAsync !== "function") {
     throw new Error("the host has no Process service, so Codex image generation cannot run");
   }
   const promptText = buildPrompt(req);
-  const stamp = Date.now().toString(36);
-  const jobId = "codex-" + stamp;
-  const script = generationScript(folder, jobId);
+  const destination = download.checkFolder(folder);
+  const jobId = "codex-" + Date.now().toString(36);
   const res = await processService.RunAsync({
     program: "powershell.exe",
-    args: ["-NoProfile", "-NonInteractive", "-Command", script],
+    args: ["-NoProfile", "-NonInteractive", "-Command", GENERATION_SCRIPT],
+    env: { NYX_DEST: destination, NYX_JOB: jobId },
     stdin: promptText,
-    timeout: 180,
+    timeout: GENERATION_TIMEOUT_S,
   });
   const files = parseSavedFiles(res && res.stdout);
   if (files.length === 0) {
@@ -211,7 +208,7 @@ async function generateImage(req, folder, processService) {
     jobId: jobId,
     completed: true,
     files: files,
-    folder: folder,
+    folder: destination,
     artifacts: [],
   };
 }
@@ -221,7 +218,7 @@ module.exports = {
   parseSavedFiles,
   parseStatusOutput,
   checkStatus,
-  generationScript,
+  GENERATION_SCRIPT,
   generateImage,
   SAVED_PREFIX,
 };

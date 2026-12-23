@@ -27,8 +27,13 @@ const JOB_ID_PATTERN = /^(?!\.+$)[A-Za-z0-9._-]{1,200}$/;
 // because the reference does not settle which one each answers with.
 const ID_FIELDS = { reapi: ["task_id", "id"], cometapi: ["id", "task_id"] };
 
-const COMPLETED = ["completed", "complete", "succeeded", "success", "done", "finished"];
-const FAILED = ["failed", "failure", "error", "errored", "cancelled", "canceled", "rejected"];
+// Kling on CometAPI ends with "succeed" and Flux with "Ready" (apidoc.cometapi.com, read 2026-12-22). Flux's
+// refusals are phrases, matched whole after lowercasing.
+const COMPLETED = ["completed", "complete", "succeeded", "succeed", "success", "done", "finished", "ready"];
+const FAILED = [
+  "failed", "failure", "error", "errored", "cancelled", "canceled", "rejected",
+  "request moderated", "content moderated", "task not found",
+];
 const PROCESSING = ["processing", "in_progress", "inprogress", "running", "generating", "started"];
 const QUEUED = ["queued", "queue", "pending", "in_queue", "inqueue", "created", "submitted", "waiting", "not_started"];
 const MODAL = ["modal", "action_required", "awaiting_action", "awaiting_input"];
@@ -57,6 +62,8 @@ function rootsOf(body) {
   for (const name of ["data", "task", "result", "output"]) {
     add(top[name]);
   }
+  // Kling answers the task itself or inside an envelope, which a gateway may wrap once more: data.data.
+  add(objectOf(top.data) && top.data.data);
   // CometAPI wraps the job in data.output; the unwrapped reAPI shape has output at the top.
   for (const name of ["data", "task", "result"]) {
     add(objectOf(top[name]) && top[name].output);
@@ -174,6 +181,13 @@ function artifactUrls(body) {
     for (const field of ["image_urls", "video_urls", "audio_urls", "tracks"]) {
       pushUrls(urls, root[field]);
     }
+    // Kling: task_result.videos[].url. Flux: result.sample.
+    const taskResult = objectOf(root.task_result);
+    if (taskResult) {
+      pushUrls(urls, taskResult.videos);
+      pushUrls(urls, taskResult.images);
+    }
+    pushUrls(urls, [root.sample]);
   }
   // CometAPI's model-routes poll: the artifacts sit in data[0].outputs[] ({type, url, duration}).
   const top = objectOf(body);
@@ -280,6 +294,18 @@ function kindOf(model) {
   return "image";
 }
 
+// A create call whose outcome nobody knows: the job may exist and be charged. The mark travels on the error so the
+// job is stored as "unknown" (retry only after an explicit confirmation) instead of "failed".
+function unknownOutcome(text) {
+  const err = new Error(text);
+  err.unknownOutcome = true;
+  return err;
+}
+
+const MAY_BE_CHARGED =
+  "nothing was retried. The provider may still have created (and charged) the job: check its dashboard or" +
+  " balance before sending the same request again";
+
 function noteForCompleted(count) {
   if (count === 0) {
     return "completed, but the answer carried no artifact URL; nothing was downloaded";
@@ -348,9 +374,11 @@ async function createJob(input, key, options) {
   );
 
   if (result.error) {
-    throw new Error(
-      `no answer from ${request.provider}: ${result.error}; nothing was retried. The provider may still have` +
-        " created (and charged) the job: check its dashboard or balance before sending the same request again",
+    throw unknownOutcome(`no answer from ${request.provider}: ${result.error}; ${MAY_BE_CHARGED}`);
+  }
+  if (result.status >= 500) {
+    throw unknownOutcome(
+      `the ${request.provider} create call failed with HTTP ${result.status}${refusalOf(result, key)}; ${MAY_BE_CHARGED}`,
     );
   }
   if (!result.ok) {
@@ -363,7 +391,7 @@ async function createJob(input, key, options) {
 
   const jobId = readJobId(request.provider, result.json);
   if (!jobId) {
-    throw new Error(
+    throw unknownOutcome(
       `the ${request.provider} create call answered HTTP ${result.status} with no job id, so there is nothing` +
         " to check; the body is not returned. The job may exist and be charged: check the provider's dashboard or" +
         " balance before sending the same request again",
@@ -418,14 +446,25 @@ async function runSyncJob(input, key, options) {
       secret: key,
       timeoutMs: opts.timeoutMs || 60000,
       maxJsonBytes: 64 * 1024 * 1024,
+      largeBody: true,
     },
     opts.http,
   );
   if (result.error) {
-    throw new Error(`no answer from ${request.provider}: ${result.error}; nothing was retried`);
+    throw unknownOutcome(`no answer from ${request.provider}: ${result.error}; ${MAY_BE_CHARGED}`);
+  }
+  if (result.status >= 500) {
+    throw unknownOutcome(
+      `the ${request.provider} create call failed with HTTP ${result.status}${refusalOf(result, key)}; ${MAY_BE_CHARGED}`,
+    );
   }
   if (!result.ok) {
     throw new Error(`the ${request.provider} create call failed with HTTP ${result.status}${refusalOf(result, key)}; nothing was retried`);
+  }
+  if (!result.json) {
+    throw unknownOutcome(
+      `the ${request.provider} call answered HTTP ${result.status} but its body could not be read (cut or too large); ${MAY_BE_CHARGED}`,
+    );
   }
   const artifacts = artifactUrls(result.json);
   const b64Images = [];
@@ -473,7 +512,7 @@ async function runSyncJob(input, key, options) {
       `the ${request.provider} response contained no image or artifact URL` + (reason ? ` (${reason})` : ""),
     );
   }
-  const jobId = readJobId(request.provider, result.json) || "sync-" + Date.now().toString(36);
+  const jobId = readJobId(request.provider, result.json) || "sync-" + Date.now().toString(36) + "-" + Math.floor(Math.random() * 1679616).toString(36);
   return {
     provider: request.provider,
     model: request.model,
@@ -545,6 +584,7 @@ async function jobStatus(input, key, options) {
       secret: key,
       timeoutMs: opts.timeoutMs,
       maxJsonBytes: provider === "google" ? 64 * 1024 * 1024 : undefined,
+      largeBody: provider === "google",
     },
     opts.http,
   );
@@ -559,6 +599,10 @@ async function jobStatus(input, key, options) {
   if (provider === "google") {
     const top = objectOf(result.json);
     const urls = [];
+    const inline = [];
+    if (!top) {
+      throw new Error("the google job lookup answered with a body that could not be read");
+    }
     let status = "processing";
     if (top && typeof top.status === "string") {
       // Interactions API (gemini-omni-1.2-flash)
@@ -566,8 +610,25 @@ async function jobStatus(input, key, options) {
       if (st === "completed" || st === "active" || st === "succeeded") status = "completed";
       else if (st === "failed" || st === "cancelled" || st === "canceled" || st === "error") status = "failed";
       else status = "processing";
-      const outputs = Array.isArray(top.outputs) ? top.outputs : [];
+      const outputs = (Array.isArray(top.outputs) ? top.outputs : []).slice();
+      // The REST answer carries the video in steps[].content[], and a GET gives it as base64 in `data` even when
+      // the job was created with URI delivery (ai.google.dev/gemini-api/docs/omni, read 2026-12-22). Only the
+      // model's own output counts: a user_input step holds the reference images.
+      for (const step of Array.isArray(top.steps) ? top.steps : []) {
+        if (objectOf(step) && step.type === "model_output" && Array.isArray(step.content)) {
+          for (const part of step.content) {
+            if (objectOf(part) && part.type === "video") outputs.push(part);
+          }
+        }
+      }
+      if (objectOf(top.output_video)) outputs.push(top.output_video);
       for (const item of outputs) {
+        if (objectOf(item) && typeof item.data === "string" && item.data !== "") {
+          if (!inline.some((have) => have.data === item.data)) {
+            inline.push({ data: item.data, mimeType: typeof item.mime_type === "string" ? item.mime_type : "video/mp4" });
+          }
+          continue;
+        }
         const uri =
           item && typeof item.uri === "string"
             ? item.uri
@@ -577,9 +638,6 @@ async function jobStatus(input, key, options) {
                 ? item.url
                 : "";
         if (/^https?:\/\//i.test(uri) && !urls.includes(uri)) urls.push(uri);
-      }
-      if (top.output_video && typeof top.output_video.uri === "string" && /^https?:\/\//i.test(top.output_video.uri)) {
-        if (!urls.includes(top.output_video.uri)) urls.push(top.output_video.uri);
       }
     } else {
       // Legacy predictLongRunning operations API
@@ -602,9 +660,17 @@ async function jobStatus(input, key, options) {
       provider: provider,
       jobId: jobId,
       status: status,
-      note: status === "completed" ? noteForCompleted(urls.length) : NOTE_BY_STATUS[status],
+      note:
+        status !== "completed"
+          ? NOTE_BY_STATUS[status]
+          : inline.length > 0
+            ? `completed: ${inline.length} file(s) came inside the answer`
+            : noteForCompleted(urls.length),
     };
-    if (status === "completed") out.artifacts = urls;
+    if (status === "completed") {
+      out.artifacts = urls;
+      if (inline.length > 0) out.inline = inline;
+    }
     return out;
   }
 

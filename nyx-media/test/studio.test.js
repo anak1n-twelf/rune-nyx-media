@@ -236,4 +236,65 @@ function harness(extra) {
   }
 }
 
-console.log("studio.test.js: all tests passed");
+// 6. Presets: available shapes are offered, applied on Generate, and unbuildable shapes are hidden.
+{
+  const presets = require("../lib/presets");
+  const h = harness();
+  h.studio.open({ kind: "image", provider: "reapi", model: "nano-banana-2.1", prompt: "a fern" });
+  let tree = h.studio.render();
+  const select = byKey(tree, "studio-preset");
+  assert.ok(select, "preset select rendered for a model with shapes");
+  assert.ok(select.props.options.some((o) => o.value === "wallpaper"), "wallpaper is offered");
+  select.props.onChange({ value: "wallpaper" });
+  tree = h.studio.render();
+  byKey(tree, "studio-create").props.onPress();
+  assert.equal(h.generated.length, 1);
+  assert.equal(h.generated[0].preset, "wallpaper");
+  assert.deepEqual(
+    h.generated[0].options,
+    presets.applyPreset("wallpaper", "reapi", "nano-banana-2.1", {}, "a fern"),
+    "the chosen shape is really in the request options",
+  );
+
+  const fixed = harness();
+  fixed.studio.open({ kind: "image", provider: "cometapi", model: "gpt-image-2.6-flare", prompt: "a square" });
+  tree = fixed.studio.render();
+  const fixedSelect = byKey(tree, "studio-preset");
+  assert.ok(fixedSelect, "a model with only some shapes still has the select");
+  const values = fixedSelect.props.options.map((o) => o.value);
+  assert.equal(values.includes("wallpaper"), false, "an unavailable shape is not offered");
+  assert.equal(values.includes("mobile"), false, "an unavailable shape is not offered");
+  assert.ok(values.includes("post") && values.includes(""), "post and Auto stay offered: " + values.join(","));
+}
+
+// 7. A draft that fails validation keeps the dialog open with the prompt intact, and a pending press disables repeats.
+(async () => {
+  const drafts = [];
+  let rejectDraft = null;
+  const h = harness({
+    createDraft: (req) => {
+      drafts.push(req);
+      return new Promise((_resolve, reject) => {
+        rejectDraft = reject;
+      });
+    },
+  });
+  h.studio.open({ kind: "image", provider: "reapi", model: "nano-banana-2.1", prompt: "keep me" });
+  let tree = h.studio.render();
+  const first = byKey(tree, "studio-save-draft").props.onPress();
+  tree = h.studio.render();
+  assert.equal(byKey(tree, "studio-save-draft").props.disabled, true, "the buttons are disabled while checking");
+  assert.equal(byKey(tree, "studio-save-draft").props.onPress(), false, "a second press is ignored");
+  assert.equal(drafts.length, 1);
+  rejectDraft(new Error("no reapi key is stored"));
+  await first;
+  tree = h.studio.render();
+  assert.equal(h.getClosed(), 0, "the dialog stays open after a refused draft");
+  assert.equal(byKey(tree, "studio-prompt").props.editor.Text(), "keep me", "the prompt is not lost");
+  assert.ok(findAll(tree, (n) => n.type === "text" && String(n.props.rendered || "").includes("no reapi key is stored")).length >= 1, "the error is shown in the dialog");
+  assert.equal(byKey(tree, "studio-save-draft").props.disabled, false, "the buttons work again");
+  console.log("studio.test.js: all tests passed");
+})().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});

@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.14.0 - 2026-12-22
+
+### Security
+
+- **No PowerShell injection through paths:** the folder, job name, local reference image and output file now travel
+  in environment variables to constant scripts, never inside the script text. That covers folder rebuild, Codex
+  generation, reading local Google reference images, writing inline results and audio playback. Network (UNC) image
+  paths are refused. Multipart boundaries are fresh per request and checked against every value, so a prompt cannot
+  add fields to a video request.
+- **Secrets off the command line:** the download proxy and Google's API key reach `curl` through stdin as a config
+  file, and `curl` runs with `-q` so the user's `.curlrc` is ignored. Google's key is sent only to
+  `generativelanguage.googleapis.com`, never to a redirect target.
+- **Keys and spending need a decision:** deleting a provider key (Settings or `nyx_media_delete_key`) asks in a
+  dialog first. Unknown-outcome jobs and Retry on them ask before preparing another request.
+
+### Fixed
+
+- **No more double charges:** a POST that times out, gets a 5xx or returns no job id is no longer marked failed with
+  an immediate Retry. It ends in the new **Not confirmed** state (*unknown*), is never retried automatically, and
+  Retry asks for confirmation. Sends are prepared with a 120 s create timeout; a second window no longer mistakes a
+  send in progress for a dead one. Resume after a real crash also marks a stranded send as unknown.
+- **Paid results are kept:** large sync images are read as bytes (up to 64 MiB), so a 4K/8K base64 answer is not
+  cut. Google video returned inline in a poll answer is written to disk instead of being lost or echoed to the
+  model. A finished job whose files did not all land now retries saving in the background (30 s, 2 min, 10 min)
+  with fresh links and a long budget, and offers **Save again**; a tool call that saves a finished job updates its
+  card. Files that came from a sync URL answer are stored as paths (old stored entries are normalized on read).
+- **CometAPI Kling and Flux statuses:** Kling's `succeed` + `task_result.videos[].url` and Flux's `Ready` +
+  `result.sample` (and its moderation refusals) are understood. Google Veo polls keep the model in the operation
+  URL, and Omni `steps[].content[]` / `output_video` video answers are read.
+- **Studio works:** Generate no longer crashes, provider labels resolve, the session is kept, presets are listed
+  only when available and really applied, Save draft stays open on error with the prompt intact, and Studio uses a
+  Memo. A draft with a preset no longer overwrites the user's own size choice.
+- **Watch and downloads:** a transient file download failure no longer ends as “completed” with no recovery; two
+  unnamed `nyx_media_download` calls keep separate results; sync results and downloaded files reach the gallery as
+  real paths. Retry snapshots keep the builders' full limits and refuse oversized requests whole instead of silently
+  shortening them.
+- **Panel and Settings performance and correctness:** a 10 Hz running clock only rebuilds the running card; long
+  lists use the host's virtual list and load images only for visible rows; search filters at once and saves after a
+  pause; Settings and Studio are memoized and no longer read balances or start requests during render; a stale
+  balance answer cannot overwrite a newer key; Open/Play use `System.OpenPath` / `Audio.PlayBytesAsync` and fall
+  back to Reveal; approval cards list every reference and warn about local files being uploaded; failed video
+  playback, language and theme changes redraw correctly.
+- **List reading:** the watcher shares one parsed snapshot of the job list while the JSON text is unchanged.
+- **nyx-fetch:** DNS-over-HTTPS gets its own 5 s budget; socket read/write timeouts are renewed before every read
+  so a slow trickle cannot outlive `--max-time`; old `.part` files are cleaned up. The plugin stays compatible
+  with the previous exe.
+
 ## 0.13.0 - 2026-12-21
 
 ### Added

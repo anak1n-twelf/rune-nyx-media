@@ -63,36 +63,6 @@ function referenceSlotsFor(entry) {
   return { supported: slots.length > 0, slots: slots, modes: modes };
 }
 
-function fallbackPublicHttpsUrl(value) {
-  if (typeof value !== "string" || value.indexOf("https://") !== 0 || /\s/.test(value)) return false;
-  let u;
-  try { u = new URL(value); } catch (err) { return false; }
-  if (u.protocol !== "https:" || u.username || u.password) return false;
-  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (!host || host === "localhost" || /\.(localhost|local|internal|lan|home|corp|intranet|localdomain)$/.test(host)) return false;
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
-    const p = host.split(".").map(Number);
-    if (p.some((n) => n > 255) || p[0] === 0 || p[0] === 10 || p[0] === 127 || p[0] >= 224 ||
-      (p[0] === 172 && p[1] >= 16 && p[1] <= 31) || (p[0] === 192 && p[1] === 168) ||
-      (p[0] === 169 && p[1] === 254) || (p[0] === 100 && p[1] >= 64 && p[1] <= 127) ||
-      (p[0] === 198 && (p[1] === 18 || p[1] === 19)) || (p[0] === 192 && p[1] === 0 && p[2] === 2) ||
-      (p[0] === 198 && p[1] === 51 && p[2] === 100) || (p[0] === 203 && p[1] === 0 && p[2] === 113)) return false;
-    return true;
-  }
-  if (host.indexOf(":") >= 0) {
-    if (/^(?:::1|::|f[cd][0-9a-f]{0,2}:|fe[89ab][0-9a-f]?:|ff[0-9a-f]{0,2}:|::ffff:)/i.test(host)) return false;
-    return /^[0-9a-f:]+$/.test(host);
-  }
-  const labels = host.split(".");
-  if (labels.length < 2) return false;
-  if (!labels.every((l) => /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(l))) return false;
-  return /[a-z]/.test(labels[labels.length - 1]);
-}
-
-function validatorUrl() {
-  return typeof providers.isPublicHttpsUrl === "function" ? providers.isPublicHttpsUrl : fallbackPublicHttpsUrl;
-}
-
 function validateReferences(entry, refs) {
   requireEntry(entry);
   if (refs === undefined || refs === null) refs = [];
@@ -100,7 +70,6 @@ function validateReferences(entry, refs) {
   const info = referenceSlotsFor(entry);
   const byRole = new Map();
   for (const slot of info.slots) if (!byRole.has(slot.role)) byRole.set(slot.role, slot);
-  const isPublic = validatorUrl();
   const counts = {};
   const normalized = [];
   for (let i = 0; i < refs.length; i += 1) {
@@ -110,7 +79,7 @@ function validateReferences(entry, refs) {
     const url = ref.url;
     if (typeof role !== "string" || !byRole.has(role)) throw new Error('unsupported reference role "' + role + '" for ' + labelOf(entry));
     const allowLocal = entry.provider === "google" && typeof providers.isLocalImagePath === "function" && providers.isLocalImagePath(url);
-    if (!allowLocal && (typeof url !== "string" || url.indexOf("https://") !== 0 || !isPublic(url))) {
+    if (!allowLocal && (typeof url !== "string" || url.indexOf("https://") !== 0 || !providers.isPublicHttpsUrl(url))) {
       throw new Error("reference " + (i + 1) + " (" + role + ") url must be a public HTTPS URL");
     }
     counts[role] = (counts[role] || 0) + 1;
@@ -139,6 +108,7 @@ function parseNumber(key, value, integer) {
 function coerceValue(key, value, c) {
   if (c.type === "integer" || c.type === "number") {
     const n = parseNumber(key, value, c.type === "integer");
+    if (Array.isArray(c.alsoAllow) && c.alsoAllow.includes(n)) return n;
     if (typeof c.min === "number" && n < c.min) throw new Error('option "' + key + '" must be >= ' + c.min);
     if (typeof c.max === "number" && n > c.max) throw new Error('option "' + key + '" must be <= ' + c.max);
     return n;

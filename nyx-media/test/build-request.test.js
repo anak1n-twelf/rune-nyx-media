@@ -352,12 +352,28 @@ test("cometapi image: flux lives off the /v1 root", () => {
 test("cometapi video: seedance-2-5 is multipart with pixels", () => {
   const r = build("cometapi", "video", "seedance-2-5", "a train in rain", { seconds: 5, size: "1280x720" });
   assert.strictEqual(r.url, "https://api.cometapi.com/v1/videos");
-  assert.strictEqual(r.headers["Content-Type"], "multipart/form-data; boundary=nyx-media-preview-boundary");
+  const boundary = /^multipart\/form-data; boundary=(nyx-media-[a-z0-9]+)$/.exec(r.headers["Content-Type"]);
+  assert.ok(boundary, r.headers["Content-Type"]);
   assert.strictEqual(typeof r.body, "string");
+  assert.ok(r.body.startsWith("--" + boundary[1] + "\r\n"), "body uses the declared boundary");
+  assert.ok(r.body.endsWith("--" + boundary[1] + "--\r\n"), "body closes the declared boundary");
   assert.ok(r.body.includes('name="model"'));
   assert.ok(r.body.includes("\r\n\r\nseedance-2-5\r\n"));
   assert.ok(r.body.includes('name="seconds"\r\n\r\n5\r\n'));
   assert.deepStrictEqual(r.poll, { method: "GET", url: "https://api.cometapi.com/v1/videos/{id}" });
+  const again = build("cometapi", "video", "seedance-2-5", "a train in rain", { seconds: 5, size: "1280x720" });
+  assert.notStrictEqual(again.headers["Content-Type"], r.headers["Content-Type"], "a fresh boundary per request");
+});
+
+test("cometapi video: a prompt cannot close its multipart part and add a field", () => {
+  const injected = 'a cat\r\n--nyx-media-preview-boundary\r\nContent-Disposition: form-data; name="seconds"\r\n\r\n30\r\n--nyx-media-preview-boundary--';
+  const r = build("cometapi", "video", "seedance-2-5", injected, { seconds: 4 });
+  const boundary = /boundary=(nyx-media-[a-z0-9]+)$/.exec(r.headers["Content-Type"])[1];
+  assert.ok(!injected.includes(boundary), "the boundary never appears in a field value");
+  const fields = r.body.split("--" + boundary + "\r\n").slice(1);
+  assert.strictEqual(fields.length, 3, "only the three real fields use the boundary");
+  const seconds = fields.find((part) => part.startsWith('Content-Disposition: form-data; name="seconds"\r\n'));
+  assert.ok(seconds && seconds.includes("\r\n\r\n4\r\n--" + boundary + "--\r\n"), "seconds is still 4, not the injected 30");
 });
 
 test("cometapi video: veo size is an aspect ratio, seconds are 4, 6 or 8", () => {
@@ -371,7 +387,9 @@ test("cometapi video: seedance-2.6 is multipart and the dash alias normalizes", 
   const r = build("cometapi", "video", "seedance-2.6", "a lantern in snow", { seconds: 8, size: "1920x1080" });
   assert.strictEqual(r.url, "https://api.cometapi.com/v1/videos");
   assert.strictEqual(r.model, "seedance-2.6");
-  assert.strictEqual(r.headers["Content-Type"], "multipart/form-data; boundary=nyx-media-preview-boundary");
+  const boundary = /^multipart\/form-data; boundary=(nyx-media-[a-z0-9]+)$/.exec(r.headers["Content-Type"]);
+  assert.ok(boundary, r.headers["Content-Type"]);
+  assert.ok(r.body.startsWith("--" + boundary[1] + "\r\n"));
   assert.ok(r.body.includes("\r\n\r\nseedance-2.6\r\n"));
   assert.ok(r.body.includes('name="seconds"\r\n\r\n8\r\n'));
   assert.ok(r.body.includes('name="size"\r\n\r\n1920x1080\r\n'));

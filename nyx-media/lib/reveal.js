@@ -10,7 +10,8 @@
 //   warm = the ids of the coming frame, to be drawn almost invisible.
 
 const COLORS = [[139, 124, 246], [79, 163, 247], [247, 168, 196]];
-// Each stream holds at most two frames of two images, and the host keeps 32 live SVG ids per plugin.
+// Each stream holds its base and at most two frames of two images, and the host keeps 32 live SVG ids per plugin: six
+// streams leave room for the two pictures the panel draws behind them.
 const MAX_STREAMS = 6;
 const IDLE_MS = 5000;
 const LAYOUTS_MAX = 16;
@@ -191,7 +192,13 @@ function create(deps) {
     if (!images || typeof images.FromSvg !== "function") {
       return null;
     }
-    const id = [key, spec.seed, spec.w, spec.h, spec.dark ? "d" : "l"].join("|");
+    const place = [key, spec.seed, spec.w, spec.h].join("|");
+    const id = place + (spec.dark ? "|d" : "|l");
+    // A theme change replaces the field at once: waiting for the old one to idle would leave no room for the new one.
+    const other = place + (spec.dark ? "|l" : "|d");
+    if (streams.has(other)) {
+      drop(other);
+    }
     let cells = layouts.get(id);
     if (!cells) {
       if (layouts.size >= LAYOUTS_MAX) {

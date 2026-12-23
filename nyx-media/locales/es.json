@@ -282,5 +282,21 @@
   "codex.title": "Codex CLI (ChatGPT)",
   "codex.help": "Genera imágenes con tu sesión local de Codex CLI sin necesitar clave de API de OpenAI.",
   "codex.ready": "Sesión activa en Codex CLI",
-  "codex.notReady": "Sin verificar aún — pulsa Comprobar"
+  "codex.notReady": "Sin verificar aún — pulsa Comprobar",
+  "watch.partial": "Aún faltan algunos: {{error}}",
+  "watch.unknown": "Nyx Media: sin confirmación para {{model}}",
+  "unknown.confirm.title": "Puede que esta generación ya se haya cobrado",
+  "unknown.confirm.body": "El proveedor no confirmó el primer intento. Consulta antes su panel o tu saldo: prepararla otra vez puede acabar en un segundo cobro.",
+  "unknown.confirm.yes": "Prepararla otra vez",
+  "deleteKey.title": "¿Borrar la clave de {{provider}}?",
+  "deleteKey.body": "La clave no se puede recuperar desde aquí.",
+  "deleteKey.agent": "Lo ha pedido el agente. La clave no se puede recuperar desde aquí.",
+  "panel.state.unknown": "Sin confirmar",
+  "panel.unknown.note": "Puede que el proveedor la haya creado y cobrado. Consulta su panel o tu saldo antes de reintentar; no se reenvía nada por sí solo.",
+  "panel.approval.references": "Referencias que se envían ({{count}})",
+  "panel.approval.localFiles": "Se subirán archivos de este equipo a {{provider}}:",
+  "panel.save.retrying": "Aún faltan archivos por guardar. Se reintentará en segundo plano, sin coste.",
+  "panel.save.failed": "No se pudieron guardar algunos archivos: {{error}}. Pulsa Guardar de nuevo; no cuesta nada.",
+  "panel.action.saveAgain": "Guardar de nuevo",
+  "studio.noModel": "Selecciona primero un modelo disponible."
 }

@@ -237,14 +237,19 @@ module.exports = plugin.defineWindow((ctx) => {
     },
   };
 
-  // Saves the given URLs into the download folder within the remaining call budget. One download per prefix at a
-  // time: the background watcher and a nyx_media_job_status call can both save the same finished job, and two
-  // writers of the same files used to lose some of them. A second caller shares the first one's result, or, when
-  // its own budget runs out first, answers that the files are still being saved.
+  // Saves the given URLs into the download folder within the given budget. One download per prefix and list of URLs at
+  // a time: the background watcher and a nyx_media_job_status call can both save the same finished job, and two
+  // writers of the same files used to lose some of them. A tool call that comes second shares the first one's result,
+  // or, when its own budget runs out first, answers that the files are still being saved. The watcher (background)
+  // waits for the first one and then saves what it left, because a tool call only has a few seconds.
   const savesInFlight = new Map();
-  async function saveArtifacts(urls, prefix, budgetMs) {
-    const key = String(prefix);
+  async function saveArtifacts(urls, prefix, budgetMs, options) {
+    const opts = options || {};
+    const key = [String(prefix)].concat(urls).join("\n");
     const running = savesInFlight.get(key);
+    if (running && opts.background) {
+      return finishSave(await running.catch(() => null), urls, prefix, budgetMs, opts);
+    }
     if (running) {
       const folder = downloads.folder();
       const busy = {
@@ -253,17 +258,9 @@ module.exports = plugin.defineWindow((ctx) => {
         pending: urls.slice(),
         note: "these files are already being saved in the background; read them with nyx_media_pending",
       };
-      let timer = null;
-      const waited = new Promise((resolve) => {
-        timer = setTimeout(() => resolve(busy), Math.max(0, budgetMs - 1000));
-      });
-      try {
-        return await Promise.race([running.catch(() => busy), waited]);
-      } finally {
-        clearTimeout(timer);
-      }
+      return within(running.catch(() => busy), budgetMs - 1000, busy);
     }
-    const job = saveArtifactsNow(urls, prefix, budgetMs);
+    const job = saveArtifactsNow(urls, prefix, budgetMs, opts);
     savesInFlight.set(key, job);
     try {
       return await job;
@@ -272,7 +269,23 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
-  async function saveArtifactsNow(urls, prefix, budgetMs) {
+  async function finishSave(first, urls, prefix, budgetMs, opts) {
+    const done = first && Array.isArray(first.files) ? first.files.filter((file) => file.ok) : [];
+    const left = [];
+    urls.forEach((url, i) => {
+      if (!done.some((file) => file.url === url) && (!opts.only || opts.only.includes(i))) {
+        left.push(i);
+      }
+    });
+    if (left.length === 0) {
+      return first || { folder: downloads.folder(), files: [] };
+    }
+    const rest = await saveArtifacts(urls, prefix, budgetMs, Object.assign({}, opts, { only: left }));
+    return Object.assign({}, rest, { files: done.concat(rest.files) });
+  }
+
+  async function saveArtifactsNow(urls, prefix, budgetMs, opts) {
+    const google = opts.provider === "google";
     return download.downloadAll(
       {
         urls: urls,
@@ -281,11 +294,90 @@ module.exports = plugin.defineWindow((ctx) => {
         prefix: prefix,
         budgetSec: Math.floor(budgetMs / 1000),
         echPrograms: download.echPrograms(downloadsDir()),
+        only: opts.only,
+        // Google serves its videos only with the key, from a path with no file extension.
+        googleKey: google ? await secrets().GetAsync(secretName("google")) : undefined,
+        defaultExt: google ? ".mp4" : undefined,
       },
       { process: processService },
     );
   }
 
+  // The promise's value, or `fallback` when it takes longer than `ms`. The work itself goes on.
+  async function within(promise, ms, fallback) {
+    let timer = null;
+    const late = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(fallback), Math.max(0, ms));
+    });
+    try {
+      return await Promise.race([promise, late]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // Saves a finished job's artifacts and answers as lib/watch.js stores them: the files on disk, the first failure,
+  // and the positions in `artifacts` that are still missing.
+  async function saveForJob(provider, artifacts, prefix, budgetMs, only) {
+    const urls = artifacts.filter((url) => download.parseUrl(url));
+    if (urls.length === 0) {
+      return {};
+    }
+    const wanted = (Array.isArray(only) ? only : []).map((i) => urls.indexOf(artifacts[i])).filter((i) => i >= 0);
+    const saved = await saveArtifacts(urls, prefix, budgetMs, {
+      background: true,
+      provider: provider,
+      only: wanted.length > 0 ? wanted : undefined,
+    });
+    const failed = saved.files.filter((file) => !file.ok);
+    const missing = failed
+      .map((file) => file.url)
+      .concat(saved.pending || [])
+      .map((url) => artifacts.indexOf(url));
+    const out = { folder: saved.folder, files: saved.files.filter((file) => file.ok).map((file) => file.path) };
+    if (missing.length > 0) {
+      out.missing = missing;
+      out.error = failed.length > 0 ? failed[0].error : saved.note;
+    }
+    return out;
+  }
+
+  // Saves a completed job's links and any files the provider returned inline as bytes. Used by the manual tools;
+  // the watcher has its own finish() above. The base64 never leaves this function.
+  async function saveToDisk(prefix, provider, artifacts, inline, budgetMs) {
+    const urls = (Array.isArray(artifacts) ? artifacts : []).filter((url) => download.parseUrl(url));
+    let saved = null;
+    if (urls.length > 0) {
+      saved = await saveArtifacts(urls, prefix, budgetMs, { provider: provider });
+    }
+    const items = (Array.isArray(inline) ? inline : []).map((item) => ({
+      data: item.data,
+      ext: item.ext || extensionOfMime(item.mimeType),
+    }));
+    let kept = { folder: "", files: [], error: "" };
+    if (items.length > 0) {
+      kept = await writeInlineFiles(items, prefix, urls.length);
+    }
+    const files = saved && Array.isArray(saved.files) ? saved.files.slice() : [];
+    for (const file of kept.files) {
+      files.push({ path: file, ok: true, via: "inline" });
+    }
+    const total = urls.length + items.length;
+    const done = files.filter((file) => file.ok).length;
+    const folder = kept.folder || (saved && saved.folder) || downloads.folder();
+    const out = { folder: folder, saved: done, files: files, note: done + " of " + total + " file(s) saved in " + folder };
+    if (saved && Array.isArray(saved.pending) && saved.pending.length > 0) {
+      out.pending = saved.pending;
+    }
+    if (saved && saved.error) {
+      out.error = saved.error;
+    } else if (kept.error) {
+      out.error = kept.error;
+    } else if (saved && done < total && saved.note && urls.length > 0 && saved.files.some((file) => !file.ok)) {
+      out.error = saved.note;
+    }
+    return out;
+  }
   // The Settings page is created below, after the tools; the tools reach it through this reference.
   let page = null;
   function refreshBalanceLater(provider) {
@@ -520,6 +612,9 @@ module.exports = plugin.defineWindow((ctx) => {
       title = say("watch.done", { model: name }, `Nyx Media: ${name} is ready`);
       if (count > 0) {
         body = say("watch.files", { count: count, folder: job.folder || "" }, `${count} file(s) saved in ${job.folder}`);
+        if (job.downloadError) {
+          body += ". " + say("watch.partial", { error: job.downloadError }, `Some are still missing: ${job.downloadError}`);
+        }
       } else if (job.downloadError) {
         body = say("watch.noFiles", { error: job.downloadError }, `The files were not saved: ${job.downloadError}`);
       } else {
@@ -527,6 +622,9 @@ module.exports = plugin.defineWindow((ctx) => {
       }
     } else if (job.state === "failed") {
       title = say("watch.failed", { model: name }, `Nyx Media: ${name} failed`);
+      body = job.error || "";
+    } else if (job.state === "unknown") {
+      title = say("watch.unknown", { model: name }, `Nyx Media: no confirmation for ${name}`);
       body = job.error || "";
     } else {
       title = say("watch.stopped", { model: name }, `Nyx Media: stopped watching ${name}`);
@@ -544,18 +642,80 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
+  // The list as last parsed. Everything that only reads shares it and must not change it; a writer gets its own copy.
+  let jobsText = null;
+  let jobsSnapshot = [];
+  // The last text this window wrote, so its own writes are told apart from another window's.
+  let jobsWritten = null;
+
+  function jobsRaw() {
+    return jobsValue ? jobsValue.Get() : jobsMemory;
+  }
+
+  function parseJobs(text) {
+    let list = [];
+    try {
+      list = JSON.parse(text);
+    } catch (err) {
+      return [];
+    }
+    if (!Array.isArray(list)) {
+      return [];
+    }
+    for (const job of list) {
+      // Before 0.14.0 a job whose provider answered at once with links stored { url, path, ok } instead of paths.
+      if (job && Array.isArray(job.files) && job.files.some((file) => file && typeof file === "object")) {
+        job.files = job.files
+          .map((file) => (file && typeof file === "object" ? (file.ok ? file.path : "") : file))
+          .filter((file) => typeof file === "string" && file !== "");
+      }
+    }
+    return list;
+  }
+
+  function readJobs() {
+    let text = "[]";
+    try {
+      text = jobsRaw();
+    } catch (err) {
+      return [];
+    }
+    if (text !== jobsText) {
+      jobsText = text;
+      jobsSnapshot = parseJobs(text);
+    }
+    return jobsSnapshot;
+  }
+
+  // Which window works on what (lib/watch.js claims): shared by every window, gone when the app quits.
+  let claimsValue = null;
+  try {
+    claimsValue = storeService && typeof storeService.Memory === "function" ? storeService.Memory("claims", {}) : null;
+  } catch (err) {
+    claimsValue = null;
+  }
+  const windowId =
+    systemService && typeof systemService.RandomId === "function"
+      ? systemService.RandomId()
+      : Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+
+  // Not inside a tool call, so the 25 s budget does not apply: a long video on a slow line needs minutes.
+  const BACKGROUND_SAVE_MS = 600000;
+
   const watcher = taskApi
     ? watch.create({
         store: {
           get: () => {
             try {
-              return JSON.parse(jobsValue ? jobsValue.Get() : jobsMemory);
+              return parseJobs(jobsRaw());
             } catch (err) {
               return [];
             }
           },
+          read: readJobs,
           set: (list) => {
             const text = JSON.stringify(list);
+            jobsWritten = text;
             if (jobsValue) {
               jobsValue.Set(text);
             } else {
@@ -563,6 +723,8 @@ module.exports = plugin.defineWindow((ctx) => {
             }
           },
         },
+        claims: claimsValue ? { get: () => claimsValue.Get(), set: (map) => claimsValue.Set(map) } : undefined,
+        owner: windowId,
         sleep: (seconds) => taskApi.wait(seconds),
         spawn: (fn) => taskApi.spawn(fn),
         now: () => Date.now(),
@@ -581,21 +743,31 @@ module.exports = plugin.defineWindow((ctx) => {
             { http: hostHttp },
           );
         },
-        finish: async (job, outcome) => {
-          refreshBalanceLater(job.provider);
-          if (!Array.isArray(outcome.artifacts) || outcome.artifacts.length === 0) {
-            return {};
+        finish: async (job, outcome, only) => {
+          if (job.state !== "completed") {
+            refreshBalanceLater(job.provider);
           }
-          // Not inside a tool call, so the 25 s budget does not apply; a minute and a half is plenty for a few files.
-          const saved = await saveArtifacts(outcome.artifacts, job.provider + "-" + job.jobId, 90000);
-          const failed = saved.files.find((file) => !file.ok);
+          const artifacts = Array.isArray(outcome.artifacts) ? outcome.artifacts : [];
+          const inline = Array.isArray(outcome.inline) ? outcome.inline : [];
+          const prefix = job.provider + "-" + job.jobId;
+          const saved = await saveForJob(job.provider, artifacts, prefix, BACKGROUND_SAVE_MS, only);
+          if (inline.length === 0) {
+            return saved;
+          }
+          const kept = await writeInlineFiles(
+            inline.map((item) => ({ data: item.data, ext: extensionOfMime(item.mimeType) })),
+            prefix,
+            artifacts.length,
+          );
           return {
-            folder: saved.folder,
-            files: saved.files.filter((file) => file.ok).map((file) => file.path),
-            error: failed ? failed.error : undefined,
+            folder: kept.folder || saved.folder,
+            files: (saved.files || []).concat(kept.files),
+            missing: saved.missing,
+            error: saved.error || kept.error,
           };
         },
         notify: announce,
+        onDone: announce,
       })
     : null;
   if (watcher) {
@@ -609,8 +781,11 @@ module.exports = plugin.defineWindow((ctx) => {
         // The guard is best effort; a failed read keeps the flag as it is.
       }
     });
+    // A window that closes gives its claims back: another one goes on with its jobs.
+    if (claimsValue && claimsValue.Changed && typeof claimsValue.Changed.Connect === "function") {
+      claimsValue.Changed.Connect(() => watcher.resume());
+    }
   }
-
   // ---------------------------------------------------------------------------------------------------------
   // The side panel (lib/panel.js): a card per job, a skeleton while it runs, the result when it lands.
   const layoutService = serviceOrNull("Layout");
@@ -650,6 +825,7 @@ module.exports = plugin.defineWindow((ctx) => {
   if (ctx.Disposing && typeof ctx.Disposing.Connect === "function") {
     ctx.Disposing.Connect(() => {
       disposed = true;
+      panelView.dispose();
       if (watcher) {
         watcher.dispose();
       }
@@ -657,6 +833,37 @@ module.exports = plugin.defineWindow((ctx) => {
   }
   if (watcher && changedSignal) {
     watcher.onChange(() => changedSignal.Fire());
+    // Another window's changes; this one's own already fired through onChange.
+    if (jobsValue && jobsValue.Changed && typeof jobsValue.Changed.Connect === "function") {
+      jobsValue.Changed.Connect((text) => {
+        if (text !== jobsWritten) {
+          changedSignal.Fire();
+        }
+      });
+    }
+  }
+
+  let i18nService = null;
+  // The interface language, for the versions of what is drawn in it.
+  function localeId() {
+    try {
+      i18nService = i18nService || serviceOrNull("I18n");
+      return i18nService && typeof i18nService.Locale === "function" ? String(i18nService.Locale().id) : "";
+    } catch (err) {
+      return "";
+    }
+  }
+
+  const themeService = serviceOrNull("Theme");
+  // Everything a drawing depends on besides its own data.
+  function lookKey() {
+    try {
+      const current = themeService && typeof themeService.Current === "function" ? themeService.Current() : null;
+      const dark = themeService && typeof themeService.IsDark === "function" ? themeService.IsDark() : "";
+      return [localeId(), current && current.id ? current.id : "", dark].join(":");
+    } catch (err) {
+      return localeId();
+    }
   }
 
   function panelVisible() {
@@ -667,11 +874,12 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
-  // Moves the skeletons ten times a second, only while a job runs and the panel is on screen.
+  // Moves the skeletons ten times a second, only while one is on screen: whatever draws a running job (the panel or a
+  // chat card) calls ensureTicker on each draw, and two seconds without a call stop the clock.
   let ticking = false;
-  // When a chat code block last drew a card (ms); while it is recent the clock keeps ticking.
-  let lastCodeRender = 0;
+  let lastRunningDraw = 0;
   function ensureTicker() {
+    lastRunningDraw = Date.now();
     if (ticking || disposed || !taskApi || !clockSignal || !watcher) {
       return;
     }
@@ -681,7 +889,7 @@ module.exports = plugin.defineWindow((ctx) => {
         while (
           !disposed &&
           (typeof watcher.runningCount === "function" ? watcher.runningCount() : watcher.watchingCount()) > 0 &&
-          (panelVisible() || Date.now() - lastCodeRender < 2000)
+          Date.now() - lastRunningDraw < 2000
         ) {
           await taskApi.wait(0.1);
           clockSignal.Fire();
@@ -866,8 +1074,16 @@ module.exports = plugin.defineWindow((ctx) => {
     return null;
   }
 
-  // Writes a base64-encoded image returned inline by a synchronous provider (Google Gemini, OpenAI, CometAPI)
-  // via Process.RunAsync stdin so multi-megabyte 4K/8K images never hit Windows env/cmdline size limits.
+  // Writes a base64-encoded file returned inline by a provider (Google Gemini, OpenAI, CometAPI) through the
+  // process's stdin, so a multi-megabyte image never hits Windows' environment or command line limits. The script is
+  // constant and the path travels in an environment variable: PowerShell also reads typographic quotes as quotes, so
+  // no escaping makes a path safe inside its text.
+  const WRITE_SCRIPT =
+    "$ErrorActionPreference = 'Stop'; $f = $env:NYX_FILE; " +
+    "$b = [Convert]::FromBase64String([Console]::In.ReadToEnd().Trim()); " +
+    "[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($f)) | Out-Null; " +
+    "[IO.File]::WriteAllBytes($f, $b)";
+
   async function writeBase64File(fullPath, b64) {
     if (!processService || typeof processService.RunAsync !== "function") {
       throw new Error("the host has no Process service, so inline images cannot be saved to disk");
@@ -875,18 +1091,12 @@ module.exports = plugin.defineWindow((ctx) => {
     if (typeof fullPath !== "string" || fullPath.trim() === "" || /[\r\n]/.test(fullPath)) {
       throw new Error("invalid output file path");
     }
-    const safePath = fullPath.replace(/'/g, "''");
-    const ps =
-      "$f = '" + safePath + "'; " +
-      "$raw = [Console]::In.ReadToEnd().Trim(); " +
-      "$b = [Convert]::FromBase64String($raw); " +
-      "[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($f)) | Out-Null; " +
-      "[IO.File]::WriteAllBytes($f, $b)";
     const res = await processService.RunAsync({
       program: "powershell.exe",
-      args: ["-NoProfile", "-NonInteractive", "-Command", ps],
+      args: ["-NoProfile", "-NonInteractive", "-Command", WRITE_SCRIPT],
+      env: { NYX_FILE: fullPath },
       stdin: String(b64 || ""),
-      timeout: 30,
+      timeout: 120,
     });
     if (!res || !(res.ok === true || res.code === 0)) {
       const detail = String((res && (res.stderr || res.error)) || "").trim().slice(0, 240);
@@ -895,6 +1105,43 @@ module.exports = plugin.defineWindow((ctx) => {
     return fullPath;
   }
 
+  function extensionOfMime(mimeType) {
+    const mime = String(mimeType || "").toLowerCase();
+    return mime.includes("webm") ? "webm" : mime.includes("quicktime") ? "mov" : "mp4";
+  }
+
+  // Writes files that exist only in a provider's answer: [{ data, ext }]. `before` is how many files of the same job
+  // come as links, so the numbers follow on. Nobody can ask for these bytes again, so a folder that refuses the write
+  // (a disk that is not plugged in) is followed by one try in the default folder.
+  async function writeInlineFiles(items, prefix, before) {
+    const out = { folder: "", files: [], error: "" };
+    const folders = [downloads.folder(), defaultFolder()].filter((path, i, all) => path !== "" && all.indexOf(path) === i);
+    if (folders.length === 0) {
+      out.error = "download folder is not set; configure it in Settings › Nyx Media";
+      return out;
+    }
+    const total = before + items.length;
+    for (let i = 0; i < items.length; i += 1) {
+      const name = prefix + (total > 1 ? "-" + (before + i + 1) : "") + "." + items[i].ext;
+      let firstError = "";
+      let path = "";
+      for (const folder of folders) {
+        try {
+          path = await writeBase64File(folder.replace(/[\\/]+$/, "") + "\\" + name, items[i].data);
+          out.folder = out.folder || folder;
+          break;
+        } catch (err) {
+          firstError = firstError || (err && err.message ? err.message : String(err));
+        }
+      }
+      if (path !== "") {
+        out.files.push(path);
+      } else {
+        out.error = out.error || firstError;
+      }
+    }
+    return out;
+  }
   // OpenAI auth mode: "api" (api.openai.com key in OS keyring) or "codex" (local Codex CLI with ChatGPT sub).
   let openaiModeValue = null;
   let openaiModeMemory = "api";
@@ -930,7 +1177,24 @@ module.exports = plugin.defineWindow((ctx) => {
     return "image/png";
   }
 
-  // Reads a local PNG/JPEG/WebP/GIF file into base64 for Google Gemini inline image-to-video / editing.
+  // Reads a local PNG/JPEG/WebP/GIF file into base64 for Google Gemini inline image-to-video / editing. The path comes
+  // from the model, so it travels in an environment variable and never as part of the script.
+  const READ_IMAGE_SCRIPT =
+    "$ErrorActionPreference = 'Stop'; $f = $env:NYX_IMAGE; " +
+    "if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { [Console]::Error.WriteLine('file not found'); exit 2 }; " +
+    "$fi = Get-Item -LiteralPath $f; " +
+    "if ($fi.Length -gt 20971520) { [Console]::Error.WriteLine('image exceeds 20 MB limit'); exit 3 }; " +
+    "[Convert]::ToBase64String([IO.File]::ReadAllBytes($fi.FullName))";
+
+  // Raw bytes of a saved audio file (up to the host's 32 MiB audio buffer), for Audio.PlayBytesAsync.
+  const READ_AUDIO_SCRIPT =
+    "$ErrorActionPreference = 'Stop'; $f = $env:NYX_AUDIO; " +
+    "if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { exit 2 }; " +
+    "$fi = Get-Item -LiteralPath $f; if ($fi.Length -gt 33554432) { exit 3 }; " +
+    "$in = [IO.File]::OpenRead($fi.FullName); $out = [Console]::OpenStandardOutput(); " +
+    "$buf = New-Object byte[] 65536; " +
+    "try { while (($n = $in.Read($buf, 0, $buf.Length)) -gt 0) { $out.Write($buf, 0, $n) }; $out.Flush() } finally { $in.Close() }";
+
   async function readLocalImageBase64(filePath) {
     if (!processService || typeof processService.RunAsync !== "function") {
       throw new Error("the host has no Process service, so local reference images cannot be read");
@@ -938,16 +1202,10 @@ module.exports = plugin.defineWindow((ctx) => {
     if (!providers.isLocalImagePath(filePath)) {
       throw new Error("invalid local image path: " + String(filePath));
     }
-    const safePath = filePath.trim().replace(/'/g, "''");
-    const ps =
-      "$f = '" + safePath + "'; " +
-      "if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { Write-Error 'file not found'; exit 2 }; " +
-      "$fi = Get-Item -LiteralPath $f; " +
-      "if ($fi.Length -gt 20971520) { Write-Error 'image exceeds 20 MB limit'; exit 3 }; " +
-      "[Convert]::ToBase64String([IO.File]::ReadAllBytes($f))";
     const res = await processService.RunAsync({
       program: "powershell.exe",
-      args: ["-NoProfile", "-NonInteractive", "-Command", ps],
+      args: ["-NoProfile", "-NonInteractive", "-Command", READ_IMAGE_SCRIPT],
+      env: { NYX_IMAGE: filePath.trim() },
       timeout: 20,
     });
     if (!res || !(res.ok === true || res.code === 0) || typeof res.stdout !== "string" || res.stdout.trim() === "") {
@@ -983,7 +1241,10 @@ module.exports = plugin.defineWindow((ctx) => {
 
   // Runs a synchronous model (poll === null: Google Gemini, OpenAI, CometAPI gpt-image / gemini-nano-banana-3),
   // saves its inline base64 images or artifact URLs to the download folder, and returns a completed payload
-  // suitable for watcher.approve() or watcher.recordCompleted().
+  // suitable for watcher.approve(), watcher.send() or watcher.recordCompleted(). What could not be saved is told in
+  // downloadError and missing, and the watcher tries again.
+  const SYNC_TIMEOUT_MS = 300000;
+  const SYNC_SAVE_MS = 90000;
   async function executeSyncGeneration(req, key) {
     if (req.provider === "openai" && isOpenAiCodex()) {
       return codexMod.generateImage(req, downloads.folder(), processService);
@@ -999,55 +1260,103 @@ module.exports = plugin.defineWindow((ctx) => {
         confirmSpend: true,
       },
       key,
-      { http: hostHttp, timeoutMs: 90000 },
+      { http: hostHttp, timeoutMs: SYNC_TIMEOUT_MS },
     );
-    const savedFiles = [];
-    let downloadError = "";
-    const folder = downloads.folder();
-    if (out.artifacts && out.artifacts.length > 0) {
-      try {
-        const dl = await saveArtifacts(out.artifacts, out.jobId, 45000);
-        if (dl && Array.isArray(dl.files)) {
-          for (const f of dl.files) savedFiles.push(f);
-        }
-        if (dl && typeof dl.downloadError === "string" && dl.downloadError !== "") {
-          downloadError = dl.downloadError;
-        }
-      } catch (err) {
-        downloadError = err && err.message ? err.message : String(err);
-      }
+    const artifacts = Array.isArray(out.artifacts) ? out.artifacts : [];
+    let saved = {};
+    try {
+      saved = await saveForJob(out.provider, artifacts, out.jobId, SYNC_SAVE_MS);
+    } catch (err) {
+      saved = { error: err && err.message ? err.message : String(err) };
     }
+    let files = saved.files || [];
+    let folder = saved.folder || downloads.folder();
+    let downloadError = saved.error || "";
     if (out.b64Images && out.b64Images.length > 0) {
-      if (!folder) {
-        downloadError = downloadError || "download folder is not set; configure it in Settings › Nyx Media";
-      } else {
-        for (let i = 0; i < out.b64Images.length; i += 1) {
-          const fileName = out.jobId + (out.b64Images.length > 1 ? "-" + (i + 1) : "") + "." + (out.ext || "png");
-          const fullPath = folder.replace(/[\\/]+$/, "") + "\\" + fileName;
-          try {
-            await writeBase64File(fullPath, out.b64Images[i]);
-            savedFiles.push(fullPath);
-          } catch (err) {
-            downloadError = downloadError || (err && err.message ? err.message : String(err));
-          }
-        }
-      }
+      const kept = await writeInlineFiles(
+        out.b64Images.map((data) => ({ data: data, ext: out.ext || "png" })),
+        out.jobId,
+        artifacts.length,
+      );
+      files = files.concat(kept.files);
+      folder = kept.folder || folder;
+      downloadError = downloadError || kept.error;
     }
     return {
       provider: out.provider,
       model: out.model,
       jobId: out.jobId,
       completed: true,
-      files: savedFiles,
+      files: files,
       folder: folder || undefined,
-      artifacts: Array.isArray(out.artifacts) ? out.artifacts : [],
+      artifacts: artifacts,
+      missing: saved.missing,
       downloadError: downloadError || undefined,
     };
   }
 
+  // The one place a generation leaves from: the approval card, the Studio and (with approval off) the tool. It reads
+  // the key at that moment and makes exactly one POST. A provider may take well over the default 15 s to accept a job,
+  // and giving up on an accepted one would hide a job that was charged.
+  const CREATE_TIMEOUT_MS = 120000;
+  async function sendRequest(provider, request) {
+    const useCodex = provider === "openai" && isOpenAiCodex();
+    const value = useCodex ? "" : await secrets().GetAsync(secretName(provider));
+    if (!useCodex && (typeof value !== "string" || value.length === 0)) {
+      throw new Error(`no ${provider} key is stored; add it in Settings › Nyx Media first`);
+    }
+    const wanted = request && typeof request === "object" ? request : {};
+    const call = {
+      provider: provider,
+      kind: wanted.kind,
+      model: wanted.model,
+      prompt: wanted.prompt,
+      options: wanted.options,
+    };
+    if (!providers.buildRequest(call).poll) {
+      return executeSyncGeneration(call, value);
+    }
+    const sendOptions = await resolveGoogleLocalImages(provider, wanted.options);
+    return generate.createJob(Object.assign({}, call, { options: sendOptions, confirmSpend: true }), value, {
+      http: hostHttp,
+      timeoutMs: CREATE_TIMEOUT_MS,
+    });
+  }
+
+  // Runs fn in a task of its own, so it outlives the tool call or the key press that started it.
+  function inTask(fn) {
+    return new Promise((resolve, reject) => {
+      taskApi.spawn(async () => {
+        try {
+          resolve(await fn());
+        } catch (err) {
+          reject(err);
+        }
+      });
+    });
+  }
+
+  // Sends a generation the user (or, with approval off, the spend guard) already allowed. Its card shows at once as
+  // "sending", and the watcher stores whatever comes of it. onAnswer sees what the provider said.
+  function startGeneration(provider, request, sessionId, onAnswer) {
+    const sent = watcher.send(Object.assign({ provider: provider, sessionId: sessionId }, request), (wanted) =>
+      inTask(async () => {
+        const answer = await sendRequest(provider, wanted);
+        if (onAnswer) {
+          onAnswer(answer);
+        }
+        return answer;
+      }),
+    );
+    if (!sent) {
+      throw new Error("the generation needs a kind and a prompt; nothing was sent");
+    }
+    swallow(sent.done.then(() => refreshBalanceLater(provider)));
+    return sent;
+  }
+
   // The approval card's buttons (lib/panel.js), fire-and-forget: Generate launches one background task that
-  // approves the draft through the watcher; the send reads the key at that moment and spends with the same
-  // createJob (or executeSyncGeneration for poll===null models) the tool path uses. The store changes fire
+  // approves the draft through the watcher, which sends it once with sendRequest. The store changes fire
   // changedSignal through watcher.onChange, so the card redraws from approval to sending to the live/completed
   // job on its own. Without taskApi (or a watcher) nothing happens.
   function approveDraft(job) {
@@ -1059,46 +1368,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     taskApi.spawn(async () => {
       try {
-        await watcher.approve(job.provider, job.jobId, async (request) => {
-          const useCodex = job.provider === "openai" && isOpenAiCodex();
-          const value = useCodex ? "" : await secrets().GetAsync(secretName(job.provider));
-          if (!useCodex && (typeof value !== "string" || value.length === 0)) {
-            throw new Error(`no ${job.provider} key is stored; add it in Settings › Nyx Media first`);
-          }
-          const wanted = request && typeof request === "object" ? request : {};
-          const built = providers.buildRequest({
-            provider: job.provider,
-            kind: wanted.kind,
-            model: wanted.model,
-            prompt: wanted.prompt,
-            options: wanted.options,
-          });
-          if (!built.poll) {
-            return executeSyncGeneration(
-              {
-                provider: job.provider,
-                kind: wanted.kind,
-                model: wanted.model,
-                prompt: wanted.prompt,
-                options: wanted.options,
-              },
-              value,
-            );
-          }
-          const sendOptions = await resolveGoogleLocalImages(job.provider, wanted.options);
-          return generate.createJob(
-            {
-              provider: job.provider,
-              kind: wanted.kind,
-              model: wanted.model,
-              prompt: wanted.prompt,
-              options: sendOptions,
-              confirmSpend: true,
-            },
-            value,
-            { http: hostHttp },
-          );
-        });
+        await watcher.approve(job.provider, job.jobId, (request) => sendRequest(job.provider, request));
       } catch (err) {
         // watcher.approve records a failed send on the draft itself and does not rethrow; nothing else to do.
       } finally {
@@ -1106,7 +1376,6 @@ module.exports = plugin.defineWindow((ctx) => {
       }
     });
   }
-
   function cancelDraft(job) {
     if (!watcher || typeof watcher.cancel !== "function" || !job || typeof job !== "object") {
       return;
@@ -1442,6 +1711,28 @@ module.exports = plugin.defineWindow((ctx) => {
     return false;
   }
 
+  function providerLabel(provider) {
+    return say("provider." + provider, {}, provider);
+  }
+
+  // Refuses to go on without a stored key (Codex signs in by itself and needs none).
+  async function requireKey(provider) {
+    if (provider === "openai" && isOpenAiCodex()) {
+      return;
+    }
+    const value = await secrets().GetAsync(secretName(provider));
+    if (typeof value !== "string" || value.length === 0) {
+      const label = providerLabel(provider);
+      throw new Error(
+        say(
+          "edit.noKey",
+          { provider: label },
+          "No " + label + " key is stored; add it in Settings › Nyx Media first. Nothing was sent.",
+        ),
+      );
+    }
+  }
+
   // The ONE way gallery actions create a generation: the shape preset (when any) is applied and validated
   // as a whole, the request is re-validated with providers.buildRequest, a model that answers in the POST
   // (no poll, so no job to watch) is refused, the stored key is required, and only then is a draft stored
@@ -1458,7 +1749,9 @@ module.exports = plugin.defineWindow((ctx) => {
         : {};
     const presetId =
       typeof wanted.preset === "string" && wanted.preset !== "" && wanted.preset !== "custom" ? wanted.preset : "";
-    if (presetId !== "") {
+    // The Studio applies the preset before calling here, with the user's own dimension picks on top: applying it
+    // again would overwrite those picks.
+    if (presetId !== "" && wanted.presetApplied !== true) {
       options = presets.applyPreset(presetId, provider, wanted.model, options, wanted.prompt);
     }
     providers.buildRequest({
@@ -1468,18 +1761,7 @@ module.exports = plugin.defineWindow((ctx) => {
       prompt: wanted.prompt,
       options: options,
     });
-    if (!(provider === "openai" && isOpenAiCodex())) {
-      const value = await secrets().GetAsync(secretName(provider));
-      if (typeof value !== "string" || value.length === 0) {
-        throw new Error(
-          say(
-            "edit.noKey",
-            { provider: provider },
-            "No " + provider + " key is stored; add it in Settings › Nyx Media first. Nothing was sent.",
-          ),
-        );
-      }
-    }
+    await requireKey(provider);
     return watcher.draft({
       provider: provider,
       kind: wanted.kind,
@@ -1495,16 +1777,18 @@ module.exports = plugin.defineWindow((ctx) => {
     });
   }
 
+  function draftCreated(bodyKey) {
+    showPanel(true);
+    toastOk(
+      say("panel.title", {}, "Nyx Media"),
+      say(bodyKey, {}, "Draft created. Press Generate in the Nyx Media panel to send it; nothing is charged until then."),
+    );
+  }
+
   // Fire-and-forget draft creation for the detail/panel actions: the outcome is told with a toast.
   function draftInBackground(args, bodyKey) {
     makeDraftValidated(args)
-      .then(() => {
-        showPanel(true);
-        toastOk(
-          say("panel.title", {}, "Nyx Media"),
-          say(bodyKey, {}, "Draft created. Press Generate in the Nyx Media panel to send it; nothing is charged until then."),
-        );
-      })
+      .then(() => draftCreated(bodyKey))
       .catch((err) => {
         toastErr(say("panel.title", {}, "Nyx Media"), err && err.message ? err.message : String(err));
       });
@@ -1544,6 +1828,31 @@ module.exports = plugin.defineWindow((ctx) => {
     );
   }
 
+  // Asks before something that cannot be taken back. A host without the dialog answers false: nothing is done.
+  async function confirmed(spec) {
+    const dialog = serviceOrNull("Dialog");
+    if (!dialog || typeof dialog.ConfirmAsync !== "function") {
+      return false;
+    }
+    return (await dialog.ConfirmAsync(spec)) === true;
+  }
+
+  // The provider never answered this send, so the job may already exist and be charged: a new attempt is the user's
+  // decision, not a click by habit.
+  function confirmUnknown() {
+    return confirmed({
+      title: say("unknown.confirm.title", {}, "This generation may already be charged"),
+      body: say(
+        "unknown.confirm.body",
+        {},
+        "The provider did not confirm the first attempt. Check its dashboard or your balance first: preparing it again can end in a second charge.",
+      ),
+      confirmLabel: say("unknown.confirm.yes", {}, "Prepare it again"),
+      cancelLabel: say("panel.approval.cancel", {}, "Cancel"),
+      destructive: true,
+    });
+  }
+
   function repeatJob(job) {
     if (!job || typeof job !== "object") {
       return;
@@ -1553,20 +1862,26 @@ module.exports = plugin.defineWindow((ctx) => {
       toastErr(say("panel.title", {}, "Nyx Media"), say("panel.repeat.unavailable", {}, "This job has no request to repeat."));
       return;
     }
-    draftInBackground(
-      {
-        provider: job.provider,
-        kind: snap.kind,
-        model: snap.model,
-        prompt: snap.prompt,
-        options: snap.options,
-        preset: snap.kind === "image" ? currentPanelPreset() : "",
-        sessionId:
-          typeof job.sessionId === "string" && job.sessionId !== "" ? job.sessionId : currentSessionId() || undefined,
-        retryOf: typeof job.jobId === "string" ? job.jobId : undefined,
-      },
-      "panel.repeat.created",
-    );
+    const repeat = () =>
+      draftInBackground(
+        {
+          provider: job.provider,
+          kind: snap.kind,
+          model: snap.model,
+          prompt: snap.prompt,
+          options: snap.options,
+          preset: snap.kind === "image" ? currentPanelPreset() : "",
+          sessionId:
+            typeof job.sessionId === "string" && job.sessionId !== "" ? job.sessionId : currentSessionId() || undefined,
+          retryOf: typeof job.jobId === "string" ? job.jobId : undefined,
+        },
+        "panel.repeat.created",
+      );
+    if (job.state !== "unknown") {
+      repeat();
+      return;
+    }
+    swallow(confirmUnknown().then((yes) => (yes ? repeat() : undefined)));
   }
 
   // The panel's Retry: a NEW approval draft from the job's snapshot (watcher.retry spends nothing), with
@@ -1580,19 +1895,24 @@ module.exports = plugin.defineWindow((ctx) => {
     if (!snap) {
       return;
     }
-    try {
-      const presetId = snap.kind === "image" ? currentPanelPreset() : "";
-      if (presetId !== "") {
-        const options = presets.applyPreset(presetId, job.provider, snap.model, snap.options, snap.prompt);
-        watcher.retry(job.provider, job.jobId, { options: options, preset: presetId });
-      } else {
-        watcher.retry(job.provider, job.jobId);
+    const retry = (extra) => {
+      try {
+        const presetId = snap.kind === "image" ? currentPanelPreset() : "";
+        if (presetId !== "") {
+          extra.options = presets.applyPreset(presetId, job.provider, snap.model, snap.options, snap.prompt);
+          extra.preset = presetId;
+        }
+        watcher.retry(job.provider, job.jobId, extra);
+      } catch (err) {
+        toastErr(say("panel.title", {}, "Nyx Media"), err && err.message ? err.message : String(err));
       }
-    } catch (err) {
-      toastErr(say("panel.title", {}, "Nyx Media"), err && err.message ? err.message : String(err));
+    };
+    if (job.state !== "unknown") {
+      retry({});
+      return;
     }
+    swallow(confirmUnknown().then((yes) => (yes ? retry({ confirmed: true }) : undefined)));
   }
-
   // The panel's recheck spends one free status GET inside the watcher; this wrapper only keeps a stray
   // rejection off the host (the watcher stores poll failures on the job itself).
   function recheckJob(job) {
@@ -1771,6 +2091,7 @@ module.exports = plugin.defineWindow((ctx) => {
     editState.error = "";
     editState.sessionId = currentSessionId() || "";
     editEditor(true);
+    bumpEdit();
     try {
       dialog.Open(EDIT_DIALOG_ID, {
         urls: urls.slice(),
@@ -1840,13 +2161,14 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function renderEditDialog(view, props) {
-    if (changedSignal) {
-      try {
-        changedSignal.Version();
-      } catch (err) {
-        // Rendering without a signal still draws the current state.
-      }
+    // Every change of editState fires changedSignal (bumpEdit), so its version covers the whole dialog.
+    if (view && typeof view.Memo === "function" && changedSignal) {
+      return view.Memo("nyx-edit-dialog", changedSignal.Version() + "|" + lookKey(), () => buildEditDialog(props));
     }
+    return buildEditDialog(props);
+  }
+
+  function buildEditDialog(props) {
     const data = props && props.data && typeof props.data === "object" ? props.data : props && typeof props === "object" ? props : {};
     if (Array.isArray(data.urls) && data.urls.length > 0 && editState.urls.length === 0) {
       editState.urls = data.urls.slice();
@@ -1865,13 +2187,6 @@ module.exports = plugin.defineWindow((ctx) => {
     const tooMany = Boolean(entry && entry.references.imageUrls && limit !== null && editState.urls.length > limit);
     const presetList = presets.presetsFor(editState.provider, editState.model).filter((item) => item.available);
     const effectivePreset = presetList.some((item) => item.id === editState.preset) ? editState.preset : "custom";
-    const providerLabel = (provider) => {
-      if (!page || typeof page.t !== "function") {
-        return provider;
-      }
-      const text = page.t("provider." + provider);
-      return typeof text === "string" && text !== "provider." + provider ? text : provider;
-    };
     const presetLabel = (item) => (page && typeof page.t === "function" ? page.t(item.labelKey) : item.id);
     const children = [
       ui.text(say("edit.title", {}, "Edit image(s)"), { size: 15, weight: "semibold", color: "text-strong" }),
@@ -2024,11 +2339,13 @@ module.exports = plugin.defineWindow((ctx) => {
     close: () => {
       try {
         const dialog = serviceOrNull("Dialog");
-        if (dialog && typeof dialog.Close === "function") dialog.Close(STUDIO_DIALOG_ID);
+        if (dialog && typeof dialog.Close === "function") dialog.Close();
       } catch (err) {
         // Best effort.
       }
     },
+    version: () => (changedSignal ? changedSignal.Version() : 0) + "|" + lookKey(),
+    providerLabel: providerLabel,
     galleryItems: () => {
       if (!watcher || typeof watcher.list !== "function") return [];
       const out = [];
@@ -2063,125 +2380,44 @@ module.exports = plugin.defineWindow((ctx) => {
     styleRefsStore: styleRefsStore,
     defaultsStore: defaultsStore,
     createDraft: (req) => {
-      draftInBackground(
-        {
-          provider: req.provider,
-          kind: req.kind,
-          model: req.model,
-          prompt: req.prompt,
-          options: req.options,
-          preset: req.preset || "",
-          sessionId: currentSessionId() || undefined,
-        },
-        "studio.created",
-      );
-      return true;
+      const sessionId = currentSessionId() || undefined;
+      return makeDraftValidated({
+        provider: req.provider,
+        kind: req.kind,
+        model: req.model,
+        prompt: req.prompt,
+        options: req.options,
+        preset: req.preset || "",
+        presetApplied: true,
+        sessionId: sessionId,
+      }).then(() => draftCreated("studio.created"));
     },
-    generateNow: (req) => {
-      const task = taskApi();
-      const run = async () => {
-        try {
-          const provider = providerOf(req.provider);
-          const useCodex = provider === "openai" && isOpenAiCodex();
-          const key = useCodex ? "" : await secrets().GetAsync(secretName(provider));
-          if (!useCodex && (typeof key !== "string" || key.length === 0)) {
-            toastErr(
-              say("studio.title", {}, "Nyx Media Studio"),
-              say("edit.noKey", { provider: providerLabel(provider) }, "No " + providerLabel(provider) + " key is stored; add it in Settings › Nyx Media first."),
-            );
-            return;
-          }
-          showPanel(true);
-          if (req.hasPoll === false) {
-            const pending = watcher && typeof watcher.beginRunning === "function"
-              ? watcher.beginRunning({
-                  provider: provider,
-                  kind: req.kind,
-                  model: req.model,
-                  prompt: req.prompt,
-                  options: req.options,
-                  sessionId: currentSessionId() || undefined,
-                })
-              : null;
-            if (pending) {
-              ensureTicker();
-            }
-            let out;
-            try {
-              out = await executeSyncGeneration(
-                {
-                  provider: provider,
-                  kind: req.kind,
-                  model: req.model,
-                  prompt: req.prompt,
-                  options: req.options,
-                },
-                key,
-              );
-            } catch (err) {
-              if (pending) {
-                watcher.failRunning(pending.provider, pending.jobId, err && err.message ? err.message : String(err));
-              }
-              throw err;
-            }
-            if (watcher && typeof watcher.recordCompleted === "function") {
-              (pending ? (a) => watcher.finishRunning(pending.provider, pending.jobId, a) : (a) => watcher.recordCompleted(a))({
-                provider: out.provider,
-                jobId: out.jobId,
-                kind: req.kind,
-                model: out.model,
-                prompt: req.prompt,
-                options: req.options,
-                files: out.files,
-                folder: out.folder,
-                artifacts: out.artifacts,
-                downloadError: out.downloadError,
-                sessionId: currentSessionId() || undefined,
-              });
-            } else {
-              toastOk(
-                say("watch.done", { model: out.model }, "Nyx Media: " + out.model + " is ready"),
-                out.files && out.files.length > 0
-                  ? say("watch.files", { count: out.files.length, folder: out.folder || "" }, out.files.length + " file(s) saved in " + (out.folder || ""))
-                  : out.downloadError || "",
-              );
-            }
-            refreshBalanceLater(provider);
-            return;
-          }
-          const sendOptions = await resolveGoogleLocalImages(provider, req.options);
-          const created = await generate.createJob(
-            {
-              provider: provider,
-              kind: req.kind,
-              model: req.model,
-              prompt: req.prompt,
-              options: sendOptions,
-              confirmSpend: true,
-            },
-            key,
-            { http: hostHttp, timeoutMs: CALL_BUDGET_MS },
-          );
-          withWatch(created, {
-            kind: req.kind,
-            prompt: req.prompt,
-            options: req.options,
-            preset: req.preset || "",
-            sessionId: currentSessionId() || undefined,
-          });
-        } catch (err) {
-          toastErr(say("studio.title", {}, "Nyx Media Studio"), err && err.message ? err.message : String(err));
-        }
-      };
-      if (task && typeof task.spawn === "function") {
-        task.spawn(run);
-      } else {
-        Promise.resolve().then(run);
+    // Resolves once the generation is on its way (its card is in the panel), not when it is finished.
+    generateNow: async (req) => {
+      const provider = providerOf(req.provider);
+      const request = { kind: req.kind, model: req.model, prompt: req.prompt, options: req.options };
+      const sessionId = currentSessionId() || undefined;
+      providers.buildRequest(Object.assign({ provider: provider }, request));
+      await requireKey(provider);
+      if (watcher) {
+        startGeneration(provider, request, sessionId);
+        showPanel(true);
+        return;
       }
-      return true;
+      swallow(
+        sendRequest(provider, request).then(
+          (out) =>
+            toastOk(
+              say("studio.title", {}, "Nyx Media Studio"),
+              out.files && out.files.length > 0
+                ? say("watch.files", { count: out.files.length, folder: out.folder || "" }, out.files.length + " file(s) saved in " + (out.folder || ""))
+                : out.downloadError || out.jobId,
+            ),
+          (err) => toastErr(say("studio.title", {}, "Nyx Media Studio"), err && err.message ? err.message : String(err)),
+        ),
+      );
     },
   });
-
   function openStudio(opts) {
     const dialog = serviceOrNull("Dialog");
     if (!dialog || typeof dialog.Open !== "function" || typeof ctx.AddDialog !== "function") {
@@ -2196,6 +2432,20 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
+  function workspaceRelative(fullPath) {
+    try {
+      const ws = serviceOrNull("Workspace");
+      const comp = serviceOrNull("Composer");
+      const dir = comp && typeof comp.Directory === "function" ? comp.Directory() : "";
+      if (ws && typeof ws.Relative === "function" && dir) {
+        return ws.Relative(fullPath, dir) || "";
+      }
+    } catch (err) {
+      // Not inside workspace.
+    }
+    return "";
+  }
+
   const panelView = panel.create({
     requestImage: requestImage,
     deleteFiles: deleteFiles,
@@ -2204,31 +2454,46 @@ module.exports = plugin.defineWindow((ctx) => {
     useAsReference: useAsReference,
     edit: openEdit,
     openStudio: openStudio,
-    workspaceRelative: (fullPath) => {
-      try {
-        const ws = serviceOrNull("Workspace");
-        const comp = serviceOrNull("Composer");
-        const dir = comp && typeof comp.Directory === "function" ? comp.Directory() : "";
-        if (ws && typeof ws.Relative === "function" && dir) {
-          return ws.Relative(fullPath, dir) || "";
-        }
-      } catch (err) {
-        // Not inside workspace.
-      }
-      return "";
-    },
+    workspaceRelative: workspaceRelative,
+    // The host plays links and workspace files by path; a saved file outside the workspace is handed to it as bytes.
     playAudio: (path) => {
-      try {
-        const audio = serviceOrNull("Audio");
-        if (audio && typeof audio.PlayFileAsync === "function" && path) {
-          const task = taskApi();
-          const go = () => Promise.resolve(audio.PlayFileAsync(path)).catch(() => {});
-          if (task && typeof task.spawn === "function") task.spawn(go);
-          else go();
-          return true;
+      const audio = serviceOrNull("Audio");
+      if (!audio || typeof audio.PlayFileAsync !== "function" || !path) {
+        return false;
+      }
+      const remote = /^https?:\/\//i.test(path);
+      const src = remote ? path : workspaceRelative(path);
+      const run = (fn) => {
+        const go = () => Promise.resolve(fn()).catch(() => {});
+        if (taskApi) {
+          taskApi.spawn(go);
+        } else {
+          go();
         }
-      } catch (err) {
-        // Fall back to openFile.
+      };
+      if (src !== "") {
+        run(() => audio.PlayFileAsync(src));
+        return true;
+      }
+      if (!remote && typeof audio.PlayBytesAsync === "function" && processService) {
+        run(async () => {
+          const res = await processService.RunAsync({
+            program: "powershell.exe",
+            args: ["-NoProfile", "-NonInteractive", "-Command", READ_AUDIO_SCRIPT],
+            env: { NYX_AUDIO: path },
+            encoding: "bytes",
+            timeout: 20,
+          });
+          const bytes = res && res.stdoutBytes;
+          if (!bytes || bytes.length === 0 || res.ok !== true) {
+            return;
+          }
+          const ext = String(path).toLowerCase().split(".").pop();
+          const mime =
+            ext === "wav" ? "audio/wav" : ext === "m4a" ? "audio/mp4" : ext === "ogg" ? "audio/ogg" : ext === "flac" ? "audio/flac" : "audio/mpeg";
+          await audio.PlayBytesAsync(bytes, mime);
+        });
+        return true;
       }
       return false;
     },
@@ -2255,7 +2520,15 @@ module.exports = plugin.defineWindow((ctx) => {
     reducedMotion: reducedMotion,
     ui: ui,
     images: serviceOrNull("Images"),
-    theme: serviceOrNull("Theme"),
+    theme: themeService,
+    locale: localeId,
+    isLocalFile: providers.isLocalImagePath,
+    providerLabel: providerLabel,
+    // Runs fn after ms; answers how to call it off.
+    defer: (ms, fn) => {
+      const timer = setTimeout(fn, ms);
+      return () => clearTimeout(timer);
+    },
     system: systemService,
     toast: toastService,
     t: (key, args, fallback) => say(key, args, fallback),
@@ -2266,6 +2539,23 @@ module.exports = plugin.defineWindow((ctx) => {
     now: () => Date.now(),
     ensureTicker: ensureTicker,
   });
+
+  // Tells the watcher what a tool call saved of a finished job, so its card shows the files and stops asking for them.
+  function noteSaved(provider, jobId, urls, saved) {
+    if (!watcher) {
+      return;
+    }
+    try {
+      const ok = saved.files.filter((file) => file.ok);
+      watcher.noteSaved(provider, jobId, {
+        folder: saved.folder,
+        files: ok.map((file) => file.path),
+        complete: urls.every((url) => ok.some((file) => file.url === url)),
+      });
+    } catch (err) {
+      // The files are on disk either way; the answer lists them.
+    }
+  }
 
   function watchSummary(job) {
     const out = {
@@ -2278,13 +2568,13 @@ module.exports = plugin.defineWindow((ctx) => {
     if (job.draftId) {
       out.draftId = job.draftId;
     }
-    if (job.state === "watching") {
+    if (job.state === "watching" || job.state === "sending") {
       out.elapsedSeconds = Math.round((Date.now() - job.createdAt) / 1000);
       if (job.lastError) {
         out.lastError = job.lastError;
       }
     }
-    for (const field of ["folder", "files", "artifacts", "credits", "error", "downloadError", "favorite", "preset", "imported"]) {
+    for (const field of ["folder", "files", "artifacts", "credits", "error", "downloadError", "saveState", "favorite", "preset", "imported"]) {
       if (job[field] !== undefined) {
         out[field] = job[field];
       }
@@ -2292,36 +2582,16 @@ module.exports = plugin.defineWindow((ctx) => {
     return out;
   }
 
-  // Adds the "watching" fields to a freshly created job. Never fails the create call: the job already exists and
-  // may have spent credits, so a watcher problem is reported as a field instead.
-  function withWatch(created, args, sessionId) {
-    if (!watcher) {
-      return created;
-    }
-    try {
-      watcher.track({
-        provider: created.provider,
-        jobId: created.jobId,
-        model: created.model,
-        kind: args.kind,
-        prompt: args.prompt,
-        options: args.options,
-        aspect: watch.aspectOf(args.options),
-        sessionId: sessionId,
-      });
-      showPanel();
-      created.watching = true;
-      created.card = panel.cardBlock(created.provider, created.jobId);
-      created.note =
-        String(created.note || "") +
-        " The plugin now watches this job in the background: it saves the files, refreshes the balance and shows a" +
-        " notification when the job finishes. Read the result with nyx_media_pending (waitSeconds up to 20)." +
-        " Include this exact fenced block in your reply so the user sees the live card in the chat: " +
-        created.card;
-    } catch (err) {
-      created.watching = false;
-      created.watchError = err && err.message ? err.message : String(err);
-    }
+  // Adds the "watching" fields to a freshly created job, which startGeneration already handed to the watcher.
+  function describeWatched(created) {
+    created.watching = true;
+    created.card = panel.cardBlock(created.provider, created.jobId);
+    created.note =
+      String(created.note || "") +
+      " The plugin now watches this job in the background: it saves the files, refreshes the balance and shows a" +
+      " notification when the job finishes. Read the result with nyx_media_pending (waitSeconds up to 20)." +
+      " Include this exact fenced block in your reply so the user sees the live card in the chat: " +
+      created.card;
     return created;
   }
 
@@ -2367,7 +2637,8 @@ module.exports = plugin.defineWindow((ctx) => {
   ctx.AddMcpTool({
     name: "nyx_media_delete_key",
     description:
-      "Delete a media provider's stored API key. Returns { provider, key, deleted }. Deleting a missing key is not an error.",
+      "Delete a media provider's stored API key, after the user confirms it in a dialog of the app. Returns { provider," +
+      " key, deleted, note? }. Deleting a missing key is not an error.",
     inputSchema: {
       type: "object",
       properties: { provider: PROVIDER_SCHEMA },
@@ -2377,8 +2648,30 @@ module.exports = plugin.defineWindow((ctx) => {
     call: async (args) => {
       const provider = providerOf(args.provider);
       const key = secretName(provider);
-      const deleted = await secrets().DeleteAsync(key);
-      return { provider: provider, key: key, deleted: deleted === true };
+      const label = providerLabel(provider);
+      // The key belongs to the user: an agent may ask for this, and only they decide.
+      const work = confirmed({
+        title: say("deleteKey.title", { provider: label }, `Delete the ${label} key?`),
+        body: say("deleteKey.agent", {}, "The agent asked for this. The key cannot be recovered from here."),
+        confirmLabel: say("action.delete", {}, "Delete"),
+        cancelLabel: say("panel.approval.cancel", {}, "Cancel"),
+        destructive: true,
+      }).then(async (yes) => {
+        if (!yes) {
+          return { provider: provider, key: key, deleted: false, note: "not confirmed by the user; the key is still stored" };
+        }
+        const deleted = await secrets().DeleteAsync(key);
+        if (page) {
+          page.keyDeleted(provider);
+        }
+        return { provider: provider, key: key, deleted: deleted === true };
+      });
+      return within(work, CALL_BUDGET_MS, {
+        provider: provider,
+        key: key,
+        deleted: false,
+        note: "waiting for the user to confirm in the app; ask again later with nyx_media_key_status",
+      });
     },
   });
 
@@ -2449,6 +2742,7 @@ module.exports = plugin.defineWindow((ctx) => {
       additionalProperties: false,
     },
     call: async (args, context) => {
+      const started = Date.now();
       const defs = defaultsMod.normalize(defaultsStore.get());
       const resolvedGlobal = !args.provider ? defaultsMod.resolveGlobal(defs, args.kind) : null;
       const rawProvider = args.provider || (resolvedGlobal ? resolvedGlobal.provider : "");
@@ -2537,79 +2831,60 @@ module.exports = plugin.defineWindow((ctx) => {
             " Nothing was sent.",
         );
       }
-      const resolvedArgs = {
-        provider: provider,
-        kind: args.kind,
-        model: model,
-        prompt: args.prompt,
-        options: args.options,
-        confirmSpend: true,
-      };
-      if (!request.poll) {
-        const pending = watcher && typeof watcher.beginRunning === "function"
-          ? watcher.beginRunning({
-              provider: provider,
-              kind: args.kind,
-              model: model,
-              prompt: args.prompt,
-              options: args.options,
-              sessionId: resolvedSessionId,
-            })
-          : null;
-        if (pending && typeof ensureTicker === "function") {
-          ensureTicker();
-        }
-        let out;
-        try {
-          out = await executeSyncGeneration(resolvedArgs, value);
-        } catch (err) {
-          if (pending) {
-            watcher.failRunning(pending.provider, pending.jobId, err && err.message ? err.message : String(err));
-          }
-          throw err;
-        }
-        const recordDone = pending ? (a) => watcher.finishRunning(pending.provider, pending.jobId, a) : watcher && typeof watcher.recordCompleted === "function" ? (a) => watcher.recordCompleted(a) : null;
-        if (recordDone) {
-          recordDone({
-            provider: out.provider,
-            jobId: out.jobId,
-            kind: args.kind,
-            model: out.model,
-            prompt: args.prompt,
-            options: args.options,
-            files: out.files,
-            folder: out.folder,
-            artifacts: out.artifacts,
-            downloadError: out.downloadError,
-            sessionId: resolvedSessionId,
-          });
-        }
+      const sent = Date.now();
+      const wanted = { kind: args.kind, model: model, prompt: args.prompt, options: args.options };
+      let answer = null;
+      let settled = null;
+      let running = null;
+      if (watcher) {
+        running = startGeneration(provider, wanted, resolvedSessionId, (out) => {
+          answer = out;
+        });
+        showPanel();
+        settled = await within(running.done, CALL_BUDGET_MS - (sent - started), "late");
+      } else {
+        answer = await sendRequest(provider, wanted);
         refreshBalanceLater(provider);
+      }
+      if (settled === "late") {
+        // The host ends a tool call after 30 s, and some providers take minutes: the generation goes on without it.
+        const card = panel.cardBlock(provider, running.job.jobId);
         return {
-          provider: out.provider,
-          model: out.model,
+          provider: provider,
+          model: model,
           kind: args.kind,
-          jobId: out.jobId,
-          status: "completed",
-          files: out.files,
-          folder: out.folder,
-          artifacts: out.artifacts,
-          downloadError: out.downloadError,
+          jobId: running.job.jobId,
+          status: "sending",
+          card: card,
           note:
-            out.files && out.files.length > 0
-              ? "Generation completed and saved. Read its files so the chat shows the result."
-              : "Generation completed." + (out.downloadError ? " File save note: " + out.downloadError : ""),
+            "The request was sent once and the provider has not answered yet. Do not call nyx_media_generate again for" +
+            " this request: it would be charged twice. The plugin goes on in the background, saves the files and" +
+            " notifies the user. Wait with nyx_media_pending (waitSeconds 20) until this job is no longer sending.",
         };
       }
-      const sendOptions = await resolveGoogleLocalImages(provider, resolvedArgs.options);
-      const created = await generate.createJob(Object.assign({}, resolvedArgs, { options: sendOptions }), value, {
-        http: hostHttp,
-      });
-      adoptFromContext(created.provider, created.jobId, context);
-      return withWatch(created, resolvedArgs, resolvedSessionId);
+      if (settled && (settled.state === "failed" || settled.state === "unknown")) {
+        throw new Error(settled.error || "the generation failed");
+      }
+      if (request.poll) {
+        return watcher ? describeWatched(answer) : answer;
+      }
+      return {
+        provider: answer.provider,
+        model: answer.model,
+        kind: args.kind,
+        jobId: answer.jobId,
+        status: "completed",
+        files: answer.files,
+        folder: answer.folder,
+        artifacts: answer.artifacts,
+        downloadError: answer.downloadError,
+        note:
+          answer.files && answer.files.length > 0
+            ? "Generation completed and saved. Read its files so the chat shows the result."
+            : "Generation completed." + (answer.downloadError ? " File save note: " + answer.downloadError : ""),
+      };
     },
   });
-
   ctx.AddMcpTool({
     name: "nyx_media_pending",
     description:
@@ -2640,13 +2915,13 @@ module.exports = plugin.defineWindow((ctx) => {
         throw new Error("background watching is not available in this host; check a job with nyx_media_job_status");
       }
       const seconds = Math.min(20, Math.max(0, Math.floor(Number(args.waitSeconds) || 0)));
-      const before = watcher.watchingCount();
-      for (let i = 0; i < seconds && before > 0 && watcher.watchingCount() >= before; i++) {
+      const before = watcher.runningCount();
+      for (let i = 0; i < seconds && before > 0 && watcher.runningCount() >= before; i++) {
         await taskApi.wait(1);
       }
       let jobs = watcher.list().slice().reverse();
       if (args.onlyWatching === true) {
-        jobs = jobs.filter((job) => job.state === "watching");
+        jobs = jobs.filter((job) => job.state === "watching" || job.state === "sending");
       }
       // No session is adopted here: this list spans every session, so claiming its jobs for the caller would be wrong.
       const payload = { watching: watcher.watchingCount(), jobs: jobs.slice(0, 20).map(watchSummary) };
@@ -2754,16 +3029,26 @@ module.exports = plugin.defineWindow((ctx) => {
       }
       // Completed: the balance changed, and the files are saved now, before their links expire.
       refreshBalanceLater(provider);
-      if (args.download === false || !Array.isArray(out.artifacts) || out.artifacts.length === 0) {
+      const artifacts = Array.isArray(out.artifacts) ? out.artifacts : [];
+      const inline = Array.isArray(out.inline) ? out.inline : [];
+      // Inline bytes are written to disk below; they are never returned to the model.
+      delete out.inline;
+      if (args.download === false || (artifacts.length === 0 && inline.length === 0)) {
         return out;
       }
       try {
-        out.downloads = await saveArtifacts(
-          out.artifacts,
+        out.downloads = await saveToDisk(
           provider + "-" + out.jobId,
+          provider,
+          artifacts,
+          inline,
           CALL_BUDGET_MS - (Date.now() - started),
         );
-        out.note = "completed: " + out.downloads.note;
+        noteSaved(provider, out.jobId, artifacts, out.downloads);
+        out.note =
+          "completed: " +
+          out.downloads.note +
+          (out.downloads.error ? " (" + out.downloads.error + ")" : "");
       } catch (err) {
         out.downloadError = err && err.message ? err.message : String(err);
       }
@@ -2776,7 +3061,8 @@ module.exports = plugin.defineWindow((ctx) => {
     description:
       "Save generated files to the download folder set in Settings › Nyx Media (default: Downloads\\nyx-media)." +
       " Give either urls (artifact URLs from nyx_media_job_status) or provider + jobId (+ model for cometapi) to" +
-      " look the job up first. Free: it only downloads, and never sends an API key to a file server. reAPI's" +
+      " look the job up first. Free: it only downloads, and sends no API key to a file server (except Google's own," +
+      " for its own videos, given by provider + jobId). reAPI's" +
       " artifact host goes through the download proxy when one is set. Returns { folder, saved, files, pending? }.",
     inputSchema: {
       type: "object",
@@ -2792,7 +3078,10 @@ module.exports = plugin.defineWindow((ctx) => {
     call: async (args, context) => {
       const started = Date.now();
       let urls = Array.isArray(args.urls) ? args.urls : [];
+      let inline = [];
       let prefix = typeof args.name === "string" ? args.name : "";
+      let known = null;
+      let from = "";
       if (urls.length === 0) {
         if (typeof args.jobId !== "string" || args.jobId.trim() === "") {
           throw new Error("give urls, or provider and jobId");
@@ -2807,15 +3096,28 @@ module.exports = plugin.defineWindow((ctx) => {
         if (job.status !== "completed") {
           return { jobId: job.jobId, status: job.status, note: "the job is not completed yet; nothing was saved" };
         }
-        urls = job.artifacts || [];
+        urls = Array.isArray(job.artifacts) ? job.artifacts : [];
+        inline = Array.isArray(job.inline) ? job.inline : [];
         prefix = prefix || provider + "-" + job.jobId;
+        from = provider;
+        known = watcher ? watcher.findCard(provider, job.jobId) : null;
       }
-      if (urls.length === 0) {
+      if (urls.length === 0 && inline.length === 0) {
         throw new Error("no artifact URL to save");
       }
-      const saved = await saveArtifacts(urls, prefix, CALL_BUDGET_MS - (Date.now() - started));
-      if (watcher && typeof watcher.importFiles === "function" && saved && Array.isArray(saved.files) && saved.files.length > 0) {
-        watcher.importFiles(saved.files.map((p) => ({ path: p, mtimeMs: Date.now() })));
+      const saved = await saveToDisk(
+        prefix || from + "-" + args.jobId,
+        from,
+        urls,
+        inline,
+        CALL_BUDGET_MS - (Date.now() - started),
+      );
+      if (known) {
+        noteSaved(known.provider, known.jobId, urls, saved);
+      } else if (watcher) {
+        watcher.importFiles(
+          saved.files.filter((file) => file.ok).map((file) => ({ path: file.path, mtimeMs: Date.now() })),
+        );
       }
       return saved;
     },
@@ -2928,6 +3230,8 @@ module.exports = plugin.defineWindow((ctx) => {
     checkValue: checkValue,
     defaultsStore: defaultsStore,
     openaiMode: openaiModeStore,
+    confirm: confirmed,
+    look: lookKey,
     checkCodex: () => codexMod.checkStatus(processService),
     downloads: downloads,
     approval: { get: approvalMode, set: setApprovalMode },
@@ -2961,9 +3265,6 @@ module.exports = plugin.defineWindow((ctx) => {
       languages: ["nyx-media"],
       render: (view, props) => {
         noteSession(props);
-        // A card drawn in the chat keeps the skeleton moving even with the side panel closed.
-        lastCodeRender = Date.now();
-        ensureTicker();
         return panelView.renderCodeBlock(view, props);
       },
     });
@@ -2982,7 +3283,6 @@ module.exports = plugin.defineWindow((ctx) => {
         title: say("studio.title", {}, "Nyx Media Studio"),
         size: "tall",
         render: (view) => {
-          if (changedSignal) changedSignal.Version();
           return studioView.render(view);
         },
       });

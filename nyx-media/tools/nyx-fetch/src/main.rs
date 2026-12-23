@@ -24,7 +24,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use rustls::client::{EchConfig, EchMode, EchStatus};
@@ -41,6 +41,10 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 // The longest chunk-size line read before giving up on a malformed chunked body.
 const MAX_CHUNK_LINE: u64 = 1024;
+// DNS-over-HTTPS gets its own short budget: a network that drops those queries must not eat the download's time.
+const DOH_BUDGET: Duration = Duration::from_secs(5);
+// A part file left behind by a process the host killed is removed once it is this old (max-time is 45 min at most).
+const PART_STALE_AFTER: Duration = Duration::from_secs(2 * 60 * 60);
 
 struct Fail {
     code: u8,
@@ -129,6 +133,15 @@ fn remaining(deadline: Instant) -> Result<Duration, Fail> {
 
 type Tls = StreamOwned<ClientConnection, TcpStream>;
 
+// The socket timeout is armed before every read and write: a value fixed at connect time would let a slow
+// trickle outlive --max-time, and the host would then kill the process without removing its part file.
+fn refresh_timeouts(tls: &Tls, deadline: Instant) -> Result<(), Fail> {
+    let left = remaining(deadline)?;
+    let _ = tls.sock.set_read_timeout(Some(left));
+    let _ = tls.sock.set_write_timeout(Some(left));
+    Ok(())
+}
+
 fn io_fail(e: &io::Error, code: u8, what: &str) -> Fail {
     if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) {
         return Fail { code: 28, msg: format!("{what}: ran out of time") };
@@ -169,14 +182,12 @@ fn connect(url: &Url, config: Arc<ClientConfig>, deadline: Instant) -> Result<Tl
 fn connect_addr(url: &Url, addr: &std::net::SocketAddr, config: Arc<ClientConfig>, deadline: Instant) -> Result<Tls, Fail> {
     let tcp = TcpStream::connect_timeout(addr, remaining(deadline)?.min(Duration::from_secs(10)))
         .map_err(|e| Fail { code: 7, msg: format!("could not connect to {}: {e}", url.host) })?;
-    let left = remaining(deadline)?;
-    let _ = tcp.set_read_timeout(Some(left));
-    let _ = tcp.set_write_timeout(Some(left));
     let name = ServerName::try_from(url.host.clone())
         .map_err(|_| Fail { code: 2, msg: format!("bad server name {}", url.host) })?;
     let conn = ClientConnection::new(config, name).map_err(|e| Fail { code: 35, msg: format!("TLS setup failed: {e}") })?;
     let mut tls = StreamOwned::new(conn, tcp);
     while tls.conn.is_handshaking() {
+        refresh_timeouts(&tls, deadline)?;
         tls.conn
             .complete_io(&mut tls.sock)
             .map_err(|e| {
@@ -198,19 +209,22 @@ impl Head {
     }
 }
 
-fn send_get(tls: &mut Tls, url: &Url, accept: &str) -> Result<(), Fail> {
+fn send_get(tls: &mut Tls, url: &Url, accept: &str, deadline: Instant) -> Result<(), Fail> {
     let host = if url.port == 443 { url.host.clone() } else { format!("{}:{}", url.host, url.port) };
     let request = format!(
         "GET {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {USER_AGENT}\r\nAccept: {accept}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
         url.path
     );
+    refresh_timeouts(tls, deadline)?;
     tls.write_all(request.as_bytes()).map_err(|e| io_fail(&e, 56, "sending the request"))?;
+    refresh_timeouts(tls, deadline)?;
     tls.flush().map_err(|e| io_fail(&e, 56, "sending the request"))
 }
 
-fn read_head(reader: &mut BufReader<Tls>) -> Result<Head, Fail> {
+fn read_head(reader: &mut BufReader<Tls>, deadline: Instant) -> Result<Head, Fail> {
     let mut total = 0usize;
     let mut line = String::new();
+    refresh_timeouts(reader.get_ref(), deadline)?;
     reader.read_line(&mut line).map_err(|e| io_fail(&e, 56, "reading the response"))?;
     total += line.len();
     let mut parts = line.split_whitespace();
@@ -223,6 +237,7 @@ fn read_head(reader: &mut BufReader<Tls>) -> Result<Head, Fail> {
     let mut headers = Vec::new();
     loop {
         line.clear();
+        refresh_timeouts(reader.get_ref(), deadline)?;
         let n = reader.read_line(&mut line).map_err(|e| io_fail(&e, 56, "reading the response headers"))?;
         total += n;
         if n == 0 || total > MAX_HEADER_BYTES {
@@ -246,7 +261,7 @@ fn copy_body(reader: &mut BufReader<Tls>, head: &Head, out: &mut dyn Write, dead
     let mut total: u64 = 0;
     if chunked {
         loop {
-            remaining(deadline)?;
+            refresh_timeouts(reader.get_ref(), deadline)?;
             let mut size_line = String::new();
             reader.by_ref().take(MAX_CHUNK_LINE).read_line(&mut size_line).map_err(|e| io_fail(&e, 56, "reading the body"))?;
             let size_text = size_line.trim().split(';').next().unwrap_or("");
@@ -255,7 +270,7 @@ fn copy_body(reader: &mut BufReader<Tls>, head: &Head, out: &mut dyn Write, dead
                 return Ok(total);
             }
             while size > 0 {
-                remaining(deadline)?;
+                refresh_timeouts(reader.get_ref(), deadline)?;
                 let want = size.min(buf.len() as u64) as usize;
                 let n = reader.read(&mut buf[..want]).map_err(|e| io_fail(&e, 56, "reading the body"))?;
                 if n == 0 {
@@ -268,6 +283,7 @@ fn copy_body(reader: &mut BufReader<Tls>, head: &Head, out: &mut dyn Write, dead
                 total += n as u64;
                 size -= n as u64;
             }
+            refresh_timeouts(reader.get_ref(), deadline)?;
             let mut crlf = String::new();
             reader.by_ref().take(MAX_CHUNK_LINE).read_line(&mut crlf).map_err(|e| io_fail(&e, 56, "reading the body"))?;
         }
@@ -279,7 +295,7 @@ fn copy_body(reader: &mut BufReader<Tls>, head: &Head, out: &mut dyn Write, dead
         }
     }
     loop {
-        remaining(deadline)?;
+        refresh_timeouts(reader.get_ref(), deadline)?;
         if let Some(len) = expected {
             if total >= len {
                 return Ok(total);
@@ -307,12 +323,18 @@ fn copy_body(reader: &mut BufReader<Tls>, head: &Head, out: &mut dyn Write, dead
     }
 }
 
+// The DoH work gets at most DOH_BUDGET and never more than the download has left.
+fn doh_deadline(deadline: Instant) -> Result<Instant, Fail> {
+    Ok(Instant::now() + remaining(deadline)?.min(DOH_BUDGET))
+}
+
 // Reads the host's ECH config from its HTTPS record, over DNS-over-HTTPS. None when the site publishes none.
 fn lookup_ech(host: &str, roots: &Arc<RootCertStore>, deadline: Instant) -> Result<Option<Vec<u8>>, Fail> {
+    let doh_deadline = doh_deadline(deadline)?;
     let mut last = None;
     for round in 0..2 {
         for (doh, path) in DOH_RESOLVERS {
-            match lookup_ech_at(host, doh, path, roots, deadline) {
+            match lookup_ech_at(host, doh, path, roots, doh_deadline) {
                 Ok(v) => return Ok(v),
                 Err(f) => {
                     if f.code == 28 {
@@ -323,10 +345,14 @@ fn lookup_ech(host: &str, roots: &Arc<RootCertStore>, deadline: Instant) -> Resu
             }
         }
         if round == 0 {
+            let pause = Instant::now() + Duration::from_millis(300);
+            if pause >= doh_deadline {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(300));
         }
     }
-    Err(last.unwrap_or(Fail { code: 6, msg: "DNS-over-HTTPS lookup failed".into() }))
+    Err(last.unwrap_or(Fail { code: 28, msg: "the DNS-over-HTTPS lookup ran out of its 5 s budget".into() }))
 }
 
 fn lookup_ech_at(host: &str, doh: &str, path: &str, roots: &Arc<RootCertStore>, deadline: Instant) -> Result<Option<Vec<u8>>, Fail> {
@@ -334,8 +360,8 @@ fn lookup_ech_at(host: &str, doh: &str, path: &str, roots: &Arc<RootCertStore>, 
     let tls = connect(&url, tls_config(roots, None)?, deadline)
         .map_err(|f| Fail { code: f.code, msg: format!("DNS-over-HTTPS lookup failed: {}", f.msg) })?;
     let mut reader = BufReader::new(tls);
-    send_get(reader.get_mut(), &url, "application/dns-json")?;
-    let head = read_head(&mut reader)?;
+    send_get(reader.get_mut(), &url, "application/dns-json", deadline)?;
+    let head = read_head(&mut reader, deadline)?;
     if head.status != 200 {
         return fail(6, format!("DNS-over-HTTPS lookup answered HTTP {}", head.status));
     }
@@ -457,8 +483,8 @@ fn download(first: Url, target: &Path, use_ech: bool, deadline: Instant) -> Resu
         };
         let ech_used = matches!(tls.conn.ech_status(), EchStatus::Accepted);
         let mut reader = BufReader::new(tls);
-        send_get(reader.get_mut(), &url, "*/*")?;
-        let head = read_head(&mut reader)?;
+        send_get(reader.get_mut(), &url, "*/*", deadline)?;
+        let head = read_head(&mut reader, deadline)?;
         if matches!(head.status, 301 | 302 | 303 | 307 | 308) {
             let location = match head.get("location") {
                 Some(l) => l.to_string(),
@@ -477,6 +503,7 @@ fn download(first: Url, target: &Path, use_ech: bool, deadline: Instant) -> Resu
                 fs::create_dir_all(dir).map_err(|e| Fail { code: 23, msg: format!("creating the folder: {e}") })?;
             }
         }
+        cleanup_stale_parts(target);
         let mut file = File::create(&part).map_err(|e| Fail { code: 23, msg: format!("creating the file: {e}") })?;
         let result = copy_body(&mut reader, &head, &mut file, deadline).and_then(|n| {
             file.sync_all().map_err(|e| Fail { code: 23, msg: format!("writing the file: {e}") })?;
@@ -510,6 +537,38 @@ fn part_path(target: &Path) -> PathBuf {
     let mut name = target.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     name.push(format!(".{}.part", std::process::id()));
     target.with_file_name(name)
+}
+
+// A host kill does not let the process remove its part file. Older leftovers for the same target (well past any
+// --max-time the plugin passes) are removed here; a recent part of another live download is left alone.
+fn cleanup_stale_parts(target: &Path) {
+    let (Some(dir), Some(file_name)) = (target.parent(), target.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let prefix = format!("{file_name}.");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(&prefix) || !name.ends_with(".part") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| now.duration_since(t).ok())
+            .map(|age| age > PART_STALE_AFTER)
+            .unwrap_or(false);
+        if stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn run() -> Result<Done, Fail> {
@@ -592,5 +651,37 @@ mod tests {
         assert_eq!(redirect_target(&base, "z.png").ok().unwrap().path, "/x/z.png");
         assert_eq!(redirect_target(&base, "/q").ok().unwrap().path, "/q");
         assert_eq!(redirect_target(&base, "https://b.com/w").ok().unwrap().host, "b.com");
+    }
+
+    #[test]
+    fn doh_gets_its_own_short_budget() {
+        let far = Instant::now() + Duration::from_secs(600);
+        let left = doh_deadline(far).ok().unwrap().saturating_duration_since(Instant::now());
+        assert!(left <= DOH_BUDGET && left > Duration::from_secs(4), "capped at 5 s: {left:?}");
+        let near = Instant::now() + Duration::from_millis(400);
+        let left = doh_deadline(near).ok().unwrap().saturating_duration_since(Instant::now());
+        assert!(left <= Duration::from_millis(400), "never beyond the download deadline: {left:?}");
+        assert!(doh_deadline(Instant::now() - Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn stale_parts_are_removed_and_fresh_ones_kept() {
+        let dir = std::env::temp_dir().join(format!("nyx-fetch-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("video.mp4");
+        let old = dir.join("video.mp4.111.part");
+        let fresh = dir.join("video.mp4.222.part");
+        let other = dir.join("other.mp4.333.part");
+        std::fs::write(&old, b"old").unwrap();
+        std::fs::write(&fresh, b"fresh").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        let three_hours_ago = SystemTime::now() - Duration::from_secs(3 * 60 * 60);
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(three_hours_ago).unwrap();
+        std::fs::File::options().write(true).open(&other).unwrap().set_modified(three_hours_ago).unwrap();
+        cleanup_stale_parts(&target);
+        assert!(!old.exists(), "an old part of this target is removed");
+        assert!(fresh.exists(), "a recent part is left for a live download");
+        assert!(other.exists(), "another target's part is left alone");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
