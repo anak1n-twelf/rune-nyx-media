@@ -194,11 +194,12 @@ to the block.
 ```text
 Install the Nyx Media plugin for OpenCode Rune on this Windows machine.
 
-1. Run: opencode plugin add github:anak1n-twelf/rune-nyx-media#main
-2. Do not edit %USERPROFILE%\.config\opencode\opencode.jsonc by hand, and do not touch other plugins or
-   %USERPROFILE%\.config\opencode.
-3. If %APPDATA%\rune-opencode\plugins\nyx-media exists, stop and tell me: it is a manual copy that must be
-   removed first, or the plugin is installed twice and fails to load. Do not delete it yourself.
+1. If %APPDATA%\rune-opencode\plugins\nyx-media exists, stop and tell me before installing anything: it is a manual
+   copy that must be removed first, or a development checkout if it is a junction. Do not delete it yourself.
+2. Run: opencode plugin add github:anak1n-twelf/rune-nyx-media#main
+   If opencode is not on PATH, use the opencode CLI shipped with OpenCode Rune.
+3. Do not edit %USERPROFILE%\.config\opencode\opencode.jsonc by hand, and do not touch other plugins or anything
+   else in %USERPROFILE%\.config\opencode.
 4. Do not install nyx-fetch and never ask me for an API key.
 5. Report the installed version and tell me to reload: Settings > Extensions > Plugins > Nyx Media > Enable
    (accept the one-time prompt) or Reload, then paste my keys in Settings > Nyx Media.
