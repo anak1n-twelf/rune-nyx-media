@@ -154,8 +154,8 @@ Con `#main`, OpenCode Desktop comprueba si hay actualizaciones al arrancar y cad
 nueva y recarga el plugin. Para quitarlo: `opencode plugin remove github:anak1n-twelf/rune-nyx-media#main`.
 
 Antes de instalar, borra cualquier copia manual del plugin: la carpeta del zip
-`%APPDATA%\rune-opencode\plugins\nyx-media` o un clon manual. OpenCode rechaza un segundo plugin con el mismo ID y
-el paquete no carga.
+`%APPDATA%\rune-opencode\plugins\nyx-media` o un clon manual. Si están las dos, OpenCode carga la copia local sin dar ningún error, y el
+paquete y sus actualizaciones no se usan hasta que quites esa copia.
 
 ### Requisitos
 

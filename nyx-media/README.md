@@ -21,7 +21,8 @@ With `#main`, OpenCode Desktop checks for updates at startup and every 24 hours,
 reloads the plugin. Remove it with `opencode plugin remove github:anak1n-twelf/rune-nyx-media#main`.
 
 Before installing, remove any manual copy: the zip folder `%APPDATA%\rune-opencode\plugins\nyx-media` or a manual
-clone. OpenCode rejects a second plugin with the same ID, and the package fails to load.
+clone. If both are present, OpenCode loads the local copy without any error, and the package and its updates
+are not used until that copy is removed.
 
 1. Open Rune, go to **Settings › Extensions › Plugins**, enable Nyx Media and accept the one-time **Enable plugin**
    prompt (or press **Reload**).
