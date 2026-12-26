@@ -146,21 +146,46 @@ CometAPI) se guardan en cuanto responden.
 
 ## Instalación
 
+```sh
+opencode plugin add github:anak1n-twelf/rune-nyx-media#main
+```
+
+Con `#main`, OpenCode Desktop comprueba si hay actualizaciones al arrancar y cada 24 horas, instala una versión
+nueva y recarga el plugin. Para quitarlo: `opencode plugin remove github:anak1n-twelf/rune-nyx-media#main`.
+
+Antes de instalar, borra cualquier copia manual del plugin: la carpeta del zip
+`%APPDATA%\rune-opencode\plugins\nyx-media` o un clon manual. OpenCode rechaza un segundo plugin con el mismo ID y
+el paquete no carga.
+
 ### Requisitos
 
 - **Windows 10 u 11.** Las descargas usan `curl.exe` (incluido en Windows) y el borrado usa la Papelera de reciclaje.
 - **OpenCode Rune** con plugins JavaScript (contrato 1.22 o posterior).
 - Una clave de API de al menos un proveedor.
 
-### Pasos
+### Después de instalar
 
-1. Descarga `nyx-media-*.zip` de la [última release](https://github.com/anak1n-twelf/rune-nyx-media/releases/latest)
-   y extrae la carpeta `nyx-media` en `%APPDATA%\rune-opencode\plugins\nyx-media`.
-2. En Rune, abre **Settings › Extensions › Plugins**, pulsa **Reload** y acepta el aviso **Enable plugin**, que
-   solo sale una vez.
-3. Abre **Settings › Nyx Media**, elige dónde se guardan las generaciones y pega tus claves.
-4. Opcional, solo si tu red bloquea el servidor de archivos de reAPI: copia `nyx-fetch.exe` de la release en
-   `%LOCALAPPDATA%\Programs\nyx-media\`, o compílalo tú con `nyx-media\tools\install.ps1`.
+1. En Rune, abre **Settings › Extensions › Plugins** y acepta el aviso **Enable plugin**, que solo sale una vez
+   (o activa Nyx Media).
+2. Abre **Settings › Nyx Media**, elige dónde se guardan las generaciones y pega tus claves.
+3. Opcional, solo si tu red bloquea el servidor de archivos de reAPI: instala nyx-fetch (abajo).
+
+`opencode plugin add` no instala **nyx-fetch**, el descargador opcional con Encrypted Client Hello. Todo lo demás
+funciona sin él: los archivos se guardan con `curl.exe`, y un proxy de descargas configurado en Settings › Nyx
+Media también cubre redes filtradas. Solo si tu red bloquea por nombre el servidor de archivos de reAPI y no
+quieres usar un proxy, copia `nyx-fetch.exe` de la [última release](https://github.com/anak1n-twelf/rune-nyx-media/releases/latest)
+en `%LOCALAPPDATA%\Programs\nyx-media\` o constrúyelo una vez con `tools\install.ps1` desde el paquete, el zip o un
+clon del repositorio. El plugin lo busca en `%LOCALAPPDATA%\Programs\nyx-media\` cuando tu carpeta de Descargas
+está en `C:\Users\<tú>\`, y si no busca `nyx-fetch.exe` en el `PATH`. Vive fuera de la carpeta del plugin, así que
+las actualizaciones lo conservan.
+
+### Instalación manual (zip)
+
+El zip de la última release es la alternativa manual. Descarga `nyx-media-*.zip` de la
+[última release](https://github.com/anak1n-twelf/rune-nyx-media/releases/latest) y extrae la carpeta `nyx-media`
+en `%APPDATA%\rune-opencode\plugins\nyx-media`. En Rune, abre **Settings › Extensions › Plugins**, pulsa
+**Reload** y acepta el aviso **Enable plugin**, que solo sale una vez. Abre **Settings › Nyx Media**, elige dónde
+se guardan las generaciones y pega tus claves. El paso opcional de nyx-fetch es el mismo de arriba.
 
 Después pide algo al agente, por ejemplo: *"Genera con Midjourney en reAPI un póster en acuarela de un zorro
 astronauta, 16:9."*
@@ -176,22 +201,16 @@ añade un botón para copiar el bloque. El prompt está en inglés porque así l
 ```text
 Install the Nyx Media plugin for OpenCode Rune on this Windows machine.
 
-Source: https://github.com/anak1n-twelf/rune-nyx-media (latest release)
-Target: %APPDATA%\rune-opencode\plugins\nyx-media
+1. Run: opencode plugin add github:anak1n-twelf/rune-nyx-media#main
+2. Do not edit %USERPROFILE%\.config\opencode\opencode.jsonc by hand, and do not touch other plugins or
+   %USERPROFILE%\.config\opencode.
+3. If %APPDATA%\rune-opencode\plugins\nyx-media exists, stop and tell me: it is a manual copy that must be
+   removed first, or the plugin is installed twice and fails to load. Do not delete it yourself.
+4. Do not install nyx-fetch and never ask me for an API key.
+5. Report the installed version and tell me to reload: Settings > Extensions > Plugins > Nyx Media > Enable
+   (accept the one-time prompt) or Reload, then paste my keys in Settings > Nyx Media.
 
-1. Read the latest release with the GitHub API. Download the asset named nyx-media-*.zip to a temp folder.
-2. Check that the zip contains nyx-media/plugin.toml and nyx-media/init.js, and read the version from plugin.toml.
-3. If the target exists and is a junction or reparse point, stop and tell me: that is a development checkout and
-   I should update it with git pull instead. Do not replace it.
-4. If the target exists as a normal folder, copy it to %APPDATA%\rune-opencode\plugin-backups\nyx-media-<timestamp>
-   first.
-5. Replace the target with the nyx-media/ folder from the zip.
-6. If the release also has nyx-fetch.exe, put it in %LOCALAPPDATA%\Programs\nyx-media\ (create the folder).
-7. Do not start, restart or reconfigure Rune, and never ask me for an API key.
-8. Report the installed version and tell me to reload: Settings > Extensions > Plugins > Nyx Media > Reload, then
-   to paste my keys in Settings > Nyx Media.
-
-If anything fails, stop and show me the error. Do not delete anything outside the target and the backup folder.
+If anything fails, stop and show me the error. Do not delete anything.
 ```
 
 El agente necesita PowerShell y acceso a la red, sin permisos de administrador. Tus claves siguen en el llavero y
@@ -199,9 +218,12 @@ tu historial de trabajos en el almacén de Rune, así que no se tocan.
 
 ## Actualizar
 
-Rune actualiza la app, no sus plugins. Para instalar una release nueva, sustituye la carpeta `nyx-media` y recarga
-(**Settings › Extensions › Plugins › Nyx Media › Reload**). Las claves están en el llavero del sistema y la lista
-de trabajos en el almacén de plugins de Rune, fuera de la carpeta, así que ambas se conservan al actualizar.
+Con `#main` en el comando de instalación, OpenCode Desktop comprueba si hay actualizaciones al arrancar y cada
+24 horas, instala una versión nueva y recarga el plugin; si la nueva no carga, sigue la anterior. Sin `#main`,
+ejecuta `opencode plugin update`. Las claves están en el llavero del sistema y la lista de trabajos en el almacén
+de plugins de Rune, fuera de la carpeta del plugin, así que ambas se conservan al actualizar. Si instalaste el zip
+o una copia manual, bórrala antes de pasarte al paquete, o actualízala sustituyendo la carpeta `nyx-media` y
+pulsando **Settings › Extensions › Plugins › Nyx Media › Reload**.
 
 ## Estructura del repositorio
 

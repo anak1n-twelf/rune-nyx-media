@@ -135,8 +135,9 @@ function explain(output, host, viaProxy) {
     if (PROXY_HOSTS.includes(host) && !viaProxy) {
       return (
         `this network cuts the TLS connection to ${host} (it filters that server name), and nyx-fetch, the` +
-        " plugin's Encrypted Client Hello downloader, is not installed. Run tools\\install.ps1 from the plugin" +
-        " folder, or set a download proxy in Settings › Nyx Media"
+        " plugin's Encrypted Client Hello downloader, is not installed. Run tools\\install.ps1 from the nyx-media" +
+        " tools folder (zip, clone or installed package), or copy nyx-fetch.exe from the release into" +
+        " %LOCALAPPDATA%\\Programs\\nyx-media\\, or set a download proxy in Settings › Nyx Media"
       );
     }
     return `the TLS connection to ${host} failed (curl exit ${output.code})`;

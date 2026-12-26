@@ -1,0 +1,28 @@
+{
+  "name": "rune-nyx-media",
+  "version": "0.14.0",
+  "description": "Generate images, video and music from OpenCode Rune with reAPI, CometAPI, Google Gemini and OpenAI, approving each generation before it is charged.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/anak1n-twelf/rune-nyx-media.git"
+  },
+  "exports": {
+    "./gui-experimental": "./nyx-media/plugin.toml"
+  },
+  "files": [
+    "nyx-media/plugin.toml",
+    "nyx-media/init.js",
+    "nyx-media/lib/*.js",
+    "nyx-media/locales/*.json",
+    "nyx-media/tools/install.ps1",
+    "nyx-media/tools/nyx-fetch/Cargo.toml",
+    "nyx-media/tools/nyx-fetch/Cargo.lock",
+    "nyx-media/tools/nyx-fetch/src/main.rs",
+    "nyx-media/LICENSE",
+    "nyx-media/PRIVACY.md",
+    "nyx-media/README.md",
+    "nyx-media/README.es.md",
+    "nyx-media/CHANGELOG.md"
+  ]
+}

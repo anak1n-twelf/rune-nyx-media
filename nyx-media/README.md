@@ -13,13 +13,31 @@ Bin), on the official OpenCode Rune app with JavaScript plugins (contract 1.22).
 
 ## Installation
 
-1. Put this `nyx-media` folder in `%APPDATA%\rune-opencode\plugins\nyx-media\` (copy it, or make a junction
-   to a clone). Rune finds it through `plugin.toml`, whose `entry` is `init.js`.
-2. Open Rune, go to **Settings › Extensions › Plugins**, press **Reload**, and accept the one-time
-   **Enable plugin** prompt.
-3. Paste your provider keys in **Settings › Nyx Media** (below).
-4. Optional, only if your network blocks reAPI's file host: build the ECH downloader once (see
-   [ECH downloader](#ech-downloader-nyx-fetch-030)).
+```sh
+opencode plugin add github:anak1n-twelf/rune-nyx-media#main
+```
+
+With `#main`, OpenCode Desktop checks for updates at startup and every 24 hours, installs a newer version and
+reloads the plugin. Remove it with `opencode plugin remove github:anak1n-twelf/rune-nyx-media#main`.
+
+Before installing, remove any manual copy: the zip folder `%APPDATA%\rune-opencode\plugins\nyx-media` or a manual
+clone. OpenCode rejects a second plugin with the same ID, and the package fails to load.
+
+1. Open Rune, go to **Settings › Extensions › Plugins**, enable Nyx Media and accept the one-time **Enable plugin**
+   prompt (or press **Reload**).
+2. Paste your provider keys in **Settings › Nyx Media** (below).
+3. Optional, only if your network blocks reAPI's file host: install the ECH downloader once (see
+   [ECH downloader](#ech-downloader-nyx-fetch-030)). `opencode plugin add` does not install `nyx-fetch.exe`;
+   without it downloads use `curl.exe`, and a download proxy set in Settings › Nyx Media also covers filtered
+   networks.
+
+### Manual install (zip)
+
+Download `nyx-media-*.zip` from the [latest release](https://github.com/anak1n-twelf/rune-nyx-media/releases/latest)
+and extract the `nyx-media` folder to `%APPDATA%\rune-opencode\plugins\nyx-media\` (copy it, or make a junction
+to a clone). Rune finds it through `plugin.toml`, whose `entry` is `init.js`. In Rune, go to
+**Settings › Extensions › Plugins**, press **Reload**, accept the one-time **Enable plugin** prompt and paste your
+provider keys in **Settings › Nyx Media** (below). The optional ECH downloader works the same as above.
 
 No npm install is needed.
 
@@ -172,7 +190,7 @@ None of them needs an npm install, a real key or a provider. `NYX_BASE_REAPI`, `
 Since 0.3.0 the plugin downloads through **nyx-fetch**, a small client that ships as source in `tools/nyx-fetch` (Rust, rustls with aws-lc). It hides the server name with TLS Encrypted Client Hello, as Firefox does, so a network that filters `file.deepytb.com` by name no longer needs a proxy.
 
 - What it does: it reads the site's ECH config from its HTTPS DNS record through DNS-over-HTTPS (`cloudflare-dns.com`), then connects with TLS 1.3 and ECH. It checks the certificate against the Windows trust store and has no switch to turn that off. It sends a bare GET with no credential, and writes the file as `<name>.part` before renaming it. Sites with no ECH record get plain TLS.
-- How to install (once): run the command below. It needs Rust (rustup, MSVC toolchain with the Visual Studio Build Tools), CMake and NASM, and puts the program in `%LOCALAPPDATA%\Programs\nyx-media\nyx-fetch.exe`. The plugin looks there when your Downloads folder is inside your user profile (`C:\Users\<you>\...`); otherwise put `nyx-fetch.exe` in a folder on PATH.
+- How to install (once): run the command below. It needs Rust (rustup, MSVC toolchain with the Visual Studio Build Tools), CMake and NASM, and puts the program in `%LOCALAPPDATA%\Programs\nyx-media\nyx-fetch.exe`. The plugin looks there when your Downloads folder is inside your user profile (`C:\Users\<you>\...`); otherwise put `nyx-fetch.exe` in a folder on PATH. `opencode plugin add` does not build or install it: either copy the `nyx-fetch.exe` attached to the [latest release](https://github.com/anak1n-twelf/rune-nyx-media/releases/latest) into `%LOCALAPPDATA%\Programs\nyx-media\` or run the command below from the `nyx-media\tools` folder of the package, the zip or a clone. The program stays in `%LOCALAPPDATA%\Programs\nyx-media\`, outside the plugin folder, so updates keep it.
 - Privacy: to read the ECH config, nyx-fetch asks Cloudflare's DNS-over-HTTPS resolver for the file host's name (for reAPI, `file.deepytb.com`). Nothing else is sent to Cloudflare.
 - Files larger than 2 GiB are refused, by nyx-fetch and by curl (`--max-filesize`).
   ```powershell
@@ -182,7 +200,7 @@ Since 0.3.0 the plugin downloads through **nyx-fetch**, a small client that ship
 - Verified on 2026-12-04 on the filtered network: the 1.2 MB test image came down in 1.6 s with ECH accepted, and the same request without ECH was cut.
 
 **If downloads fail again:**
-- Check that `%LOCALAPPDATA%\Programs\nyx-media\nyx-fetch.exe` exists (or `nyx-fetch.exe` on PATH); reinstall it with `powershell -ExecutionPolicy Bypass -File tools\install.ps1`.
+- Check that `%LOCALAPPDATA%\Programs\nyx-media\nyx-fetch.exe` exists (or `nyx-fetch.exe` on PATH); reinstall it with `powershell -ExecutionPolicy Bypass -File tools\install.ps1` from the zip, a clone or the package's `nyx-media\tools` folder.
 - Run it by hand against the failing URL: `nyx-fetch.exe -o C:\full\path\file.png <url>`. On success it prints one line, `<status> <bytes> <content type> <ech>`, whose last field is `accepted` when ECH was used and `off` when the site publishes no ECH record (plain TLS).
 - The order is `nyx-fetch`, then `curl.exe` when nyx-fetch is not installed, then `curl.exe` through the proxy when nyx-fetch's connection was cut and a proxy is set. Any other nyx-fetch error is reported as is. Each saved file reports `via` (`ech`, `curl` or `proxy`) and `ech: true` when ECH was accepted.
 - Never disable certificate verification.
