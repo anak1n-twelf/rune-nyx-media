@@ -953,7 +953,7 @@ function create(ctx, deps) {
       "composer.toolbarSwitchHelp",
       "Shows Nyx: N running in the composer toolbar while at least one job is in progress. Turn it off to hide it; jobs keep running and the panel stays available.",
     );
-    return nativeList(say("interface.title", "Interface"), [
+    const rows = [
       nativeRow(
         { id: "interface", title: pillText, description: pillHelp },
         ui.switch({
@@ -984,7 +984,14 @@ function create(ctx, deps) {
           },
         }),
       ),
-    ]);
+    ];
+    if (state.composerError !== undefined) {
+      rows.push(ui.text(state.composerError, { size: 11, color: "status-danger", wrap: true }));
+    }
+    if (state.composerToolbarError !== undefined) {
+      rows.push(ui.text(state.composerToolbarError, { size: 11, color: "status-danger", wrap: true }));
+    }
+    return nativeList(say("interface.title", "Interface"), rows);
   }
 
   function generationSection() {
@@ -1011,12 +1018,6 @@ function create(ctx, deps) {
         }),
       ),
     ];
-    if (state.composerError !== undefined) {
-      rows.push(ui.text(state.composerError, { size: 11, color: "status-danger", wrap: true }));
-    }
-    if (state.composerToolbarError !== undefined) {
-      rows.push(ui.text(state.composerToolbarError, { size: 11, color: "status-danger", wrap: true }));
-    }
     if (state.generationError !== undefined) {
       rows.push(ui.text(state.generationError, { size: 11, color: "status-danger", wrap: true }));
     }

@@ -117,6 +117,8 @@
   "panel.empty.session.showAll": "Ver todas las sesiones",
   "panel.action.reveal": "Mostrar en la carpeta",
   "panel.action.play": "Reproducir",
+  "panel.action.pause": "Pausar",
+  "panel.play.failed": "No se ha podido reproducir esta pista.",
   "panel.action.copyId": "Copiar el id de la tarea",
   "panel.action.dismiss": "Quitar de la lista",
   "panel.action.clear": "Quitar las terminadas",

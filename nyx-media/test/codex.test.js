@@ -44,6 +44,14 @@ async function test(name, fn) {
     assert.ok(st.note.includes("0.179.0"));
   });
 
+  await test("parseStatusOutput does not treat 'Not logged in' as signed in", () => {
+    const st = codex.parseStatusOutput("codex-cli 0.179.0\nNot logged in\n", "", false);
+    assert.strictEqual(st.ok, false);
+    assert.strictEqual(st.installed, true);
+    assert.strictEqual(st.loggedIn, false);
+    assert.ok(/Not logged in/.test(st.note), st.note);
+  });
+
   await test("parseStatusOutput detects missing CLI", () => {
     const st = codex.parseStatusOutput("CODEX_NOT_FOUND\n", "", false);
     assert.strictEqual(st.ok, false);

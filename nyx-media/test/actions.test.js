@@ -87,10 +87,9 @@ function pressButton(tree, text) {
 
 const realNow = Date.now;
 let clock = 5000000;
-const spawned = [];
 global.task = {
   spawn: (fn) => {
-    spawned.push(Promise.resolve().then(fn));
+    Promise.resolve().then(fn);
   },
   wait: async (seconds) => {
     clock += seconds * 1000;

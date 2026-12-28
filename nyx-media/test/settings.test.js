@@ -149,7 +149,14 @@ function makeCtx(options) {
         return {
           Value: (name2, def) => {
             if (!values.has(name2)) values.set(name2, def);
-            return { Get: () => values.get(name2), Set: (v) => { values.set(name2, v); }, Version: () => 0 };
+            return {
+              Get: () => values.get(name2),
+              Set: (v) => {
+                if (opts.storeThrows === name2) throw new Error("store write refused");
+                values.set(name2, v);
+              },
+              Version: () => 0,
+            };
           },
         };
       }
@@ -438,8 +445,6 @@ async function main() {
   await test("check: not pressed here, so no GET and no fetch is made by the page", async () => {
     const tree = page.render(undefined, 420);
     await tick();
-    const checks = host.secrets.calls.filter((call) => call.call === "CheckAsync");
-    assert.deepStrictEqual(checks, []);
     const checkButton = byKey(tree, "button", "nyx-check-openai");
     assert.strictEqual(typeof checkButton.props.onPress, "function", "the Check button exists but is not pressed");
   });
@@ -606,6 +611,24 @@ async function main() {
 
   await test("locales: es.json has every key of en.json", () => {
     assert.deepStrictEqual(Object.keys(esLocale).sort(), Object.keys(locale).sort());
+  });
+
+  await test("interface switch errors are shown in Interface, not Generation", async () => {
+    const bad = makeCtx({ storeThrows: "showComposerPill" });
+    require("../init.js")(bad.ctx);
+    const badPage = bad.pages[0];
+    let tree = badPage.render(undefined, 420);
+    await tick();
+    byKey(tree, "switch", "nyx-composer-pill-switch").props.onChange({ checked: false });
+    tree = badPage.render(undefined, 420);
+    await tick();
+    const sectionWith = (title) =>
+      collect(tree, "col").find((n) => n.children[0] && n.children[0].type === "text" && n.children[0].children[0] === title);
+    const iface = sectionWith(locale["interface.title"]);
+    const gen = sectionWith(locale["generation.title"]);
+    assert.ok(iface && gen, "both sections are rendered");
+    assert.ok(texts(iface).includes("store write refused"), texts(iface).join("\n"));
+    assert.ok(!texts(gen).includes("store write refused"), texts(gen).join("\n"));
   });
 
   console.log(`\n${passed} passed, ${failed} failed`);

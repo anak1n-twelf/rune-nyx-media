@@ -50,6 +50,7 @@ const settingsPage = require("./lib/settings");
 const watch = require("./lib/watch");
 const scan = require("./lib/scan");
 const panel = require("./lib/panel");
+const playerMod = require("./lib/player");
 const previews = require("./lib/previews");
 const catalog = require("./lib/catalog");
 const presets = require("./lib/presets");
@@ -243,6 +244,7 @@ module.exports = plugin.defineWindow((ctx) => {
   // or, when its own budget runs out first, answers that the files are still being saved. The watcher (background)
   // waits for the first one and then saves what it left, because a tool call only has a few seconds.
   const savesInFlight = new Map();
+  let downloadSeq = 0;
   async function saveArtifacts(urls, prefix, budgetMs, options) {
     const opts = options || {};
     const key = [String(prefix)].concat(urls).join("\n");
@@ -825,6 +827,7 @@ module.exports = plugin.defineWindow((ctx) => {
   if (ctx.Disposing && typeof ctx.Disposing.Connect === "function") {
     ctx.Disposing.Connect(() => {
       disposed = true;
+      player.stop();
       panelView.dispose();
       if (watcher) {
         watcher.dispose();
@@ -1107,7 +1110,16 @@ module.exports = plugin.defineWindow((ctx) => {
 
   function extensionOfMime(mimeType) {
     const mime = String(mimeType || "").toLowerCase();
-    return mime.includes("webm") ? "webm" : mime.includes("quicktime") ? "mov" : "mp4";
+    if (mime.includes("webm")) return "webm";
+    if (mime.includes("quicktime")) return "mov";
+    if (mime.includes("jpeg") || mime.includes("jpg")) return "jpg";
+    if (mime.includes("webp")) return "webp";
+    if (mime.includes("gif")) return "gif";
+    if (mime.includes("png")) return "png";
+    if (mime.includes("mpeg") || mime.includes("mp3")) return "mp3";
+    if (mime.includes("wav")) return "wav";
+    if (mime.includes("ogg")) return "ogg";
+    return "mp4";
   }
 
   // Writes files that exist only in a provider's answer: [{ data, ext }]. `before` is how many files of the same job
@@ -2446,6 +2458,89 @@ module.exports = plugin.defineWindow((ctx) => {
     return "";
   }
 
+  function canPlay(path) {
+    const audio = serviceOrNull("Audio");
+    if (!audio || typeof audio.PlayFileAsync !== "function") {
+      return false;
+    }
+    return (
+      /^https?:\/\//i.test(path) ||
+      workspaceRelative(path) !== "" ||
+      (typeof audio.PlayBytesAsync === "function" && Boolean(processService))
+    );
+  }
+
+  // The host plays links and workspace files by path; a saved file outside the workspace is handed to it as bytes.
+  async function startAudio(path, current) {
+    const audio = serviceOrNull("Audio");
+    const src = /^https?:\/\//i.test(path) ? path : workspaceRelative(path);
+    if (src !== "") {
+      player.sounding();
+      return audio.PlayFileAsync(src);
+    }
+    const res = await processService.RunAsync({
+      program: "powershell.exe",
+      args: ["-NoProfile", "-NonInteractive", "-Command", READ_AUDIO_SCRIPT],
+      env: { NYX_AUDIO: path },
+      encoding: "bytes",
+      timeout: 20,
+    });
+    // Stopped, or another song started, while the file was being read.
+    if (!current()) {
+      return false;
+    }
+    const bytes = res && res.stdoutBytes;
+    if (!bytes || bytes.length === 0 || res.ok !== true) {
+      return false;
+    }
+    const ext = String(path).toLowerCase().split(".").pop();
+    const mime =
+      ext === "wav" ? "audio/wav" : ext === "m4a" ? "audio/mp4" : ext === "ogg" ? "audio/ogg" : ext === "flac" ? "audio/flac" : "audio/mpeg";
+    player.sounding();
+    return audio.PlayBytesAsync(bytes, mime);
+  }
+
+  // A song goes on only while its controls can be reached: closing or hiding the panel, moving to another chat or
+  // removing the job stops it. Behind another tab of the side region it goes on. `seen` waits for the panel to have
+  // been open once, since a narrow window draws it in a drawer the host reports as closed.
+  function keepPlaying(path, seen) {
+    const session = currentSessionId();
+    if (seen.session === undefined) {
+      seen.session = session;
+    } else if (seen.session !== session) {
+      return false;
+    }
+    if (watcher && !watcher.list().some((job) => (job.files || []).includes(path) || (job.artifacts || []).includes(path))) {
+      return false;
+    }
+    let state = "";
+    try {
+      state = layoutService ? layoutService.PanelState(panel.PANEL_ID) : "";
+    } catch (err) {
+      return true;
+    }
+    if (state === "visible" || state === "listed") {
+      seen.open = true;
+      return true;
+    }
+    return !seen.open;
+  }
+
+  const player = playerMod.create({
+    audio: () => serviceOrNull("Audio"),
+    start: startAudio,
+    spawn: (fn) => (taskApi ? taskApi.spawn(fn) : fn()),
+    wait: taskApi ? (seconds) => taskApi.wait(seconds) : undefined,
+    keep: keepPlaying,
+    changed: () => {
+      if (changedSignal && !disposed) changedSignal.Fire();
+    },
+    tick: () => {
+      if (clockSignal && !disposed) clockSignal.Fire();
+    },
+    failed: () => toastErr(say("panel.title", {}, "Nyx Media"), say("panel.play.failed", {}, "This track could not be played.")),
+  });
+
   const panelView = panel.create({
     requestImage: requestImage,
     deleteFiles: deleteFiles,
@@ -2455,48 +2550,15 @@ module.exports = plugin.defineWindow((ctx) => {
     edit: openEdit,
     openStudio: openStudio,
     workspaceRelative: workspaceRelative,
-    // The host plays links and workspace files by path; a saved file outside the workspace is handed to it as bytes.
     playAudio: (path) => {
-      const audio = serviceOrNull("Audio");
-      if (!audio || typeof audio.PlayFileAsync !== "function" || !path) {
+      if (!path || !canPlay(path)) {
         return false;
       }
-      const remote = /^https?:\/\//i.test(path);
-      const src = remote ? path : workspaceRelative(path);
-      const run = (fn) => {
-        const go = () => Promise.resolve(fn()).catch(() => {});
-        if (taskApi) {
-          taskApi.spawn(go);
-        } else {
-          go();
-        }
-      };
-      if (src !== "") {
-        run(() => audio.PlayFileAsync(src));
-        return true;
-      }
-      if (!remote && typeof audio.PlayBytesAsync === "function" && processService) {
-        run(async () => {
-          const res = await processService.RunAsync({
-            program: "powershell.exe",
-            args: ["-NoProfile", "-NonInteractive", "-Command", READ_AUDIO_SCRIPT],
-            env: { NYX_AUDIO: path },
-            encoding: "bytes",
-            timeout: 20,
-          });
-          const bytes = res && res.stdoutBytes;
-          if (!bytes || bytes.length === 0 || res.ok !== true) {
-            return;
-          }
-          const ext = String(path).toLowerCase().split(".").pop();
-          const mime =
-            ext === "wav" ? "audio/wav" : ext === "m4a" ? "audio/mp4" : ext === "ogg" ? "audio/ogg" : ext === "flac" ? "audio/flac" : "audio/mpeg";
-          await audio.PlayBytesAsync(bytes, mime);
-        });
-        return true;
-      }
-      return false;
+      player.toggle(path);
+      return true;
     },
+    audioState: (path) => player.state(path),
+    audioActive: () => player.active(),
     repeat: repeatJob,
     vary: varyJob,
     retry: retryJob,
@@ -3105,8 +3167,16 @@ module.exports = plugin.defineWindow((ctx) => {
       if (urls.length === 0 && inline.length === 0) {
         throw new Error("no artifact URL to save");
       }
+      // When URLs are given directly there may be no name and no jobId: make a safe, unique prefix so two
+      // consecutive downloads never write the same file. A supplied jobId keeps the job's own name.
+      const jobPart = typeof args.jobId === "string"
+        ? args.jobId.trim().replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._]+|[._]+$/g, "").slice(0, 80)
+        : "";
+      const fallbackPrefix = jobPart
+        ? (PROVIDER_LIST.includes(args.provider) ? args.provider + "-" : "nyx-media-") + jobPart
+        : "nyx-media-" + started.toString(36) + "-" + (++downloadSeq);
       const saved = await saveToDisk(
-        prefix || from + "-" + args.jobId,
+        prefix || fallbackPrefix,
         from,
         urls,
         inline,
@@ -3256,6 +3326,7 @@ module.exports = plugin.defineWindow((ctx) => {
       return panelView.render(view, props);
     },
     onFocus: () => ensureTicker(),
+    onClose: () => player.stop(),
   });
 
   // A fenced "nyx-media" block in a reply is drawn as that job's live card, right inside the message.

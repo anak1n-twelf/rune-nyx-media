@@ -1514,16 +1514,6 @@ function create(deps) {
     ]);
   }
 
-  // A draft whose POST is in flight: a small loader and the word for it, still without a skeleton's sweep.
-  function sendingTile(job, kind, w, maxH) {
-    const h = mediaHeight(job.aspect, w, kind === "video" ? 9 / 16 : 1, maxH);
-    return ui.box({ w: w, h: h, radius: 12, fill: "surface-2", center: true, clip: true }, [
-      ui.row({ gap: 8, align: "center" }, [
-        ui.loader({ size: 14 }),
-        ui.text("{1}", { size: 12, color: "text-weak", noWrap: true }, stateWord(job.state)),
-      ]),
-    ]);
-  }
 
   function trackRow(w, opts) {
     const waveW = Math.max(40, w - 36 - 12 - 24 - (opts.trailing ? 34 : 0));
@@ -1535,7 +1525,8 @@ function create(deps) {
           ui.box({ grow: 1, shrink: true, minW: 0, clip: true }, [
             ui.text("{1}", { size: 11, color: "text-weaker", truncate: true }, opts.subtitle || ""),
           ]),
-        ]),
+          opts.time ? ui.text("{1}", { size: 11, color: "text-weak", tabular: true, noWrap: true }, opts.time) : null,
+        ].filter(Boolean)),
       );
     } else {
       lines.push(ui.box({ w: Math.round(waveW * 0.45), h: 8, radius: 4, fill: "surface-3" }));
@@ -1556,7 +1547,7 @@ function create(deps) {
       }),
       [
         opts.onPlay
-          ? ui.icon("outline-arrow-right", { size: 16, color: "icon-on-accent" })
+          ? ui.icon(opts.playing ? "pause" : "play", { size: 16, color: "icon-on-accent" })
           : ui.icon("outline-audio", { size: 18, color: "icon-weak" }),
       ],
     );
@@ -1588,6 +1579,29 @@ function create(deps) {
     ]);
   }
 
+  function audioState(path) {
+    return path && typeof deps.audioState === "function" ? deps.audioState(path) : { status: "idle", time: 0, duration: 0 };
+  }
+
+  function playLabelOf(sound) {
+    return sound.status === "playing" ? T("panel.action.pause", {}, "Pause") : T("panel.action.play", {}, "Play");
+  }
+
+  function clockText(seconds) {
+    const total = Math.max(0, Math.floor(seconds));
+    return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+  }
+
+  // The song of this job that is sounding or paused, for the job's version: its state and its place, in half seconds.
+  function audioKey(job) {
+    const path = typeof deps.audioActive === "function" ? deps.audioActive() : "";
+    if (!path || !((job.files || []).includes(path) || (job.artifacts || []).includes(path))) {
+      return "";
+    }
+    const sound = audioState(path);
+    return [path, sound.status, Math.floor(sound.time * 2), sound.duration].join(",");
+  }
+
   function musicDone(job, w) {
     const local = (job.files || []).filter((f) => AUDIO_EXT.test(baseName(f)));
     const tracks = local.length > 0 ? local : (job.artifacts || []).filter((f) => AUDIO_EXT.test(baseName(f)));
@@ -1599,14 +1613,20 @@ function create(deps) {
       tracks.map((path, i) => {
         const isLocal = local.length > 0;
         const title = T("panel.track", { n: i + 1 }, `Track ${i + 1}`);
+        const sound = audioState(path);
+        const started = sound.status !== "idle" && sound.duration > 0;
         return trackRow(w, {
           seed: baseName(path),
           title: title,
           subtitle: baseName(path),
           animated: false,
-          waveFill: "accent",
+          // The played part stays lit while the song sounds or waits.
+          waveFill: started ? "surface-4" : "accent",
+          percent: started ? (sound.time / sound.duration) * 100 : undefined,
+          time: started ? `${clockText(sound.time)} / ${clockText(sound.duration)}` : "",
           tileFill: "accent",
-          playLabel: T("panel.action.play", {}, "Play"),
+          playing: sound.status === "playing",
+          playLabel: playLabelOf(sound),
           onPlay: () => {
             if (typeof deps.playAudio === "function" && deps.playAudio(path) === true) {
               return;
@@ -2593,10 +2613,16 @@ function create(deps) {
     return files.find((path) => typeof path === "string" && pattern.test(baseName(path))) || "";
   }
 
+  // The song a job's tile answers for: the one sounding or paused if it is this job's, its first one otherwise.
+  function songOf(job) {
+    const active = typeof deps.audioActive === "function" ? deps.audioActive() : "";
+    return active && (job.files || []).includes(active) ? active : firstFile(job, AUDIO_EXT);
+  }
+
   // What a press on a tile or an image does: a local file opens in the player, a link in the browser.
   function playAction(job) {
     const kind = kindOf(job);
-    const local = kind === "music" ? firstFile(job, AUDIO_EXT) : kind === "video" ? firstFile(job, VIDEO_EXT) : "";
+    const local = kind === "music" ? songOf(job) : kind === "video" ? firstFile(job, VIDEO_EXT) : "";
     if (local) {
       return () => {
         if (kind === "music" && typeof deps.playAudio === "function" && deps.playAudio(local) === true) {
@@ -2615,7 +2641,7 @@ function create(deps) {
   }
 
   // A kind's icon on a tile, for music and video: with onPlay it is the play button of the grid and the list.
-  function kindTile(kind, size, onPlay, help) {
+  function kindTile(kind, size, onPlay, help, sound) {
     return ui.box(
       clean({
         w: size,
@@ -2624,12 +2650,17 @@ function create(deps) {
         fill: "surface-3",
         center: true,
         role: onPlay ? "button" : undefined,
-        label: onPlay ? T("panel.action.play", {}, "Play") : undefined,
+        label: onPlay ? playLabelOf(sound || { status: "idle" }) : undefined,
         help: onPlay ? help : undefined,
         hover: onPlay ? "surface-hover" : undefined,
         onPress: onPlay,
       }),
-      [ui.icon(KIND_ICON[kind], { size: Math.max(14, Math.round(size * 0.4)), color: "icon-weak" })],
+      [
+        ui.icon(sound && sound.status !== "idle" ? (sound.status === "playing" ? "pause" : "play") : KIND_ICON[kind], {
+          size: Math.max(14, Math.round(size * 0.4)),
+          color: "icon-weak",
+        }),
+      ],
     );
   }
 
@@ -2733,7 +2764,7 @@ function create(deps) {
         [kindTile(kind, size)],
       );
     } else {
-      thumb = kindTile(kind, size);
+      thumb = kindTile(kind, size, undefined, undefined, kind === "music" ? audioState(songOf(job)) : undefined);
     }
     const overlays = [];
     if (
@@ -2791,7 +2822,7 @@ function create(deps) {
         hoverGroup: true,
         hover: play && job.state === "completed" ? "surface-hover" : undefined,
         role: play && job.state === "completed" ? "button" : undefined,
-        label: play && job.state === "completed" ? T("panel.action.play", {}, "Play") : undefined,
+        label: play && job.state === "completed" ? playLabelOf(kind === "music" ? audioState(songOf(job)) : { status: "idle" }) : undefined,
         help: job.model || label,
         onPress: play && job.state === "completed" ? play : undefined,
       }),
@@ -2832,7 +2863,7 @@ function create(deps) {
       }
     }
     // A song or a video plays from its tile, as it does from its card.
-    return kindTile(kind, 48, playAction(job) || undefined, job.prompt || job.model);
+    return kindTile(kind, 48, playAction(job) || undefined, job.prompt || job.model, kind === "music" ? audioState(songOf(job)) : undefined);
   }
 
   function listRow(job) {
@@ -3305,6 +3336,7 @@ function create(deps) {
       job.state === "approval" ? approvalCostLine(job) + balanceNoticeOf(job) : "",
       imageKey(job, imageLimit, peekImages),
       videoKey(job),
+      audioKey(job),
       pendingDelete.has(jobKey(job)) ? "delete" : "",
       isFavoriteJob(job) ? "fav" : "",
       isSelectedJob(job) ? "sel" : "",
@@ -3386,7 +3418,8 @@ function create(deps) {
       sessionId,
       list.map((job) => (job.state === "approval" ? approvalCostLine(job) + balanceNoticeOf(job) : "")).join(""),
     ].join("|");
-    const version = [base, running && deps.clock ? deps.clock.Version() : 0, media].join("|");
+    const sounding = shown.map(audioKey).join("");
+    const version = [base, (running || sounding !== "") && deps.clock ? deps.clock.Version() : 0, media, sounding].join("|");
     if (view && typeof view.Memo === "function") {
       // The clock is in the root version, but what does not move with it keeps its own (`part`) and is not rebuilt.
       // part(key, make) caches on base; part(key, extraVersion, make) adds the piece's own version (row cards).

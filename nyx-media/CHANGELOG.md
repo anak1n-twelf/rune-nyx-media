@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.15.0 - 2026-12-28
+
+### Added
+
+- **Play and pause for songs:** the button of a track pauses and goes on from the same point, and the track shows its
+  time and the played part of its waveform. One song sounds at a time.
+
+### Fixed
+
+- **A song could not be silenced:** closing or hiding the panel, moving to another chat or removing the job now stops
+  it. It goes on behind another tab of the side region.
+- **Downloads:** files without a name no longer overwrite each other, and an inline file gets the extension of its type.
+- **Windows and network paths** are compared correctly.
+- A failed interface switch shows its error in the Interface section.
+- A Codex session that answers "Not logged in" is no longer treated as signed in.
+
 ## 0.14.0 - 2026-12-22
 
 ### Security

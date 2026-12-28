@@ -103,14 +103,17 @@ function message(error) {
 // no trailing slash, and lowercased on Windows paths (drive letters and UNC), so the same file is recognised
 // whatever the case or separator style. POSIX paths keep their case.
 function pathKey(value) {
-  let text = String(value || "").trim().replace(/\\/g, "/").replace(/\/+/g, "/");
+  let text = String(value || "").trim().replace(/\\/g, "/");
+  const unc = text.startsWith("//");
+  const prefix = unc ? "//" : text.startsWith("/") ? "/" : "";
+  text = text.replace(/^\/+/, "").replace(/\/+/g, "/");
   if (text.length > 1) {
     text = text.replace(/\/+$/, "");
   }
-  if (/^[A-Za-z]:\//.test(text) || text.startsWith("//")) {
-    return text.toLowerCase();
+  if (unc || /^[A-Za-z]:(?:\/|$)/.test(text)) {
+    return prefix + text.toLowerCase();
   }
-  return text;
+  return prefix + text;
 }
 
 function baseNameOf(path) {

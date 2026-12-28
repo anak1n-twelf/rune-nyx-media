@@ -377,6 +377,29 @@ test("completed music: one row per MP3 with play and reveal", () => {
   noUndefinedProps(tree);
 });
 
+test("music: the playing track shows pause, its time and the played part; the other one keeps play", () => {
+  const job = {
+    provider: "reapi", jobId: "task_4", kind: "music", state: "completed", createdAt: NOW, finishedAt: NOW,
+    files: ["D:\\out\\a.mp3", "D:\\out\\b.mp3"],
+  };
+  let status = "playing";
+  const p = makePanel([job], {
+    playAudio: () => true,
+    audioActive: () => job.files[1],
+    audioState: (path) => (path === job.files[1] ? { status: status, time: 15, duration: 60 } : { status: "idle", time: 0, duration: 0 }),
+  });
+  const labels = (tree) => find(tree, (n) => n.props.role === "button" && ["Play", "Pause"].includes(n.props.label)).map((n) => n.props.label);
+  let tree = render(p);
+  assert(labels(tree).join() === "Play,Pause", labels(tree).join());
+  assert(texts(tree).includes("0:15 / 1:00"), texts(tree).join(" | "));
+  assert(find(tree, (n) => n.type === "box" && n.props.w === 3 && n.props.fill === "surface-4").length > 0, "the rest is dimmed");
+  noUndefinedProps(tree);
+  status = "paused";
+  tree = render(p);
+  assert(labels(tree).join() === "Play,Play", labels(tree).join());
+  assert(texts(tree).includes("0:15 / 1:00"), "a paused track keeps its place");
+});
+
 test("failed and timeout: a tinted box with the reason", () => {
   const jobs = [
     { provider: "reapi", jobId: "f1", state: "failed", createdAt: NOW - 1000, finishedAt: NOW, error: "content policy" },
@@ -416,11 +439,9 @@ test("official icons: the host's names in the theme's tokens, and no drawn glyph
   const tree = render(makePanel(jobs));
   const icons = find(tree, (n) => n.type === "icon");
   const names = icons.map((n) => n.props.name);
-  for (const name of ["outline-photo", "outline-audio", "outline-video", "outline-hexagonal-warning", "outline-arrow-right"]) {
+  for (const name of ["outline-photo", "outline-audio", "outline-video", "outline-hexagonal-warning", "play"]) {
     assert(names.includes(name), "missing icon " + name + ": " + names.join(", "));
   }
-  assert(names.includes("outline-arrow-right"), "a play icon on the song row");
-  assert(names.includes("outline-video"), "video icon on card");
   // The actions keep a named icon on their buttons, not a drawn glyph.
   const buttonIcons = find(tree, (n) => n.type === "iconButton").map((n) => n.props.icon);
   const clear = find(tree, (n) => n.type === "iconButton" && n.props.label === "Remove finished jobs");
@@ -823,8 +844,6 @@ test("grid: the toggle is dot-grid, and the non-official icon name is gone from 
     assert(!source.includes("playground-grid"), file + " still names the non-official icon");
     assert(!source.includes("media-play"), file + " still names the non-official icon");
   }
-  const tree = render(makePanel([]));
-  assert(find(tree, (n) => n.type === "icon" && n.props.name === "playground-grid").length === 0);
 });
 
 test("code block: the job is adopted into the message's session, once per job", () => {

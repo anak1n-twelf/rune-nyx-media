@@ -99,7 +99,6 @@ function harness(options) {
     assert.strictEqual(h.watcher.runningCount(), 1);
     assert.strictEqual(h.watcher.watchingCount(), 0, "nothing is polled");
     const startedAt = pending.createdAt;
-    await h.state.clock;
     const done = h.watcher.finishRunning("google", pending.jobId, {
       provider: "google", jobId: "gen-1", kind: "image", model: "gemini-2.5-flash-image", prompt: "a fox", files: ["D:\\out\\a.png"], folder: "D:\\out",
     });
@@ -921,6 +920,14 @@ function harness(options) {
     } finally {
       global.task = saved;
     }
+  });
+
+  await test("pathKey: UNC keeps its double slash and Windows paths are case-insensitive", () => {
+    assert.strictEqual(watch.pathKey("\\\\SRV\\Share\\A.png"), "//srv/share/a.png");
+    assert.strictEqual(watch.pathKey("\\\\SRV\\Share\\A.png"), watch.pathKey("//srv/share/a.png"));
+    assert.strictEqual(watch.pathKey("C://Out//A.png"), watch.pathKey("c:/out/a.png"));
+    assert.strictEqual(watch.pathKey("C:"), watch.pathKey("c:"));
+    assert.strictEqual(watch.pathKey("/srv/share/A.png"), "/srv/share/A.png", "POSIX keeps its case");
   });
 
   Date.now = realNow;

@@ -1232,19 +1232,17 @@ function googleOmniVideoBody(model, prompt, options) {
   let input = prompt;
   if (options.image_urls !== undefined) {
     const imgs = googleImageList("image_urls", options.image_urls, where, 6);
-    if (imgs.length > 0) {
-      input = imgs
-        .map((item) => {
-          if (item && typeof item === "object") {
-            return { type: "image", mime_type: item.mime_type, data: item.data };
-          }
-          if (isLocalImagePath(item)) {
-            return { type: "image", local_path: item };
-          }
-          return { type: "image", uri: item };
-        })
-        .concat([{ type: "text", text: prompt }]);
-    }
+    input = imgs
+      .map((item) => {
+        if (item && typeof item === "object") {
+          return { type: "image", mime_type: item.mime_type, data: item.data };
+        }
+        if (isLocalImagePath(item)) {
+          return { type: "image", local_path: item };
+        }
+        return { type: "image", uri: item };
+      })
+      .concat([{ type: "text", text: prompt }]);
   }
   const body = {
     model: model,

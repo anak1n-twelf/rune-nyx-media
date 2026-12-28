@@ -277,10 +277,6 @@ function findGenerateButton(tree) {
     const code = JSON.stringify({ provider: "reapi", jobId: out.draftId });
     let tree = h.codeBlocks[0].render(null, { code: code });
     let button = findGenerateButton(tree);
-    if (!button && h.panels.length > 0) {
-      tree = h.panels[0].render(null, { width: 380 });
-      button = findGenerateButton(tree);
-    }
     assert.ok(button, "the approval card shows a Generate button");
     button.props.onPress({});
 
@@ -394,19 +390,8 @@ function findGenerateButton(tree) {
   });
 
   await test("google gemini-omni-1.2-flash: local PNG path in image_urls is read as base64 inline input on approve", async () => {
-    const h = host({ pollAnswer: () => new Promise(() => {}) });
-    h.secrets.set("nyx.google.apiKey", SECRET);
     const localPng = "D:\\Opencode\\MediaGenerated\\kf01.png";
     const fakeB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
-    h.http.FetchAsync = async (req) => {
-      h.http.calls.push(req);
-      if (req.method === "POST") {
-        return { ok: true, status: 200, text: JSON.stringify({ id: "inter_omni_1", status: "in_progress" }) };
-      }
-      return new Promise(() => {});
-    };
-    const origGetService = h;
-    void origGetService;
     // Also verify buildRequest accepts the local path cleanly and produces inline payload once resolved.
     const providersMod = require("../lib/providers");
     const preview = providersMod.buildRequest({
@@ -558,6 +543,26 @@ function findGenerateButton(tree) {
     assert.ok(writes[0].env.NYX_FILE.endsWith(".mp4"), writes[0].env.NYX_FILE);
     assert.strictEqual(writes[0].stdin, videoB64);
     assert.ok(!writes[0].args.join(" ").includes("NYX_FILE=" + writes[0].env.NYX_FILE));
+  });
+
+  await test("extensionOfMime: inline files use their mime type, not always .mp4", async () => {
+    for (const [mime, ext] of [["image/png", ".png"], ["image/jpeg", ".jpg"], ["image/webp", ".webp"], ["video/webm", ".webm"], ["audio/mpeg", ".mp3"]]) {
+      const h = host({ approval: "on", pollAnswer: () => new Promise(() => {}) });
+      h.secrets.set("nyx.google.apiKey", SECRET);
+      h.http.FetchAsync = async () => ({
+        ok: true,
+        status: 200,
+        text: JSON.stringify({
+          id: "inter_mime",
+          status: "completed",
+          outputs: [{ mime_type: mime, data: "AAAA" }],
+        }),
+      });
+      await h.tools.nyx_media_job_status.call({ provider: "google", jobId: "inter_mime", kind: "video" });
+      const writes = h.runs.filter((r) => r && r.env && r.env.NYX_FILE);
+      assert.strictEqual(writes.length, 1, mime);
+      assert.ok(writes[0].env.NYX_FILE.endsWith(ext), mime + " -> " + writes[0].env.NYX_FILE);
+    }
   });
 
   Date.now = realNow;

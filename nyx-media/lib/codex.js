@@ -71,19 +71,17 @@ function parseStatusOutput(stdout, stderr, ok) {
       note: "Codex CLI not found in PATH. Install with: npm install -g @openai/codex",
     };
   }
-  const loggedIn = /logged in/i.test(combined);
-  if (loggedIn) {
-    const line =
-      combined
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .find((s) => /logged in/i.test(s)) || "Logged in using ChatGPT";
+  const loggedInLine = combined
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .find((s) => /logged in/i.test(s) && !/\bnot\s+logged\s+in\b/i.test(s));
+  if (loggedInLine) {
     return {
       ok: true,
       installed: true,
       loggedIn: true,
       version: version,
-      note: (version ? "codex " + version + " · " : "") + line,
+      note: (version ? "codex " + version + " · " : "") + loggedInLine,
     };
   }
   return {

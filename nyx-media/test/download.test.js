@@ -382,6 +382,24 @@ function argAfter(args, flag) {
     await assert.rejects(() => h.tools.nyx_media_download.call({}), /give urls, or provider and jobId/);
   });
 
+  await test("nyx_media_download: unnamed URLs get distinct safe prefixes, and a jobId keeps the job's name", async () => {
+    const h = host(() => ({ ok: true, status: 200, text: completed }), okAnswer);
+    const a = await h.tools.nyx_media_download.call({ urls: [CDN] });
+    const b = await h.tools.nyx_media_download.call({ urls: ["https://file.deepytb.com/media/tasks/task_b/0.png"] });
+    assert.strictEqual(a.saved, 1);
+    assert.strictEqual(b.saved, 1);
+    for (const out of [a, b]) {
+      assert.ok(!out.files[0].path.includes("-undefined"), out.files[0].path);
+      assert.ok(/\\nyx-media-[A-Za-z0-9]+-[0-9]+\.png$/.test(out.files[0].path), out.files[0].path);
+    }
+    assert.notStrictEqual(a.files[0].path, b.files[0].path, "two unnamed downloads never overwrite each other");
+    const targets = h.proc.runs.filter((r) => /curl|nyx-fetch/.test(r.program)).map((r) => r.args.join(" "));
+    assert.strictEqual(targets.filter((t) => t.includes(a.files[0].path)).length, 1);
+    assert.strictEqual(targets.filter((t) => t.includes(b.files[0].path)).length, 1);
+    const c = await h.tools.nyx_media_download.call({ urls: [CDN], provider: "reapi", jobId: "task_abc" });
+    assert.ok(c.files[0].path.endsWith("\\reapi-task_abc.png"), c.files[0].path);
+  });
+
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exitCode = failed === 0 ? 0 : 1;
 })();

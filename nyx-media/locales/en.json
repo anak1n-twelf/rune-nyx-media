@@ -117,6 +117,8 @@
   "panel.empty.session.showAll": "Show all sessions",
   "panel.action.reveal": "Show in folder",
   "panel.action.play": "Play",
+  "panel.action.pause": "Pause",
+  "panel.play.failed": "This track could not be played.",
   "panel.action.copyId": "Copy job id",
   "panel.action.dismiss": "Remove from the list",
   "panel.action.clear": "Remove finished jobs",
