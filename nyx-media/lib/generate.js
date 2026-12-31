@@ -16,7 +16,9 @@
 // used), the exact job id field of each provider (reAPI task_id, CometAPI id), and the CometAPI poll URL per
 // model family. The mock covers the code paths, not the providers.
 
+const beat = require("./beat-models");
 const http = require("./http");
+const opencode = require("./opencode");
 const providers = require("./providers");
 
 const JOB_ID_MAX = 200;
@@ -25,7 +27,7 @@ const JOB_ID_PATTERN = /^(?!\.+$)[A-Za-z0-9._-]{1,200}$/;
 
 // The field a create answer is expected to carry, most likely first. Both are accepted for both providers
 // because the reference does not settle which one each answers with.
-const ID_FIELDS = { reapi: ["task_id", "id"], cometapi: ["id", "task_id"] };
+const ID_FIELDS = { reapi: ["task_id", "id"], cometapi: ["id", "task_id"], beatapi: ["id"] };
 
 // Kling on CometAPI ends with "succeed" and Flux with "Ready" (apidoc.cometapi.com, read 2026-12-22). Flux's
 // refusals are phrases, matched whole after lowercasing.
@@ -122,27 +124,14 @@ function rawStatusOf(body) {
 }
 
 function applyAuth(provider, headers, key) {
-  if (provider === "google") {
-    delete headers.Authorization;
-    headers["x-goog-api-key"] = key;
-  } else {
-    headers.Authorization = "Bearer " + key;
+  headers.Authorization = "Bearer " + key;
+  if (provider === "beatapi") {
+    headers["User-Agent"] = beat.USER_AGENT;
   }
 }
 
 // The create answer's id, checked against the job id grammar so a bad answer cannot become a poll URL.
 function readJobId(provider, body) {
-  if (provider === "google") {
-    const top = objectOf(body);
-    if (top && typeof top.id === "string" && JOB_ID_PATTERN.test(top.id.trim())) {
-      return top.id.trim();
-    }
-    const opName = top && typeof top.name === "string" ? top.name.trim() : "";
-    const match = opName.match(/(?:^|\/)(?:operations|interactions)\/([A-Za-z0-9._-]{1,200})$/);
-    if (match && JOB_ID_PATTERN.test(match[1])) {
-      return match[1];
-    }
-  }
   const fields = ID_FIELDS[provider] || ["id", "task_id"];
   for (const root of rootsOf(body)) {
     for (const field of fields) {
@@ -246,6 +235,73 @@ function creditsOf(body) {
   return null;
 }
 
+// A BeatAPI task: { data: { status, output: { media: [{ type, url }], url }, usage, error } }.
+// media keeps the order a follow-up counts in.
+function beatTask(body) {
+  const top = objectOf(body);
+  const taskOf = (top && objectOf(top.data)) || top || {};
+  const output = objectOf(taskOf.output) || {};
+  const urls = [];
+  pushUrls(urls, output.media);
+  if (urls.length === 0) {
+    pushUrls(urls, [output.url]);
+  }
+  const usage = objectOf(taskOf.usage) || {};
+  const error = objectOf(taskOf.error) || {};
+  const text = [error.message, taskOf.error_message].find((one) => typeof one === "string" && one.trim() !== "");
+  const code = [error.code, taskOf.error_code].find((one) => typeof one === "string" && one !== "");
+  return {
+    artifacts: urls,
+    // US dollars: BeatAPI's credit is one dollar.
+    spent: typeof usage.credits_settled === "number" && Number.isFinite(usage.credits_settled) ? usage.credits_settled : null,
+    refunded: typeof usage.credits_refunded === "number" && usage.credits_refunded > 0 && !(usage.credits_charged > 0),
+    reason: text ? text.trim().slice(0, 300) + (code ? ` (${code})` : "") : code || "",
+  };
+}
+
+const MJ_TEXT_MAX = 4000;
+
+// Midjourney text and grid fields from a completed answer: output.prompt as wirePrompt, output.description
+// as description (each up to 4000 characters) and output.grid_image_url as gridUrl (https only).
+// Each field is returned only when it is present. gridUrl is never an artifact.
+function mjFieldsOf(body) {
+  const fields = {};
+  const top = objectOf(body);
+  if (!top) {
+    return fields;
+  }
+  const outputs = [];
+  const add = (value) => {
+    const out = objectOf(value);
+    if (out && !outputs.includes(out)) {
+      outputs.push(out);
+    }
+  };
+  add(top.output);
+  for (const name of ["data", "task", "result"]) {
+    const wrapper = objectOf(top[name]);
+    if (wrapper) {
+      add(wrapper.output);
+    }
+  }
+  for (const output of outputs) {
+    if (fields.wirePrompt === undefined && typeof output.prompt === "string" && output.prompt.trim() !== "") {
+      fields.wirePrompt = output.prompt.slice(0, MJ_TEXT_MAX);
+    }
+    if (fields.description === undefined && typeof output.description === "string" && output.description.trim() !== "") {
+      fields.description = output.description.slice(0, MJ_TEXT_MAX);
+    }
+    if (
+      fields.gridUrl === undefined &&
+      typeof output.grid_image_url === "string" &&
+      /^https:\/\/[^\s]+$/i.test(output.grid_image_url)
+    ) {
+      fields.gridUrl = output.grid_image_url;
+    }
+  }
+  return fields;
+}
+
 // What a provider says about its own refusal, never the headers and never the key: `error.message` and
 // `error.code` when the answer is JSON, the first 200 characters of the text when it is not. A JSON answer that
 // carries neither is reported as the status alone, so no whole body is ever returned.
@@ -333,6 +389,18 @@ async function createJob(input, key, options) {
         " Nothing was sent.",
     );
   }
+  // The OpenCode provider needs no key: the host Server service carries the user's OpenCode sign-ins. Its video
+  // start is one POST through the Server service, never retried.
+  if (args.provider === "opencode") {
+    const openOpts = options && typeof options === "object" ? options : {};
+    if (!openOpts.server) {
+      throw new Error("the opencode provider needs the host Server service; nothing was sent");
+    }
+    if (args.kind !== "video") {
+      throw new Error("opencode images answer in the POST with no job to check; nothing was sent");
+    }
+    return opencode.startVideo(openOpts.server, args, openOpts);
+  }
   if (typeof key !== "string" || key.trim() === "") {
     throw new Error("a stored, non-empty key is required; nothing was sent");
   }
@@ -410,14 +478,27 @@ async function createJob(input, key, options) {
   };
 }
 
-// Synchronous generation for models that answer directly in the POST (OpenAI gpt-image, CometAPI gpt-image-*
-// and CometAPI gemini-nano-banana-3). Same spend guard: confirmSpend === true, one POST, never retried.
+// Synchronous generation for models that answer directly in the POST (CometAPI gpt-image-* and
+// CometAPI gemini-nano-banana-3). Same spend guard: confirmSpend === true, one POST, never retried.
 async function runSyncJob(input, key, options) {
   const args = input && typeof input === "object" ? input : {};
   if (args.confirmSpend !== true) {
     throw new Error("confirmSpend must be the boolean true; nothing was sent.");
   }
-  if (typeof key !== "string" || key.trim() === "") {
+  // OpenCode needs no key and answers images in the POST through the Server service; one POST, never retried.
+  if (args.provider === "opencode") {
+    const openOpts = options && typeof options === "object" ? options : {};
+    if (!openOpts.server) {
+      throw new Error("the opencode provider needs the host Server service; nothing was sent");
+    }
+    if (args.kind !== "image") {
+      throw new Error("opencode video jobs are created with createJob, not runSyncJob; nothing was sent");
+    }
+    return opencode.runImage(openOpts.server, args, openOpts);
+  }
+  // A server on this computer may need no key.
+  const keyless = args.provider === "custom" && !key;
+  if (!keyless && (typeof key !== "string" || key.trim() === "")) {
     throw new Error("a stored, non-empty key is required; nothing was sent");
   }
   const request = providers.buildRequest({
@@ -432,7 +513,8 @@ async function runSyncJob(input, key, options) {
   for (const name of Object.keys(request.headers)) {
     headers[name] = request.headers[name];
   }
-  applyAuth(request.provider, headers, key);
+  if (keyless) delete headers.Authorization;
+  else applyAuth(request.provider, headers, key);
   const body = request.body;
   if (!(typeof body === "string" || (body && typeof body === "object"))) {
     throw new Error("the request builder returned no usable body; nothing was sent");
@@ -468,7 +550,6 @@ async function runSyncJob(input, key, options) {
   }
   const artifacts = artifactUrls(result.json);
   const b64Images = [];
-  let detectedExt = "";
   const top = objectOf(result.json);
   const list = top && Array.isArray(top.data) ? top.data : [];
   for (const item of list) {
@@ -476,41 +557,15 @@ async function runSyncJob(input, key, options) {
       b64Images.push(item.b64_json);
     }
   }
-  // Google Gemini generateContent returns inlineData { mimeType, data } inside candidates[].content.parts[].
-  const candidates = top && Array.isArray(top.candidates) ? top.candidates : [];
-  for (const cand of candidates) {
-    const parts = cand && cand.content && Array.isArray(cand.content.parts) ? cand.content.parts : [];
-    for (const part of parts) {
-      const inline = part && (part.inlineData || part.inline_data);
-      if (inline && typeof inline.data === "string" && inline.data.length > 0) {
-        b64Images.push(inline.data);
-        const mime = String(inline.mimeType || inline.mime_type || "").toLowerCase();
-        if (!detectedExt) {
-          if (mime.includes("jpeg") || mime.includes("jpg")) detectedExt = "jpg";
-          else if (mime.includes("webp")) detectedExt = "webp";
-          else if (mime.includes("png")) detectedExt = "png";
-        }
-      }
-    }
-  }
+  // The first letters of the picture say its format, whatever was asked for.
+  const seen = b64Images.length > 0 ? /^(\/9j\/|UklGR|R0lGOD|iVBORw)/.exec(b64Images[0]) : null;
   const ext =
-    detectedExt ||
-    (args.options && typeof args.options.output_format === "string" && /^(png|jpe?g|webp)$/i.test(args.options.output_format)
+    seen ? { "/9j/": "jpg", UklGR: "webp", R0lGOD: "gif", iVBORw: "png" }[seen[1]]
+    : args.options && typeof args.options.output_format === "string" && /^(png|jpe?g|webp)$/i.test(args.options.output_format)
       ? args.options.output_format.toLowerCase().replace("jpeg", "jpg")
-      : "png");
+      : "png";
   if (artifacts.length === 0 && b64Images.length === 0) {
-    let reason = "";
-    if (candidates.length > 0) {
-      const c0 = candidates[0] || {};
-      const fin = typeof c0.finishReason === "string" ? c0.finishReason : "";
-      const parts0 = c0.content && Array.isArray(c0.content.parts) ? c0.content.parts : [];
-      const textPart = parts0.find((p) => p && typeof p.text === "string" && p.text.trim() !== "");
-      if (fin && fin !== "STOP") reason = "finishReason=" + fin;
-      if (textPart) reason = (reason ? reason + ": " : "") + scrub(textPart.text.trim(), key).slice(0, 180);
-    }
-    throw new Error(
-      `the ${request.provider} response contained no image or artifact URL` + (reason ? ` (${reason})` : ""),
-    );
+    throw unknownOutcome(`the ${request.provider} response contained no image or artifact URL; ${MAY_BE_CHARGED}`);
   }
   const jobId = readJobId(request.provider, result.json) || "sync-" + Date.now().toString(36) + "-" + Math.floor(Math.random() * 1679616).toString(36);
   return {
@@ -536,6 +591,14 @@ async function jobStatus(input, key, options) {
     );
   }
   const provider = args.provider;
+  const opts = options && typeof options === "object" ? options : {};
+  // OpenCode video jobs need no key: their status comes from the host Server service, one GET each time.
+  if (provider === "opencode") {
+    if (!opts.server) {
+      throw new Error("the opencode provider needs the host Server service; nothing was sent");
+    }
+    return opencode.videoStatus(opts.server, args.jobId, opts);
+  }
   if (typeof key !== "string" || key.trim() === "") {
     throw new Error("a stored, non-empty key is required; nothing was sent");
   }
@@ -560,7 +623,7 @@ async function jobStatus(input, key, options) {
         "model is required to check a cometapi job: its poll URL is per model family; pass the create call's model",
       );
     }
-    if (kind !== "image" && kind !== "video" && kind !== "music") {
+    if (!providers.KINDS.includes(kind)) {
       kind = kindOf(model);
     }
   }
@@ -573,7 +636,6 @@ async function jobStatus(input, key, options) {
   }
   const url = poll.url.split("{id}").join(encodeURIComponent(jobId));
 
-  const opts = options && typeof options === "object" ? options : {};
   const pollHeaders = { Accept: "application/json" };
   applyAuth(provider, pollHeaders, key);
   const result = await http.request(
@@ -583,8 +645,6 @@ async function jobStatus(input, key, options) {
       headers: pollHeaders,
       secret: key,
       timeoutMs: opts.timeoutMs,
-      maxJsonBytes: provider === "google" ? 64 * 1024 * 1024 : undefined,
-      largeBody: provider === "google",
     },
     opts.http,
   );
@@ -596,92 +656,18 @@ async function jobStatus(input, key, options) {
     throw new Error(`the ${provider} job lookup failed with HTTP ${result.status}`);
   }
 
-  if (provider === "google") {
-    const top = objectOf(result.json);
-    const urls = [];
-    const inline = [];
-    if (!top) {
-      throw new Error("the google job lookup answered with a body that could not be read");
-    }
-    let status = "processing";
-    if (top && typeof top.status === "string") {
-      // Interactions API (gemini-omni-1.2-flash)
-      const st = top.status.trim().toLowerCase();
-      if (st === "completed" || st === "active" || st === "succeeded") status = "completed";
-      else if (st === "failed" || st === "cancelled" || st === "canceled" || st === "error") status = "failed";
-      else status = "processing";
-      const outputs = (Array.isArray(top.outputs) ? top.outputs : []).slice();
-      // The REST answer carries the video in steps[].content[], and a GET gives it as base64 in `data` even when
-      // the job was created with URI delivery (ai.google.dev/gemini-api/docs/omni, read 2026-12-22). Only the
-      // model's own output counts: a user_input step holds the reference images.
-      for (const step of Array.isArray(top.steps) ? top.steps : []) {
-        if (objectOf(step) && step.type === "model_output" && Array.isArray(step.content)) {
-          for (const part of step.content) {
-            if (objectOf(part) && part.type === "video") outputs.push(part);
-          }
-        }
-      }
-      if (objectOf(top.output_video)) outputs.push(top.output_video);
-      for (const item of outputs) {
-        if (objectOf(item) && typeof item.data === "string" && item.data !== "") {
-          if (!inline.some((have) => have.data === item.data)) {
-            inline.push({ data: item.data, mimeType: typeof item.mime_type === "string" ? item.mime_type : "video/mp4" });
-          }
-          continue;
-        }
-        const uri =
-          item && typeof item.uri === "string"
-            ? item.uri
-            : item && item.video && typeof item.video.uri === "string"
-              ? item.video.uri
-              : item && typeof item.url === "string"
-                ? item.url
-                : "";
-        if (/^https?:\/\//i.test(uri) && !urls.includes(uri)) urls.push(uri);
-      }
-    } else {
-      // Legacy predictLongRunning operations API
-      const done = top && top.done === true;
-      const failed = top && top.error != null;
-      status = failed ? "failed" : done ? "completed" : "processing";
-      const samples =
-        top &&
-        top.response &&
-        top.response.generateVideoResponse &&
-        Array.isArray(top.response.generateVideoResponse.generatedSamples)
-          ? top.response.generateVideoResponse.generatedSamples
-          : [];
-      for (const s of samples) {
-        const uri = s && s.video && typeof s.video.uri === "string" ? s.video.uri : "";
-        if (/^https?:\/\//i.test(uri) && !urls.includes(uri)) urls.push(uri);
-      }
-    }
-    const out = {
-      provider: provider,
-      jobId: jobId,
-      status: status,
-      note:
-        status !== "completed"
-          ? NOTE_BY_STATUS[status]
-          : inline.length > 0
-            ? `completed: ${inline.length} file(s) came inside the answer`
-            : noteForCompleted(urls.length),
-    };
-    if (status === "completed") {
-      out.artifacts = urls;
-      if (inline.length > 0) out.inline = inline;
-    }
-    return out;
-  }
-
   const raw = rawStatusOf(result.json);
   const status = raw ? mapStatus(raw) : "other";
+  const beatJob = provider === "beatapi" ? beatTask(result.json) : null;
   const out = {
     provider: provider,
     jobId: jobId,
     status: status,
-    note: status === "completed" ? noteForCompleted(artifactUrls(result.json).length) : NOTE_BY_STATUS[status],
+    note: status === "completed" ? noteForCompleted((beatJob ? beatJob.artifacts : artifactUrls(result.json)).length) : NOTE_BY_STATUS[status],
   };
+  if (beatJob && status === "failed" && beatJob.reason) {
+    out.note = scrub(beatJob.reason, key) + (beatJob.refunded ? "; it was refunded" : "");
+  }
   if (raw) {
     out.providerStatus = raw;
   }
@@ -692,10 +678,20 @@ async function jobStatus(input, key, options) {
     }
   }
   if (status === "completed") {
-    out.artifacts = artifactUrls(result.json);
-    const credits = creditsOf(result.json);
+    out.artifacts = beatJob ? beatJob.artifacts : artifactUrls(result.json);
+    const credits = beatJob ? beatJob.spent : creditsOf(result.json);
     if (credits !== null) {
       out.credits = credits;
+    }
+    const extra = mjFieldsOf(result.json);
+    if (extra.wirePrompt !== undefined) {
+      out.wirePrompt = extra.wirePrompt;
+    }
+    if (extra.description !== undefined) {
+      out.description = extra.description;
+    }
+    if (extra.gridUrl !== undefined) {
+      out.gridUrl = extra.gridUrl;
     }
   }
   return out;
@@ -707,6 +703,8 @@ module.exports = {
   jobStatus,
   mapStatus,
   readJobId,
+  unknownOutcome,
+  MAY_BE_CHARGED,
   JOB_ID_PATTERN,
   JOB_ID_MAX,
 };

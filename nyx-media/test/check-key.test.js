@@ -42,7 +42,6 @@ server.listen(0, "127.0.0.1", async () => {
   // Tests only. Set before require, because lib/providers.js resolves the bases at load.
   process.env.NYX_BASE_REAPI = `${base}/reapi`;
   process.env.NYX_BASE_COMETAPI = `${base}/cometapi`;
-  process.env.NYX_BASE_OPENAI = `${base}/openai`;
 
   const providers = require("../lib/providers");
   const http = require("../lib/http");
@@ -66,7 +65,7 @@ server.listen(0, "127.0.0.1", async () => {
 
   await test("bases: the NYX_BASE_* overrides are in use, and the mock answered", async () => {
     assert.strictEqual(providers.BASE_URLS.reapi, base + "/reapi");
-    assert.strictEqual(check.checkUrl("openai"), base + "/openai/models");
+    assert.strictEqual(check.checkUrl("cometapi"), base + "/cometapi/api/usage/token/");
   });
 
   await test("200: a valid key is accepted", async () => {
@@ -86,7 +85,7 @@ server.listen(0, "127.0.0.1", async () => {
   });
 
   await test("401: a wrong key is refused, with its status", async () => {
-    const r = await check.checkKey("openai", "WRONG-KEY-0");
+    const r = await check.checkKey("cometapi", "WRONG-KEY-0");
     assert.strictEqual(r.status, 401);
     assert.strictEqual(r.ok, false);
     assert.strictEqual(r.configured, true);
@@ -112,7 +111,7 @@ server.listen(0, "127.0.0.1", async () => {
     assert.ok(!JSON.stringify(raw).includes(KEY));
     // No header field at all, so the Authorization header cannot travel back out.
     assert.deepStrictEqual(Object.keys(raw).sort(), ["error", "json", "ok", "status", "text"]);
-    for (const provider of ["reapi", "cometapi", "openai"]) {
+    for (const provider of ["reapi", "cometapi"]) {
       const r = await check.checkKey(provider, KEY);
       assert.ok(!JSON.stringify(r).includes(KEY));
     }
@@ -178,7 +177,7 @@ server.listen(0, "127.0.0.1", async () => {
 
   await test("host Http: a 401 answers ok:false with 401, and still no key in the result", async () => {
     const stub = stubHost({ ok: false, status: 401, text: '{"error":"invalid token"}' });
-    const r = await check.checkKey("openai", KEY, { http: stub.service });
+    const r = await check.checkKey("cometapi", KEY, { http: stub.service });
     assert.strictEqual(r.ok, false);
     assert.strictEqual(r.status, 401);
     assert.ok(/refused/.test(r.note) && /401/.test(r.note), r.note);

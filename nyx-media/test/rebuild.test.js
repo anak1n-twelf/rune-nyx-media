@@ -9,6 +9,8 @@ const Module = require("node:module");
 
 const scan = require("../lib/scan");
 const watch = require("../lib/watch");
+// The limit the tests work with: the real one takes thousands of jobs.
+const CAP = 60;
 const panel = require("../lib/panel");
 
 function watchHarness(initial) {
@@ -37,7 +39,7 @@ function watchHarness(initial) {
     finish: async () => ({}),
     notify: () => {},
   };
-  const watcher = watch.create(deps);
+  const watcher = watch.create(Object.assign({ historyMax: CAP }, deps));
   return {
     watcher: watcher,
     polls: polls,
@@ -124,7 +126,7 @@ function panelHarness(jobs, extra) {
     {
       ui: recorder(),
       images: {
-        LoadLocal: (path) => "img:" + path,
+        FromEncoded: (path) => "img:" + path,
         State: () => ({ status: "loaded", width: 100, height: 100 }),
         FromSvg: () => "svg",
       },
@@ -294,15 +296,15 @@ test("importFiles: missing modified time falls back to now, and a string entry i
 
 test("importFiles: more than HISTORY_MAX files imports only the newest ones", () => {
   const h = watchHarness([]);
-  const total = watch.HISTORY_MAX + 5;
+  const total = CAP + 5;
   const entries = Array.from({ length: total }, (_, i) => ({
     path: "D:\\Media\\f" + String(i).padStart(3, "0") + ".png",
     mtime: 1000 + i,
   }));
   const added = h.watcher.importFiles(entries);
-  assert.strictEqual(added, watch.HISTORY_MAX);
+  assert.strictEqual(added, CAP);
   const stored = h.stored();
-  assert.strictEqual(stored.length, watch.HISTORY_MAX);
+  assert.strictEqual(stored.length, CAP);
   const ids = stored.map((job) => job.jobId);
   assert.ok(ids.includes("file:f054.png"), "the newest file is imported");
   assert.ok(ids.includes("file:f005.png"), "the oldest within the newest HISTORY_MAX is imported");
@@ -529,7 +531,7 @@ test("startup auto-import: once per empty state, never over a non-empty list, wi
       first.toasts.some((toast) => toast[0] === "success" && /2 file\(s\) added/.test(toast[2] || "")),
       JSON.stringify(first.toasts),
     );
-    assert.strictEqual(first.runs.filter((run) => run.program === "powershell.exe").length, 1);
+    assert.strictEqual(first.runs.filter((run) => run.program === "powershell.exe").length, 2, "one folder listing and one record read");
     // Importing filled the list, so the guard flag was cleared for the next empty state.
     assert.strictEqual(values.get("autoImport"), "");
 

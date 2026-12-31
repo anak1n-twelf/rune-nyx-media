@@ -1,6 +1,7 @@
 "use strict";
 
 const scan = require("./scan");
+const library = require("./library");
 
 // Background watch of generation jobs.
 //
@@ -36,7 +37,7 @@ const scan = require("./scan");
 //   now()                -> milliseconds                              wall clock
 
 // How long a job may stay unfinished before the watcher gives up, by kind (seconds). Video and music are slow.
-const BUDGET_S = { image: 900, video: 2700, music: 1800 };
+const BUDGET_S = { image: 900, video: 2700, music: 1800, speech: 300 };
 const DEFAULT_BUDGET_S = 900;
 
 // Polls often at first, then less: most images finish in under a minute, a song takes a few.
@@ -57,7 +58,9 @@ const PERMANENT_ERROR = /\bHTTP (400|401|403|404|410)\b/;
 const ERROR_WAIT_S = 15;
 // The store keeps this many finished jobs, the newest last. A job still being watched, waiting for approval
 // or sending its POST is never dropped.
-const HISTORY_MAX = 50;
+const HISTORY_MAX = 3000;
+// The list is one text, and a plugin has 64 MB for everything: past this many characters the oldest finished jobs go.
+const HISTORY_CHARS = 4000000;
 // The panel shows the prompt; the store keeps only this many characters of it.
 const PROMPT_MAX = 240;
 
@@ -72,6 +75,9 @@ const RETRY_DEPTH_MAX = 4;
 const RETRY_ITEMS_MAX = 64;
 const RETRY_STRING_MAX = 8000;
 const RETRY_URL_MAX = 8192;
+// A completed job's snapshot is limited to 24 KB of JSON (UTF-8 bytes); when it is larger the snapshot is
+// dropped, never cut.
+const RETRY_COMPLETED_MAX = 24 * 1024;
 const DOES_NOT_FIT = { reason: "the request does not fit in a retry snapshot" };
 // States from which retry() may create a new draft. "watching", "sending" and "approval" are never
 // retryable (nothing more may be sent from them), a "completed" job already has its result, and a
@@ -97,6 +103,25 @@ function message(error) {
     return error.message;
   }
   return String(error);
+}
+
+// UTF-8 byte length without Buffer or TextEncoder (the plugin VM has neither).
+function utf8Length(text) {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
 }
 
 // Normalises an absolute path for comparing job.files entries: separators unified, repeated slashes folded,
@@ -197,7 +222,7 @@ function sanitizeRequest(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return null;
   }
-  const kind = raw.kind === "image" || raw.kind === "video" || raw.kind === "music" ? raw.kind : "";
+  const kind = library.KINDS.includes(raw.kind) ? raw.kind : "";
   const model = typeof raw.model === "string" ? raw.model.trim() : "";
   const prompt = typeof raw.prompt === "string" ? raw.prompt.trim() : "";
   if (!kind || !model || !prompt || prompt.length > RETRY_PROMPT_MAX) {
@@ -279,6 +304,9 @@ function hasVerifiedProviderCancel(provider) {
 }
 
 function create(deps) {
+  const historyMax = deps.historyMax || HISTORY_MAX;
+  // Finished jobs whose request was already measured.
+  const measured = new Set();
   const disposedFlag = { value: false };
   const running = new Set();
   const rechecking = new Set();
@@ -367,7 +395,8 @@ function create(deps) {
 
   // Keeps every unfinished job and the newest finished ones, so a long batch never drops a job still in flight.
   function trim(list) {
-    let extra = list.length - HISTORY_MAX;
+    let extra = list.length - historyMax;
+    if (typeof deps.store.size === "function" && deps.store.size() > HISTORY_CHARS) extra = Math.max(extra, Math.ceil(list.length / 20));
     if (extra <= 0) {
       return list;
     }
@@ -382,6 +411,21 @@ function create(deps) {
   }
 
   function persist(list) {
+    // A completed job keeps its snapshot only when it fits in 24 KB of JSON: drop it whole, never cut it.
+    for (const job of list) {
+      if (job && job.state === "completed" && job.retryRequest && !measured.has(keyOf(job.provider, job.jobId))) {
+        measured.add(keyOf(job.provider, job.jobId));
+        let size = 0;
+        try {
+          size = utf8Length(JSON.stringify(job.retryRequest));
+        } catch (err) {
+          size = RETRY_COMPLETED_MAX + 1;
+        }
+        if (size > RETRY_COMPLETED_MAX) {
+          delete job.retryRequest;
+        }
+      }
+    }
     deps.store.set(trim(list));
     for (const listener of listeners) {
       try {
@@ -425,7 +469,7 @@ function create(deps) {
   // Whether the stored entry is still the one this loop is watching. Asked after every await, so a local
   // stopWatching() that landed while a poll (or a save) was in flight is never overwritten by its outcome.
   function stillWatching(provider, jobId) {
-    const job = find(load(), provider, jobId);
+    const job = find(peek(), provider, jobId);
     return !!job && job.state === "watching";
   }
 
@@ -591,6 +635,10 @@ function create(deps) {
     if (typeof outcome.credits === "number") {
       fields.credits = outcome.credits;
     }
+    // What Midjourney says it drew from (a random style is a code there), its grid, and the words of a description.
+    for (const key of ["wirePrompt", "gridUrl", "description"]) {
+      if (typeof outcome[key] === "string" && outcome[key] !== "") fields[key] = outcome[key].slice(0, 4000);
+    }
     if (saved.folder) {
       fields.folder = saved.folder;
     }
@@ -753,7 +801,7 @@ function create(deps) {
     if (job && job.state === "watching") {
       // Watching it again with a kind or model fills in what the first call left out, so the budget fits.
       const fill = {};
-      if (!job.kind && (args.kind === "image" || args.kind === "video" || args.kind === "music")) {
+      if (!job.kind && library.KINDS.includes(args.kind)) {
         fill.kind = args.kind;
       }
       if (!job.model && typeof args.model === "string" && args.model !== "") {
@@ -775,12 +823,18 @@ function create(deps) {
       }
       return job;
     }
+    // What is finished, waits for the user or may be charged already stays as it is.
+    if (job && ["completed", "approval", "sending", "unknown"].includes(job.state)) {
+      return job;
+    }
     const carried = snapshotOf(job);
+    const askedBefore = job && job.askedAt;
+    const chatBefore = job && job.chatAt;
     job = {
       provider: args.provider,
       jobId: jobId,
       model: typeof args.model === "string" ? args.model : "",
-      kind: args.kind === "image" || args.kind === "video" || args.kind === "music" ? args.kind : "",
+      kind: library.KINDS.includes(args.kind) ? args.kind : "",
       state: "watching",
       createdAt: deps.now(),
     };
@@ -788,6 +842,20 @@ function create(deps) {
     // this field existed has none, and then only shows under All.
     if (typeof args.sessionId === "string" && args.sessionId !== "") {
       job.sessionId = args.sessionId;
+    }
+    // When an agent asked for it: its card is then drawn under that reply, and the agent is told how it ended.
+    if (args.askedAt > 0) {
+      job.askedAt = args.askedAt;
+    }
+    // When the user made it in the composer: drawn under the last reply too, and no agent is told.
+    if (args.chatAt > 0) {
+      job.chatAt = args.chatAt;
+    }
+    if (askedBefore > 0) {
+      job.askedAt = askedBefore;
+    }
+    if (chatBefore > 0) {
+      job.chatAt = chatBefore;
     }
     // What the panel's card shows: the prompt (a short copy) and the media's height over width, when known.
     if (typeof args.prompt === "string" && args.prompt.trim() !== "") {
@@ -837,8 +905,8 @@ function create(deps) {
     if (typeof args.prompt !== "string" || args.prompt.trim() === "") {
       throw new Error("prompt must be a non-empty string");
     }
-    if (args.kind !== "image" && args.kind !== "video" && args.kind !== "music") {
-      throw new Error(`kind must be "image", "video" or "music"; got ${JSON.stringify(args.kind)}`);
+    if (!library.KINDS.includes(args.kind)) {
+      throw new Error(`kind must be one of ${library.KINDS.join(", ")}; got ${JSON.stringify(args.kind)}`);
     }
     const options = args.options && typeof args.options === "object" && !Array.isArray(args.options) ? { ...args.options } : {};
     const draftId = makeDraftId();
@@ -865,6 +933,14 @@ function create(deps) {
     }
     if (typeof args.sessionId === "string" && args.sessionId !== "") {
       job.sessionId = args.sessionId;
+    }
+    // When an agent asked for it: its card is then drawn under that reply, and the agent is told how it ended.
+    if (args.askedAt > 0) {
+      job.askedAt = args.askedAt;
+    }
+    // When the user made it in the composer: drawn under the last reply too, and no agent is told.
+    if (args.chatAt > 0) {
+      job.chatAt = args.chatAt;
     }
     // A draft created by retry(): which finished entry it is a new attempt for, when known.
     if (typeof args.retryOf === "string" && args.retryOf.trim() !== "") {
@@ -1031,7 +1107,7 @@ function create(deps) {
     const job = {
       provider: provider,
       jobId: jobId,
-      kind: args.kind === "image" || args.kind === "video" || args.kind === "music" ? args.kind : "image",
+      kind: library.KINDS.includes(args.kind) ? args.kind : "image",
       model: typeof args.model === "string" ? args.model : "",
       prompt: typeof args.prompt === "string" ? args.prompt.slice(0, PROMPT_MAX) : "",
       state: "completed",
@@ -1048,6 +1124,14 @@ function create(deps) {
     }
     if (typeof args.sessionId === "string" && args.sessionId.trim() !== "") {
       job.sessionId = args.sessionId.trim();
+    }
+    // When an agent asked for it: its card is then drawn under that reply, and the agent is told how it ended.
+    if (args.askedAt > 0) {
+      job.askedAt = args.askedAt;
+    }
+    // When the user made it in the composer: drawn under the last reply too, and no agent is told.
+    if (args.chatAt > 0) {
+      job.chatAt = args.chatAt;
     }
     const aspect = aspectOf(args.options);
     if (aspect !== undefined) {
@@ -1157,6 +1241,8 @@ function create(deps) {
       prompt: chosen.prompt,
       options: chosen.options,
       sessionId: job.sessionId,
+      askedAt: job.askedAt,
+      chatAt: job.chatAt,
       retryOf: typeof job.jobId === "string" ? job.jobId : "",
       preset: typeof override.preset === "string" ? override.preset : undefined,
     });
@@ -1323,7 +1409,7 @@ function create(deps) {
     if (typeof args.provider !== "string" || args.provider.trim() === "" || typeof args.prompt !== "string" || args.prompt.trim() === "") {
       return null;
     }
-    if (args.kind !== "image" && args.kind !== "video" && args.kind !== "music") {
+    if (!library.KINDS.includes(args.kind)) {
       return null;
     }
     const options = args.options && typeof args.options === "object" && !Array.isArray(args.options) ? { ...args.options } : {};
@@ -1347,6 +1433,14 @@ function create(deps) {
     if (typeof args.sessionId === "string" && args.sessionId !== "") {
       job.sessionId = args.sessionId;
     }
+    // When an agent asked for it: its card is then drawn under that reply, and the agent is told how it ended.
+    if (args.askedAt > 0) {
+      job.askedAt = args.askedAt;
+    }
+    // When the user made it in the composer: drawn under the last reply too, and no agent is told.
+    if (args.chatAt > 0) {
+      job.chatAt = args.chatAt;
+    }
     claim(sendClaim(job.provider, pendingId));
     const list = load();
     list.push(job);
@@ -1359,11 +1453,12 @@ function create(deps) {
     const list = load();
     const index = list.findIndex((job) => job.provider === provider && job.jobId === pendingId);
     const startedAt = index >= 0 ? list[index].createdAt : undefined;
+    const askedAt = index >= 0 ? list[index].askedAt : undefined;
     if (index >= 0) {
       list.splice(index, 1);
       persist(list);
     }
-    const done = recordCompleted(args);
+    const done = recordCompleted(askedAt > 0 ? Object.assign({}, args, { askedAt: askedAt }) : args);
     if (done && typeof startedAt === "number") {
       const fresh = load();
       const stored = fresh.find((job) => job.provider === done.provider && job.jobId === done.jobId);
@@ -1443,13 +1538,46 @@ function create(deps) {
     return restored.length;
   }
 
-  // Adds completed "local" jobs for media files on disk that no existing job already references. Paths are
-  // compared normalised and case-insensitively on Windows; a file already in any job.files is skipped. Each
-  // imported job has provider "local", jobId "file:" + the lowercased file name, no sessionId, the file's
-  // modified time as createdAt/finishedAt when available (else now), and imported: true. Imported jobs count
-  // towards HISTORY_MAX like any other finished job; when the folder holds more than HISTORY_MAX new files,
-  // only the newest ones are imported. Returns how many jobs were added.
-  function importFiles(entries) {
+  function entryPath(entry) {
+    if (typeof entry === "string") {
+      return entry;
+    }
+    if (entry && typeof entry === "object") {
+      return typeof entry.path === "string" ? entry.path : typeof entry.fullPath === "string" ? entry.fullPath : "";
+    }
+    return "";
+  }
+
+  function entryRawTime(entry) {
+    if (!entry || typeof entry !== "object") {
+      return undefined;
+    }
+    for (const field of ["mtime", "modifiedAt", "modifiedTime", "modified", "mtimeMs", "lastWriteTime"]) {
+      if (entry[field] !== undefined) {
+        return entry[field];
+      }
+    }
+    return undefined;
+  }
+
+  function folderOfPath(path) {
+    const text = String(path || "");
+    const sep = Math.max(text.lastIndexOf("\\"), text.lastIndexOf("/"));
+    if (sep < 0) {
+      return "";
+    }
+    if (sep === 0) {
+      return text[0];
+    }
+    return text.slice(0, sep);
+  }
+
+  // Adds completed jobs from the folder. Records come first: each record whose files exist on disk is
+  // restored as one whole job with its prompt, model, options and all its files. Then the remaining media
+  // files no job references are imported as local jobs, as before. Existing jobs are never removed: when
+  // there is no room under HISTORY_MAX, only the newest candidates that fit are added and the rest are
+  // reported as skipped. Returns { added, skipped }.
+  function importDetailed(entries, records) {
     const input = Array.isArray(entries) ? entries : [];
     const list = load();
     const knownPaths = new Set();
@@ -1470,31 +1598,75 @@ function create(deps) {
         }
       }
     }
-    const candidates = [];
+    let folder = "";
+    const existingNames = [];
     for (const entry of input) {
-      let path = "";
-      let rawTime = undefined;
-      if (typeof entry === "string") {
-        path = entry;
-      } else if (entry && typeof entry === "object") {
-        path = typeof entry.path === "string" ? entry.path : typeof entry.fullPath === "string" ? entry.fullPath : "";
-        if (entry.mtime !== undefined) {
-          rawTime = entry.mtime;
-        } else if (entry.modifiedAt !== undefined) {
-          rawTime = entry.modifiedAt;
-        } else if (entry.modifiedTime !== undefined) {
-          rawTime = entry.modifiedTime;
-        } else if (entry.modified !== undefined) {
-          rawTime = entry.modified;
-        } else if (entry.mtimeMs !== undefined) {
-          rawTime = entry.mtimeMs;
-        } else if (entry.lastWriteTime !== undefined) {
-          rawTime = entry.lastWriteTime;
-        }
-      }
+      const path = entryPath(entry);
       if (typeof path !== "string" || path.trim() === "") {
         continue;
       }
+      if (folder === "") {
+        folder = folderOfPath(path);
+      }
+      const name = baseNameOf(path);
+      if (name !== "" && !existingNames.includes(name)) {
+        existingNames.push(name);
+      }
+    }
+    const room = Math.max(0, historyMax - list.length);
+    let added = 0;
+    let skipped = 0;
+    const recordInput = Array.isArray(records) ? records : [];
+    if (folder !== "" && recordInput.length > 0 && library && typeof library.fromRecord === "function") {
+      const recordCandidates = [];
+      const seenRecordIds = new Set();
+      for (const record of recordInput) {
+        let job = null;
+        try {
+          job = library.fromRecord(record, folder, existingNames);
+        } catch (err) {
+          job = null;
+        }
+        if (!job) {
+          continue;
+        }
+        const key = job.provider + ":" + job.jobId;
+        if (knownIds.has(key) || seenRecordIds.has(key)) {
+          continue;
+        }
+        seenRecordIds.add(key);
+        const time = typeof job.finishedAt === "number" ? job.finishedAt : typeof job.createdAt === "number" ? job.createdAt : 0;
+        recordCandidates.push({ time: time, key: key, job: job });
+      }
+      recordCandidates.sort((a, b) => {
+        if (b.time !== a.time) {
+          return b.time - a.time;
+        }
+        return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+      });
+      // A file that belongs to a record is never also imported as a file-name-only local job.
+      for (const item of recordCandidates) {
+        for (const file of item.job.files) {
+          knownPaths.add(pathKey(file));
+        }
+      }
+      for (const item of recordCandidates) {
+        if (added >= room) {
+          skipped += 1;
+          continue;
+        }
+        list.push(item.job);
+        knownIds.add(item.key);
+        added += 1;
+      }
+    }
+    const candidates = [];
+    for (const entry of input) {
+      const path = entryPath(entry);
+      if (typeof path !== "string" || path.trim() === "") {
+        continue;
+      }
+      const rawTime = entryRawTime(entry);
       const kind = mediaKindOf(path);
       if (!kind) {
         continue;
@@ -1536,25 +1708,33 @@ function create(deps) {
         },
       });
     }
-    if (candidates.length === 0) {
-      return 0;
-    }
-    const byNewest = (a, b) => {
-      if (b.time !== a.time) {
-        return b.time - a.time;
+    if (candidates.length > 0) {
+      const byNewest = (a, b) => {
+        if (b.time !== a.time) {
+          return b.time - a.time;
+        }
+        return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+      };
+      candidates.sort(byNewest);
+      const capacity = Math.max(0, room - added);
+      const chosen = candidates.slice(0, capacity);
+      skipped += candidates.length - chosen.length;
+      // The store keeps oldest first, so the trim drops the oldest finished jobs first.
+      chosen.sort((a, b) => -byNewest(a, b));
+      for (const item of chosen) {
+        list.push(item.job);
+        added += 1;
       }
-      return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
-    };
-    candidates.sort(byNewest);
-    // More files than the store keeps: only the newest HISTORY_MAX are imported.
-    const chosen = candidates.slice(0, HISTORY_MAX);
-    // The store keeps oldest first, so the trim drops the oldest finished jobs first.
-    chosen.sort((a, b) => -byNewest(a, b));
-    for (const item of chosen) {
-      list.push(item.job);
     }
-    persist(list);
-    return chosen.length;
+    if (added > 0) {
+      persist(list);
+    }
+    return { added: added, skipped: skipped };
+  }
+
+  // Adds completed jobs from media files on disk, as before. Returns how many jobs were added.
+  function importFiles(entries, records) {
+    return importDetailed(entries, records).added;
   }
 
   function dispose() {
@@ -1562,7 +1742,7 @@ function create(deps) {
     release([...owned]);
   }
 
-  return { track, draft, approve, recordCompleted, cancel, cancelDraft: cancel, stopWatching, retry, recheck, saveAgain, noteSaved, send, canRetry, canRecheck, canSaveAgain, toggleFavorite, isFavorite, findCard, resume, list, watchingCount, runningCount, beginRunning, finishRunning, failRunning, onChange, remove, clearFinished, undoClear, importFiles, adoptSession, dispose, _watchLoop: watchLoop };
+  return { track, draft, approve, recordCompleted, cancel, cancelDraft: cancel, stopWatching, retry, recheck, saveAgain, noteSaved, send, canRetry, canRecheck, canSaveAgain, toggleFavorite, isFavorite, findCard, resume, list, watchingCount, runningCount, beginRunning, finishRunning, failRunning, onChange, remove, clearFinished, undoClear, importFiles, importDetailed, adoptSession, dispose, _watchLoop: watchLoop };
 }
 
 // The media's height over width from a create call's options: size "1024x1536", aspect_ratio "16:9" or
@@ -1585,4 +1765,4 @@ function aspectOf(options) {
   return undefined;
 }
 
-module.exports = { create, intervalFor, aspectOf, sanitizeRequest, snapshotOf, canRetry, canRecheck, canSaveAgain, isSaving, SAVE_RETRY_S, hasVerifiedProviderCancel, pathKey, BUDGET_S, MAX_ERRORS, HISTORY_MAX, PROMPT_MAX, RETRY_PROMPT_MAX, RETRY_URL_MAX, RETRY_STATES, RECHECK_STATES };
+module.exports = { create, intervalFor, aspectOf, sanitizeRequest, snapshotOf, canRetry, canRecheck, canSaveAgain, isSaving, SAVE_RETRY_S, hasVerifiedProviderCancel, pathKey, BUDGET_S, MAX_ERRORS, HISTORY_MAX, PROMPT_MAX, RETRY_PROMPT_MAX, RETRY_URL_MAX, RETRY_COMPLETED_MAX, RETRY_STATES, RECHECK_STATES };

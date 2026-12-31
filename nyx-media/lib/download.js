@@ -18,21 +18,18 @@
 //   2. curl.exe, when nyx-fetch is not installed, or when nyx-fetch was cut and a download proxy is set. The proxy
 //      (an http forward proxy the user sets in Settings) is used ONLY for the hosts in PROXY_HOSTS.
 // No Authorization, cookie or other credential is sent with a download: each client gets the URL and nothing else.
-// One exception: Google's own API host serves the videos it made only with the API key it was asked with
-// (ai.google.dev/gemini-api/docs/veo, read 2026-12-22). The key goes to that exact host, never to where it redirects.
 //
-// Secrets (the proxy, which may hold a password, and that key) reach curl on stdin as a config file: a command line is
+// Secrets (the proxy, which may hold a password) reach curl on stdin as a config file: a command line is
 // readable by every other program of the same user.
 //
 // Every download is bounded by a time budget, because the host cuts a tool call at 30 to 45 s.
 
 const PROXY_HOSTS = ["file.deepytb.com"];
-const GOOGLE_FILE_HOST = "generativelanguage.googleapis.com";
 
 const EXTENSIONS = [
   ".png", ".jpg", ".jpeg", ".webp", ".gif",
   ".mp4", ".mov", ".webm",
-  ".mp3", ".wav", ".m4a", ".flac", ".ogg",
+  ".mp3", ".wav", ".m4a", ".flac", ".ogg", ".opus",
 ];
 
 // System32 first, so a debug or third-party curl earlier on PATH is not picked by accident.
@@ -72,15 +69,78 @@ function extensionOf(path) {
   return EXTENSIONS.includes(ext) ? ext : ".bin";
 }
 
+// The extension of a downloaded file's content type, when it is one of the known media extensions; else "".
+const MIME_EXTENSIONS = {
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/jpg": ".jpg",
+  "image/webp": ".webp",
+  "image/gif": ".gif",
+  "video/mp4": ".mp4",
+  "video/webm": ".webm",
+  "video/quicktime": ".mov",
+  "audio/mpeg": ".mp3",
+  "audio/mp3": ".mp3",
+  "audio/wav": ".wav",
+  "audio/x-wav": ".wav",
+  "audio/wave": ".wav",
+  "audio/mp4": ".m4a",
+  "audio/m4a": ".m4a",
+  "audio/x-m4a": ".m4a",
+  "audio/flac": ".flac",
+  "audio/ogg": ".ogg",
+  "audio/webm": ".webm",
+};
+
+function extensionOfContentType(contentType) {
+  const base = String(contentType || "").split(";")[0].trim().toLowerCase();
+  if (base === "") {
+    return "";
+  }
+  if (Object.prototype.hasOwnProperty.call(MIME_EXTENSIONS, base)) {
+    return MIME_EXTENSIONS[base];
+  }
+  if (base.startsWith("audio/")) {
+    const sub = base.slice(6);
+    if (sub.includes("mpeg") || sub.includes("mp3")) return ".mp3";
+    if (sub.includes("wav")) return ".wav";
+    if (sub.includes("ogg")) return ".ogg";
+    if (sub.includes("flac")) return ".flac";
+    if (sub.includes("mp4") || sub.includes("m4a")) return ".m4a";
+  }
+  return "";
+}
+
+// Renames a saved file after its content type revealed the real extension. The paths travel in environment
+// variables; the script is constant.
+const RENAME_SCRIPT =
+  "$ErrorActionPreference = 'Stop'; " +
+  "if (Test-Path -LiteralPath $env:NYX_FROM) { Move-Item -LiteralPath $env:NYX_FROM -Destination $env:NYX_TO -Force }";
+
+async function renameFile(processService, from, to) {
+  const output = await processService.RunAsync({
+    program: "powershell.exe",
+    args: ["-NoProfile", "-NonInteractive", "-Command", RENAME_SCRIPT],
+    env: { NYX_FROM: from, NYX_TO: to },
+    timeout: 30,
+  });
+  return Boolean(output && (output.ok === true || output.code === 0));
+}
+
 function safePart(text, fallback) {
   const clean = String(text || "").replace(NAME_PATTERN, "_").replace(/^[._]+|[._]+$/g, "");
-  return clean === "" ? fallback : clean.slice(0, 80);
+  if (clean === "") return fallback;
+  if (clean.length <= 80) return clean;
+  // Two long names with the same start must not become the same file.
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < clean.length; i += 1) hash = Math.imul(hash ^ clean.charCodeAt(i), 0x01000193) >>> 0;
+  return clean.slice(0, 71) + "-" + hash.toString(16).padStart(8, "0");
 }
 
 // An absolute Windows or POSIX folder, with no ".." segment. Returned without a trailing separator.
 function checkFolder(folder) {
   if (typeof folder !== "string" || folder.trim() === "") {
-    throw new Error("the download folder is empty; set one in Settings › Nyx Media");
+    throw new Error("the download folder is empty; set one in Settings › Nyx Studio");
   }
   const value = folder.trim();
   const absolute = /^[A-Za-z]:[\\/]/.test(value) || value.startsWith("/") || value.startsWith("\\\\");
@@ -126,7 +186,7 @@ function explain(output, host, viaProxy) {
     return "the download ran out of time; call nyx_media_download again to retry this file";
   }
   if (viaProxy && (output.code === 5 || output.code === 7 || /proxy/i.test(text))) {
-    return "the download proxy did not answer; check the proxy in Settings › Nyx Media";
+    return "the download proxy did not answer; check the proxy in Settings › Nyx Studio";
   }
   if (
     output.code === 35 ||
@@ -137,7 +197,7 @@ function explain(output, host, viaProxy) {
         `this network cuts the TLS connection to ${host} (it filters that server name), and nyx-fetch, the` +
         " plugin's Encrypted Client Hello downloader, is not installed. Run tools\\install.ps1 from the nyx-media" +
         " tools folder (zip, clone or installed package), or copy nyx-fetch.exe from the release into" +
-        " %LOCALAPPDATA%\\Programs\\nyx-media\\, or set a download proxy in Settings › Nyx Media"
+        " %LOCALAPPDATA%\\Programs\\nyx-media\\, or set a download proxy in Settings › Nyx Studio"
       );
     }
     return `the TLS connection to ${host} failed (curl exit ${output.code})`;
@@ -184,7 +244,7 @@ function echMessage(output, host) {
     return (
       `this network cut the TLS connection to ${host} even with Encrypted Client Hello` +
       (said ? ` (${said})` : "") +
-      ". Set a download proxy in Settings › Nyx Media"
+      ". Set a download proxy in Settings › Nyx Studio"
     );
   }
   if (output.code === 60) {
@@ -231,9 +291,6 @@ async function downloadOne(processService, job) {
   const now = typeof job.now === "function" ? job.now : () => Date.now();
   const started = now();
   let echFile = null;
-  if (needsGoogleKey(parsed, job)) {
-    return downloadGoogle(processService, job, parsed);
-  }
   if (Array.isArray(job.echPrograms) && job.echPrograms.length > 0) {
     echFile = await downloadEch(processService, job, parsed);
     // Use curl only when nyx-fetch is missing, or when it was cut and the proxy can take this host.
@@ -262,59 +319,6 @@ const MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024;
 // One `name = "value"` line of a curl config file.
 function configLine(name, value) {
   return name + ' = "' + String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"\n';
-}
-
-function needsGoogleKey(parsed, job) {
-  return (
-    typeof job.googleKey === "string" &&
-    /^[!-~]+$/.test(job.googleKey) &&
-    parsed.host === GOOGLE_FILE_HOST &&
-    (parsed.port === "" || parsed.port === "443")
-  );
-}
-
-// A file on Google's API host: the key is sent there and redirects are not followed by curl, which would repeat a
-// custom header to the next host. Where the answer points is downloaded as any other URL, without the key.
-async function downloadGoogle(processService, job, parsed) {
-  const args = [
-    "-q",
-    "--config", "-",
-    "-sS",
-    "--fail",
-    "--proto", "=https",
-    "--create-dirs",
-    "--remove-on-error",
-    "--max-time", String(Math.max(1, Math.floor(job.timeoutSec))),
-    "--max-filesize", String(MAX_FILE_BYTES),
-    "-o", job.target,
-    "-w", "%{http_code} %{size_download} %{redirect_url}",
-    job.url,
-  ];
-  const stdin = configLine("header", "x-goog-api-key: " + job.googleKey);
-  const output = await runFirst(processService, CURL_PROGRAMS, args, job.timeoutSec, stdin);
-  const file = { url: job.url, path: job.target, via: "curl", viaProxy: false };
-  if (!output || !output.ok) {
-    file.ok = false;
-    file.error = explain(output || {}, parsed.host, false);
-    return file;
-  }
-  const parts = String(output.stdout || "").trim().split(/\s+/);
-  file.httpStatus = Number(parts[0]) || 0;
-  if (file.httpStatus >= 300 && file.httpStatus < 400) {
-    const next = parseUrl(parts[2]);
-    if (!next) {
-      return Object.assign(file, { ok: false, error: "the file server redirected to an address that is not https" });
-    }
-    const followed = await downloadCurl(processService, Object.assign({}, job, { url: parts[2] }), next);
-    followed.url = job.url;
-    return followed;
-  }
-  file.bytes = Number(parts[1]) || 0;
-  file.ok = file.bytes > 0;
-  if (!file.ok) {
-    file.error = "the server answered with an empty file";
-  }
-  return file;
 }
 
 async function downloadCurl(processService, job, parsed) {
@@ -361,9 +365,9 @@ async function downloadCurl(processService, job, parsed) {
   return file;
 }
 
-// input: { urls, folder, proxy, prefix, budgetSec, now, only?, googleKey?, defaultExt? }
+// input: { urls, folder, proxy, prefix, budgetSec, now, only?, defaultExt? }
 // only: positions in urls to save (a retry of the missing ones keeps the names of the first attempt).
-// defaultExt: used when the URL's path names no known media type, as Google's ":download" does.
+// defaultExt: used when the URL's path names no known media type.
 // deps: { process } — the host Process service.
 // Downloads the URLs one after the other until the budget runs out; the rest are reported as pending.
 async function downloadAll(input, deps) {
@@ -397,18 +401,32 @@ async function downloadAll(input, deps) {
     const parsed = parseUrl(urls[i]);
     const found = extensionOf(parsed.path);
     const ext = found === ".bin" && defaultExt ? defaultExt : found;
-    const name = prefix + (urls.length > 1 ? "-" + (i + 1) : "") + ext;
-    files.push(
-      await downloadOne(processService, {
-        url: urls[i],
-        target: joinPath(folder, name),
-        proxy: proxy,
-        googleKey: input.googleKey,
-        timeoutSec: left,
-        echPrograms: Array.isArray(input.echPrograms) ? input.echPrograms : [],
-        now: now,
-      }),
-    );
+    const suffix = urls.length > 1 ? "-" + (i + 1) : "";
+    const name = prefix + suffix + ext;
+    const file = await downloadOne(processService, {
+      url: urls[i],
+      target: joinPath(folder, name),
+      proxy: proxy,
+      timeoutSec: left,
+      echPrograms: Array.isArray(input.echPrograms) ? input.echPrograms : [],
+      now: now,
+    });
+    // Only when the URL itself named no known extension: after a successful download, use the content
+    // type's extension when it names a known media type.
+    if (file && file.ok && found === ".bin") {
+      const mimeExt = extensionOfContentType(file.contentType);
+      if (mimeExt && mimeExt !== ext) {
+        const renamed = joinPath(folder, prefix + suffix + mimeExt);
+        try {
+          if (await renameFile(processService, file.path, renamed)) {
+            file.path = renamed;
+          }
+        } catch (err) {
+          // A failed rename leaves the file at its first name.
+        }
+      }
+    }
+    files.push(file);
   }
 
   const saved = files.filter((f) => f.ok).length;
@@ -429,8 +447,12 @@ module.exports = {
   checkProxy,
   parseUrl,
   extensionOf,
+  extensionOfContentType,
+  safePart,
+  joinPath,
+  renameFile,
+  RENAME_SCRIPT,
   echPrograms,
-  GOOGLE_FILE_HOST,
   ECH_PROGRAM,
   PROXY_HOSTS,
   CURL_PROGRAMS,

@@ -1,6 +1,7 @@
 # Nyx Media
 
-An OpenCode Rune plugin for the Nyx media providers: reAPI, CometAPI, Google Gemini and OpenAI (images).
+An OpenCode Rune plugin for the Nyx media providers: reAPI, CometAPI, BeatAPI and
+OpenCode's own connected providers (images and video, no key). Gemini, OpenAI and the rest are connected in OpenCode.
 It stores API keys, builds provider requests, checks a key with one free network call, enters the keys in
 **Settings › Nyx Media**, and can create a media job and check its status. Creating a job is the only part
 that spends money. By default nothing is spent until the user presses **Generate** on the job's approval card
@@ -8,7 +9,7 @@ that spends money. By default nothing is spent until the user presses **Generate
 returns, refusing the call unless it passes `confirmSpend: true`.
 
 **Platform:** Windows only (downloads use `curl.exe` and `nyx-fetch.exe`, deleting uses the Windows Recycle
-Bin), on the official OpenCode Rune app with JavaScript plugins (contract 1.22). Current version: **0.15.0**
+Bin), on the official OpenCode Rune app with JavaScript plugins (contract 1.22). Current version: **0.25.3**
 (see [CHANGELOG.md](CHANGELOG.md)).
 
 ## Installation
@@ -44,20 +45,23 @@ No npm install is needed.
 
 ## Entering the keys
 
-Settings › Nyx Media has one section per provider (reAPI, CometAPI, Google Gemini, OpenAI), each with:
+Settings › Nyx Media has four tabs: Providers, Models, Downloads and General. **Providers** lists reAPI, CometAPI,
+BeatAPI, the voice providers, OpenCode and your own provider, with the balance of those that report one. OpenCode is always under
+*Ready to use* and has no key field: it uses the providers you already connected in OpenCode. Pressing any other
+provider opens:
 
-- a **secure field**: paste the key once and press **Save** (or Enter). It is trimmed and validated
+- a **secure field**: paste the key once and press **Save** (or Enter). It is trimmed
   and validated, written to the OS keyring as `nyx.<provider>.apiKey`, and the field is
   cleared. The key is never shown again, and an error line appears if the write fails.
-- a **status line**, *Configured* or *Not configured*, read from the keyring — never the value.
+- **Get a key**, a link to the provider's page, while no key is stored. A provider with a key is listed under *Ready to use*.
 - **Delete**, which asks for confirmation and then removes the key from the keyring and reloads the status.
 - **Check**, which validates the stored key with one free, read-only GET (below) and shows the status and
   its note. This is the only button that sends a key anywhere. Check uses the host Http service
   (`ctx.GetService("Http")`), with global `fetch` only as a fallback.
 
-Above the provider sections, **Generation** holds three switches:
+**General** holds three switches:
 
-- **Approve each generation** — on by default; shows the approval card before anything is charged.
+- **Approve each generation** — on by default; shows the approval card before anything is charged, for the composer and the agent.
 - **Show the Nyx Media pill above the composer** — on by default (`showComposerPill`). Turning it off hides the
   `nyx-media` composer pill at once, without a restart, while the commands, composer + menu and panel stay
   available.
@@ -75,7 +79,7 @@ the model provider. The chat tools read the same keyring entries.
 - `nyx_media_build_request(provider, kind, model, prompt, options)` — pure: returns
   `{ method, url, headers, body, poll }` with `Authorization: Bearer <redacted>`.
 - `nyx_media_check_key(provider)` — validates the stored key with **one free, read-only GET**
-  (`reapi` `/balance`, `cometapi` `/api/usage/token/`, `openai` and `google` `/models`). Returns
+  (`reapi` `/balance`, `cometapi` `/api/usage/token/`, `beatapi` balance). Returns
   `{ provider, configured, status, ok, note }`, or `{ provider, configured: false }` with no request when no key
   is stored. 15 s timeout, never retried, and the key is never returned.
 - `nyx_media_generate(provider, kind, model, prompt, options, confirmSpend?)` — with **Approve each generation**
@@ -92,8 +96,57 @@ the model provider. The chat tools read the same keyring entries.
   and saves its files to the download folder unless `download: false` is passed. `model` is required for CometAPI, whose poll URL is per model family, and a `jobId`
   outside `[A-Za-z0-9._-]`, longer than 200 characters or made only of dots is refused before any request.
 - `nyx_media_download(urls | provider+jobId, name?)` — saves artifact URLs, or looks a job up first.
+- `nyx_media_styles(name?, code?, sv?)` — lists the saved Midjourney `--sref` styles, or saves one. Local only.
+- `nyx_media_catalog(provider?, kind?, model?, editing?)` — models, their options and what each costs. Local only.
+- When a generation an agent asked for finishes, the agent gets a message in its chat (`agentNotice`, on by default) and the
+  photos show under its reply (`chatGallery`, on by default). Both are in Settings > General.
+- **Design while generating** (0.25.0): `chatStyle` chooses how a generation looks in the chat and the panel: `dots` (default), `line`, `thumbs`,
+  `mist`, `outline` or `card`. It is in Settings > General too.
+- **Videos and full screen** (0.19.0): videos show in the chat too and play in place, from the saved file. *Full screen*
+  opens the viewer in the app's own full-screen dialog; the arrow keys go on to the next photo or video and Escape leaves.
 - `nyx_media_pending(waitSeconds?, onlyWatching?)` — lists watched and finished jobs; free, no provider call.
 - `nyx_media_watch(provider, jobId, model?, kind?)` — watches a job that already exists.
+
+## Midjourney styles and follow-ups (0.16.0)
+- **Styles** (`--sref`): the panel's Styles screen shows the codes you saved and the ones it finds in your own images,
+  each with a picture. **Use** opens it in the composer, **Random** asks for a new one, and its code is kept when the
+  image is ready. The composer's Style icon has the same styles, with the strength (`--sw`, 0 to 1000).
+- **Use as style** takes a finished image as the style of the next one (`sref`, an https URL). The provider keeps
+  its links for about 30 days, so only codes are saved as styles.
+- **Continue this image**: vary, upscale, zoom, pan, re-roll or animate one of the four images. Each one becomes a draft
+  that shows its price and waits for **Generate**.
+- Reference images can be a style, a character or a depth map.
+
+## Image models on reAPI
+Midjourney and Midjourney V9 (`midjourney-v9`: imagine, upscale, variation, reroll, describe), the gpt-image family, Nano Banana 2.1 and 3, Seedream 5.5 and 5.0 Pro, FLUX 3.1, FLUX Kontext Pro and Max,
+Qwen Image 3.0 and Pro, Grok Imagine 2.0, Muse Image 2, MAI Image 2.7, MiniMax H3 and Z-Image Pro. Their options come
+from the provider's own model pages; an option a model does not document is refused before anything is sent.
+
+## OpenCode provider
+`opencode` generates images and video with the providers already connected in OpenCode (for example `opencode`,
+`google` or `openrouter`). It stores no API key: requests go through the host `Server` service
+(`ctx.GetService("Server").RequestAsync`) to the local OpenCode server, so the user's OpenCode connections pay and
+no key is ever asked for or sent by the plugin. The model id is `providerID/modelID`; everything after the first
+slash is the model id, so `openrouter/google/gemini-3-pro-image-preview` means provider `openrouter` and model
+`google/gemini-3-pro-image-preview`.
+
+- **Models:** two free GETs (`/api/model?types=image` and `/api/model?types=video`), refreshed at startup and with
+  **Refresh** on the OpenCode page in Settings. Only enabled models are listed; each entry shows only the controls
+  its server capabilities allow (`aspect_ratio`, `resolution`, `image_urls` for images; plus `duration`, `sound`,
+  `first_frame_image` and `last_frame_image` for videos).
+- **Images:** one POST to `/api/experimental/generate/image`; the base64 images come back in that answer and are
+  written like any other generated file. Reference images may be base64, a public HTTPS URL or a local path; URLs
+  and paths are read into base64 before the call.
+- **Videos:** one POST to `/api/experimental/generate/video` answers with a `video_...` id; the background watcher
+  polls `/api/experimental/generate/video/{id}`. When it finishes, each blob's bytes are fetched by running the
+  local `opencode-cli.exe api GET /api/experimental/blob/<id>/content` through the host Process service (no bytes
+  travel through `RequestAsync`, which returns text), checked against the blob size and then saved as the video.
+- **Errors:** a 401 says OpenCode is not signed in, a 404 that this OpenCode has no such route or model, a 422
+  that the provider refused it. A timeout, 5xx or answer without a usable id marks the job unknown and says it may
+  have been charged; nothing is retried.
+- **No key:** `nyx_media_key_status` reports `{ configured: true, mode: "opencode" }`, `nyx_media_check_key` reads
+  the model list without a key, and OpenCode has no balance. The OpenCode page in Settings says in one line that
+  Gemini, OpenAI and the rest are connected in OpenCode's Settings > Providers.
 
 ## Generation
 Generation is two short calls, because the host cuts a tool call at 30 to 45 s:
@@ -103,9 +156,8 @@ Generation is two short calls, because the host cuts a tool call at 30 to 45 s:
    the job from there (see [Approval card](#approval-card-090)). With approval off,
    `nyx_media_generate(..., confirmSpend: true)` sends exactly one POST at once and returns immediately: the
    spend guard is the `confirmSpend` boolean, and missing, `false` or `"true"` sends nothing at all. Either
-   way a model the builder does not know is refused. A model that answers in the POST (OpenAI, Google Gemini
-   images, the CometAPI openai-image family) has no job to check: its files are saved as soon as it answers.
-   With OpenAI set to **Codex** in Settings, images come from your local Codex CLI and ChatGPT sign-in, with no API key.
+   way a model the builder does not know is refused. A model that answers in the POST (the CometAPI
+   openai-image family and gemini-nano-banana-3) has no job to check: its files are saved as soon as it answers.
    A reAPI model id is accepted with or without its catalog prefix: `reapi-gpt-image-2.6-flare` and
    `gpt-image-2.6-flare` both send the vendor name `gpt-image-2.6-flare` in `body.model`.
 2. `nyx_media_job_status(provider, jobId, model?)` sends exactly one GET to that job's poll URL and maps the
@@ -131,10 +183,38 @@ header is ever returned.
 weights) or `suno-sounds` (a sound: `prompt`, loop, tempo, key). The builder itself sends nothing: it returns
 the `POST https://reapi.ai/api/v1/audio/generations` body and the `GET /tasks/{id}` poll. `nyx_media_generate`
 creates a Suno job — after **Generate** is pressed on its approval card, or at once with approval off and
-`confirmSpend: true` — and `nyx_media_job_status` reads it. CometAPI and OpenAI are refused for music because neither has a music model, V4 and V5
+`confirmSpend: true` — and `nyx_media_job_status` reads it. CometAPI, BeatAPI and OpenCode are refused for music because none has a music model, V4 and V5
 are refused because upstream fails for them, and a finished job always returns two tracks, with
 `output.audio_urls[]` index-aligned with `output.tracks[]`. The poll budget is 1800 s per song and 900 s per
 sound.
+
+## Voice: ElevenLabs, Grok and Fish Audio (0.21.0)
+
+The text is read aloud word for word. Each provider is one entry of the table in `lib/speech.js`: address, sign-in, models with
+their price per 1,000 characters, options, balance and voice list.
+
+| Provider | Models | A voice is needed |
+|---|---|---|
+| `elevenlabs` | `eleven_v4`, `eleven_v3`, `eleven_multilingual_v2`, `eleven_flash_v2_5` | Yes |
+| `xai` (Grok) | `grok-tts` | No |
+| `fishaudio` | `s3-pro`, `s3-pro-free`, `drama-3` | Yes |
+
+- **In the composer:** choose Voice, write the text and pick a voice; the list has a search and a sample of each voice.
+- **Keys:** the ones saved in the Bots plugin are used when there is none here (`lib/bots-keys.js`). One pasted here comes first.
+- **For the agent:** `nyx_media_voices` lists them, and its `id` goes in `options.voice` of `nyx_media_generate` with kind `speech`.
+- The answer is the audio itself, so there is no job to poll. One that is cut half way is marked as maybe charged and is never
+  sent again by itself.
+
+## Your own provider (0.22.0)
+
+`custom` is any image server that works like OpenAI's: a service, a gateway or a program on this computer. Settings asks for:
+
+- **Address**, up to the version: `https://example.com/v1`. http is accepted only on this computer or the local network.
+- **Models**, their exact names separated by commas.
+- **API key**, optional. It is tied to the address: another address deletes it.
+
+Nyx sends `POST <address>/images/generations` with the prompt and, if chosen, `size`; **Check** is a free
+`GET <address>/models`. Text to image only: no references, video or voice. Its prices are not known, so the approval shows none.
 
 ## Video models
 
@@ -142,6 +222,9 @@ sound.
 |---|---|
 | reAPI | `doubao-seedance-2.5-face`, `seedance-2-6`, `seedance-2-6-flash`, `muse-video-2`, `veo3.1-fast`, `veo3.1-fast-official`, `veo3.1-quality-official`, `kling-4-5-preview`, `kling-3-0` |
 | CometAPI | `seedance-2-5`, `seedance-2.6` (upcoming; alias `seedance-2-6`), `veo3.1`, `veo3.1-fast`, `minimax-h3`, `minimax-h3-max`, `kling-4.5`, `kling-*` |
+| BeatAPI | `muse-video-2`, `seedance-2.6-flash`, `happywan`, `kling-v4.5-preview` (480p is a draft) |
+
+BeatAPI images: `mj-v9` (Midjourney V9) and `muse-image-2`.
 
 ## Status
 
@@ -159,10 +242,12 @@ sound.
 `node test/approval.test.js` — the approval card: a draft with nothing sent, an unknown model and a missing key
 refused before any draft, approval off with and without `confirmSpend`, and Generate sending exactly one POST.
 `node test/panel.test.js` — the side panel and chat card states, open/reveal, references, memo and virtual list.
-`node test/overhaul.test.js` — HTTP/bytes failures, unknown outcomes, Kling/Flux/Google shapes, download secrets,
+`node test/overhaul.test.js` — HTTP/bytes failures, unknown outcomes, Kling/Flux shapes, download secrets,
   save retries and multi-window claims.
-`node test/build-request.test.js` — the 19 builders, no network.
+`node test/build-request.test.js` — the request builders, no network.
 `node test/check-key.test.js` — the key check against a local 127.0.0.1 mock: 200, 401, timeout, redaction.
+`node test/opencode.test.js` — the OpenCode provider against a fake Server service: model list, one POST per
+  call, error messages, unknown outcomes, video status, blob download, catalog entries and the keyless tools.
 `node test/settings.test.js` — the Settings page with `@opencode/plugin` and `@opencode/ui` stubbed and an
 in-memory keyring: the page id, three secure fields, Save, the refusal, Delete, the missing-keyring line.
 `node test/music.test.js` — the Suno builders: a custom song, an inspiration song, an instrumental without a
@@ -175,14 +260,14 @@ creating an approval draft with nothing sent, the 16-reference limit, the comman
 composer + menu, `@img:` mentions, the composer toolbar slot, and `App.Route()` session selection.
 `node test/catalog.test.js` — `lib/catalog.js` and `lib/presets.js` against every builder: control lists,
 reference limits, and every available preset building for every representative image model.
-None of them needs an npm install, a real key or a provider. `NYX_BASE_REAPI`, `NYX_BASE_COMETAPI` and
-`NYX_BASE_OPENAI` exist only so the test can point the wrapper at the mock: only an `http://127.0.0.1`,
+None of them needs an npm install, a real key or a provider. `NYX_BASE_REAPI` and
+`NYX_BASE_COMETAPI` exist only so the test can point the wrapper at the mock: only an `http://127.0.0.1`,
 `localhost` or `[::1]` URL is accepted, so they can never send a key to another host.
 
 ## Downloads and balance (0.2.0)
 
 - `nyx_media_job_status` saves a completed job's files to the download folder (default `Downloads\nyx-media`, set in Settings › Nyx Media). Pass `download: false` to skip. `nyx_media_download` saves any artifact URLs, or looks a job up first.
-- Files are written by `nyx-fetch` or `curl.exe` through Rune's Process service. No API key or other credential is sent to a file server, with one exception: Google's own API key is sent only to `generativelanguage.googleapis.com` to fetch the Google videos it made (never to a redirect host). The proxy and that key travel to curl on stdin, not in its command line.
+- Files are written by `nyx-fetch` or `curl.exe` through Rune's Process service. No API key or other credential is sent to a file server. The proxy travels to curl on stdin, not in its command line.
 - Some networks cut the TLS connection to reAPI's artifact host `file.deepytb.com` by its server name (SNI). Only clients with ECH, such as Firefox, get through; curl, Node and Rune's Http do not. For those networks, set a **download proxy** (an http forward proxy you control) in Settings: it is used only for that host. The proxy URL is kept in the keyring.
 - Settings shows the reAPI and CometAPI balance (one free GET), with Refresh. It also refreshes after Check and whenever a job completes. CometAPI's balance is read from `GET https://api.cometapi.com/api/user/self/stats` (field `data.balance`). That endpoint needs a **personal access token** with Usage → View, not the API key: create it in Console → Personal Settings, paste it in the "Usage token" field under CometAPI in Settings, and it is stored as `nyx.cometapi.usageToken` in the keyring. The token goes in the Authorization header raw, without `Bearer`.
 
@@ -212,16 +297,16 @@ A generation job is no longer something the agent has to poll. `nyx_media_genera
 
 - `nyx_media_pending` lists the watched and finished jobs, newest first. It is free and calls no provider. `waitSeconds` (0 to 20) waits for a watching job to finish before answering, so an agent can wait in a few short calls. `onlyWatching` hides the finished ones.
 - `nyx_media_watch` starts watching a job that already exists (any `provider` and `jobId`, plus `model` for cometapi), for jobs created before 0.4.0.
-- The list is kept in the store value `jobs` (a JSON string with the newest 50 jobs; a job still being watched is never dropped), so a restart of the app resumes the jobs still being watched. A job that finished while the app was closed is found completed on the next poll and saved then, even when its time budget ran out meanwhile: it is always polled once more before it is given up.
+- The list is kept in the store value `jobs` (a JSON string with the newest 3,000 jobs, or about 4 MB of them; a job still being watched and a favorite are never dropped), so a restart of the app resumes the jobs still being watched. A job that finished while the app was closed is found completed on the next poll and saved then, even when its time budget ran out meanwhile: it is always polled once more before it is given up.
 - The watch only reads status and downloads; it never creates a job and never spends credits. Without the host's `task` there is no watcher: `nyx_media_generate` works as before and `nyx_media_pending` says so.
 - UNVERIFIED in Rune (tested only with the host stubbed and a simulated clock): that `task.wait` and the notification and toast services behave as the type definitions say, and that the watch keeps running when the window that created it is hidden.
 
 ## Side panel with job cards (0.5.0)
 
-`lib/panel.js` adds a **Nyx Media** side panel (also in the + menu and the command palette) with one card per job, newest first. A new job opens it, behind the current tab when the side region is already open.
+`lib/panel.js` adds a **Nyx Media** side panel (also in the + menu and the command palette) with one card per job, newest first. A new job opens it, behind the current tab when the side region is already open. A press on a picture opens it in a layer over the gallery, with the arrows, the count and Details, favorites, Full screen and Close controls.
 
 - **While a job runs** the card is a skeleton the shape of the result (the `size` or `aspect_ratio` of the request): a field of cells that lights up as the job advances, the percentage, a shimmering line ("Creating your image…") and the elapsed time. A song shows two track rows with a moving waveform. The percentage is the provider's own when it reports one (CometAPI video). Otherwise, as with Midjourney on reAPI, it is an estimate marked `~`, learned from the same model's finished runs, and it never says 100 % before the provider does. The animation runs ten times a second only while a job runs and the panel is on screen.
-- **When it finishes** the same card fills in: the saved image read from disk (`Images.LoadLocal`, so the filtered CDN does not matter; a press opens the app's image viewer), each MP3 as a track with Play and Show in folder, or the video with Play. Under it: the model, the prompt, the provider and the run time, and the cost (reAPI: credits × $0.001).
+- **When it finishes** the same card fills in: the saved image read from disk (`Images.LoadLocal`, so the filtered CDN does not matter; a press opens the app's image viewer), each MP3 as a track with Play and Show in folder, or the video with Play. Under it: the model, the prompt, the provider and the run time, and the cost (reAPI: credits × $0.001). Press the text of a card, or **Details**, to open the detail section.
 - **A failed or stopped job** shows the reason in a tinted box.
 - Actions on hover: show in folder, copy the job id, remove the card (the files stay). The trash button in the header removes every finished card.
 - `node test/panel.test.js` checks every card state with a recording stub of `@opencode/ui`.
@@ -248,13 +333,15 @@ reach the chat when the agent reads the saved files, and Rune shows them in the 
 
 ## Panel views, filters and session scope (0.7.x)
 
-**Three views.** The header has three icon toggles, using the app's own icons:
+**Five views.** The header has five icon toggles:
 
 | View | Icon | Layout |
 |---|---|---|
-| Cards | `layout-bottom` | one full card per job, newest first (the default) |
-| Grid | `playground-grid` | thumbnails in two columns, a third one from 520 pt of panel width |
-| List | `bullet-list` | compact rows with a state dot, kind icon, prompt and time |
+| Cards | `view-cards` | one full card per job, newest first (the default); side by side at full screen |
+| Grid | `view-grid` | square thumbnails: two columns, three from 520 pt of panel width, more at full screen |
+| Mosaic | `view-mosaic` | large pieces among small ones in symmetric blocks, without gaps, never stretched |
+| Showcase | `view-showcase` | one large picture and a strip of the others; the arrow keys go on |
+| List | `bullet-list` | compact rows with a state dot, kind icon, prompt and time; two across at full screen |
 
 **Kind filters.** Chips under the header count what is in scope: *Everything N*, *Images N*, *Video N*, *Music N*. Only kinds with at least one job are offered, so an empty filter is never shown. The selection is remembered.
 
@@ -344,10 +431,9 @@ from its folder for full resolution. Rune handles the chat gallery separately.
   a model actually accepts, and refuses shapes a model cannot express. Commands (`Nyx Media: images/video/music`
   and the three preset shapes), a composer pill (hidden when **Show the Nyx Media pill above the composer** is
   off in Settings), the composer's + menu (**Image** and **Video**) open the panel already filtered; its single
-  New tab launcher (with the photo icon and the description) opens it too. None of them routes text or generates
+  New tab launcher (with the sparkle icon and the description) opens it too. None of them routes text or generates
   anything. A composer
-  toolbar status control shows **Nyx: N running** only while at least one job runs (icon only on compact
-  toolbars) and opens the panel; it can be hidden with **Show the Nyx Media running indicator in the composer
+  toolbar status control shows how many are running only while at least one job runs (a spinner and the number) and opens the panel; it can be hidden with **Show the Nyx Media running indicator in the composer
   toolbar** in Settings. The approval card names the preset, shows the honest unknown cost and warns
   only when a read balance is actually not positive.
 - **`@img:` mentions (contract 1.22).** Typing `@img:` in the composer offers completed images and videos that

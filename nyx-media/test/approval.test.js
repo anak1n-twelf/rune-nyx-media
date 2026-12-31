@@ -63,7 +63,12 @@ function findGenerateButton(tree) {
   console.log("approval: init.js wiring for the approval card\n");
 
   // ------------------------------------------------------------------ init.js wiring
-  const ui = new Proxy({}, { get: (t, type) => (props, children) => ({ type, props: props || {}, children: children || [] }) });
+  const ui = new Proxy({}, {
+    get: (t, type) =>
+      type === "text"
+        ? (fmt, props, ...values) => ({ type, props: props || {}, text: String(fmt).replace("{1}", String(values[0])) })
+        : (props, children) => ({ type, props: props || {}, children: children || [] }),
+  });
   const load = Module._load;
   Module._load = function (request) {
     if (request === "@opencode/plugin") {
@@ -179,6 +184,9 @@ function findGenerateButton(tree) {
     if (opts.jobs !== undefined) {
       values.set("jobs", opts.jobs);
     }
+    if (opts.folder !== undefined) {
+      values.set("downloadFolder", opts.folder);
+    }
     // Approval is on unless a test asks for off: the store default ("on") is part of what is being checked.
     values.set("approval", opts.approval !== undefined ? opts.approval : "on");
     delete require.cache[require.resolve("../init.js")];
@@ -206,7 +214,7 @@ function findGenerateButton(tree) {
     assert.ok(/^[A-Za-z0-9._-]{1,200}$/.test(out.draftId), out.draftId);
     assert.ok(out.card.includes("```nyx-media") && out.card.includes(out.draftId), out.card);
     assert.ok(out.note.includes("Nothing was sent or charged yet."), out.note);
-    assert.ok(out.note.includes("Nyx Media side panel") && !out.note.includes(out.card), out.note);
+    assert.ok(out.note.includes("Nyx Studio side panel") && !out.note.includes(out.card), out.note);
     assert.ok(out.note.includes("Do not call nyx_media_generate again"), out.note);
     assert.strictEqual(h.http.calls.length, 0, "no POST and no GET went out");
 
@@ -302,9 +310,9 @@ function findGenerateButton(tree) {
     spawned.length = 0;
   });
 
-  await test("sync model (google gemini-nano-banana-3): approval card completes inline and writes b64 via stdin", async () => {
+  await test("sync model (cometapi gpt-image-2): approval card completes inline and writes b64 via stdin", async () => {
     const h = host({ pollAnswer: () => ({ ok: true, status: 200, text: "{}" }) });
-    h.secrets.set("nyx.google.apiKey", SECRET);
+    h.secrets.set("nyx.cometapi.apiKey", SECRET);
     // >100 KB payload to ensure runSyncJob parses responses larger than http.js's default 64 KB JSON_LIMIT.
     const pngB64 = "A".repeat(100000);
     h.http.FetchAsync = async (req) => {
@@ -312,34 +320,32 @@ function findGenerateButton(tree) {
       return {
         ok: true,
         status: 200,
-        text: JSON.stringify({
-          candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: pngB64 } }] } }],
-        }),
+        text: JSON.stringify({ data: [{ b64_json: pngB64 }] }),
       };
     };
     const out = await h.tools.nyx_media_generate.call({
-      provider: "google",
+      provider: "cometapi",
       kind: "image",
-      model: "gemini-nano-banana-3",
+      model: "gpt-image-2",
       prompt: "red fox on mossy rock",
-      options: { aspect_ratio: "4:3", resolution: "1K" },
+      options: { size: "1024x1024", quality: "high" },
     });
     assert.strictEqual(out.status, "awaiting_approval");
-    assert.strictEqual(out.provider, "google");
-    assert.strictEqual(out.model, "gemini-nano-banana-3");
+    assert.strictEqual(out.provider, "cometapi");
+    assert.strictEqual(out.model, "gpt-image-2");
     assert.strictEqual(h.http.calls.length, 0);
 
-    const code = JSON.stringify({ provider: "google", jobId: out.draftId });
+    const code = JSON.stringify({ provider: "cometapi", jobId: out.draftId });
     const tree = h.codeBlocks[0].render(null, { code: code });
     const button = findGenerateButton(tree);
-    assert.ok(button, "google sync draft shows a Generate button");
+    assert.ok(button, "sync draft shows a Generate button");
     button.props.onPress({});
     await settleTasks();
 
     const posts = h.http.calls.filter((c) => c.method === "POST");
-    assert.strictEqual(posts.length, 1, "one POST sent to Google Gemini");
-    assert.ok(posts[0].url.includes("generativelanguage.googleapis.com"), "targets Google Gemini endpoint");
-    assert.strictEqual(posts[0].headers["x-goog-api-key"], SECRET, "uses x-goog-api-key header");
+    assert.strictEqual(posts.length, 1, "one POST sent to CometAPI");
+    assert.ok(posts[0].url.endsWith("/v1/images/generations"), posts[0].url);
+    assert.strictEqual(posts[0].headers.Authorization, "Bearer " + SECRET, "uses the Authorization header");
     const writes = h.runs.filter((r) => r && r.stdin === pngB64);
     assert.strictEqual(writes.length, 1, "wrote the inline PNG via Process.RunAsync stdin");
 
@@ -356,100 +362,60 @@ function findGenerateButton(tree) {
     assert.ok(!JSON.stringify(stored).includes(SECRET), "secret never stored");
   });
 
-  await test("sync model (google gemini-nano-banana-3): approval off + confirmSpend completes directly", async () => {
+  await test("sync model (cometapi gpt-image-2): approval off + confirmSpend completes directly", async () => {
     const h = host({ approval: "off", pollAnswer: () => ({ ok: true, status: 200, text: "{}" }) });
-    h.secrets.set("nyx.google.apiKey", SECRET);
+    h.secrets.set("nyx.cometapi.apiKey", SECRET);
     const pngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
     h.http.FetchAsync = async (req) => {
       h.http.calls.push(req);
       return {
         ok: true,
         status: 200,
-        text: JSON.stringify({
-          candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: pngB64 } }] } }],
-        }),
+        text: JSON.stringify({ data: [{ b64_json: pngB64 }] }),
       };
     };
     const out = await h.tools.nyx_media_generate.call({
-      provider: "google",
+      provider: "cometapi",
       kind: "image",
+      model: "gpt-image-2",
       prompt: "red fox direct",
       confirmSpend: true,
     });
     assert.strictEqual(out.status, "completed");
-    assert.strictEqual(out.provider, "google");
-    assert.strictEqual(out.model, "gemini-nano-banana-3");
+    assert.strictEqual(out.provider, "cometapi");
+    assert.strictEqual(out.model, "gpt-image-2");
     assert.strictEqual(out.files.length, 1);
     const writes = h.runs.filter((r) => r && r.stdin === pngB64);
     assert.strictEqual(writes.length, 1);
     const stored = storedJobs(h);
     assert.strictEqual(stored.length, 1);
     assert.strictEqual(stored[0].state, "completed");
-    assert.strictEqual(stored[0].provider, "google");
-    assert.strictEqual(stored[0].model, "gemini-nano-banana-3");
+    assert.strictEqual(stored[0].provider, "cometapi");
+    assert.strictEqual(stored[0].model, "gpt-image-2");
   });
 
-  await test("google gemini-omni-1.2-flash: local PNG path in image_urls is read as base64 inline input on approve", async () => {
+  await test("local reference paths: allowed for opencode only", () => {
+    const providersMod = require("../lib/providers");
     const localPng = "D:\\Opencode\\MediaGenerated\\kf01.png";
-    const fakeB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
-    // Also verify buildRequest accepts the local path cleanly and produces inline payload once resolved.
-    const providersMod = require("../lib/providers");
-    const preview = providersMod.buildRequest({
-      provider: "google",
-      kind: "video",
-      model: "gemini-omni-1.2-flash",
-      prompt: "animate kf01 smoothly",
-      options: { aspect_ratio: "16:9", duration: 5, resolution: "720p", image_urls: [localPng] },
+    assert.throws(
+      () =>
+        providersMod.buildRequest({
+          provider: "reapi",
+          kind: "image",
+          model: "gpt-image-2.6-flare",
+          prompt: "x",
+          options: { image_urls: [localPng] },
+        }),
+      /only public HTTPS/,
+    );
+    const ok = providersMod.buildRequest({
+      provider: "opencode",
+      kind: "image",
+      model: "openai/gpt-image-2",
+      prompt: "x",
+      options: { image_urls: [localPng] },
     });
-    assert.strictEqual(preview.url, "https://generativelanguage.googleapis.com/v1beta/interactions");
-    assert.deepStrictEqual(preview.body.input[0], { type: "image", local_path: localPng });
-
-    const resolved = providersMod.buildRequest({
-      provider: "google",
-      kind: "video",
-      model: "gemini-omni-1.2-flash",
-      prompt: "animate kf01 smoothly",
-      options: {
-        aspect_ratio: "16:9",
-        duration: 5,
-        resolution: "720p",
-        image_urls: [{ mime_type: "image/png", data: fakeB64 }],
-      },
-    });
-    assert.deepStrictEqual(resolved.body.input[0], { type: "image", mime_type: "image/png", data: fakeB64 });
-    assert.deepStrictEqual(resolved.body.input[1], { type: "text", text: "animate kf01 smoothly" });
-    spawned.length = 0;
-  });
-
-  await test("google local reference path with a typographic quote never enters the PowerShell command", async () => {
-    const h = host({ approval: "off", pollAnswer: () => new Promise(() => {}) });
-    h.secrets.set("nyx.google.apiKey", SECRET);
-    const evil = "D:\\Opencode\\\u2019; Write-Output INJECTED; #.png";
-    const providersMod = require("../lib/providers");
-    assert.strictEqual(providersMod.isLocalImagePath(evil), true, "the path shape is accepted; the env keeps it data");
-    h.http.FetchAsync = async (req) => {
-      h.http.calls.push(req);
-      if (req.method === "POST") {
-        return { ok: true, status: 200, text: JSON.stringify({ id: "inter_1", status: "in_progress" }) };
-      }
-      return new Promise(() => {});
-    };
-    const out = await h.tools.nyx_media_generate.call({
-      provider: "google",
-      kind: "video",
-      model: "gemini-omni-1.2-flash",
-      prompt: "animate this frame",
-      options: { aspect_ratio: "16:9", duration: 5, resolution: "720p", image_urls: [evil] },
-      confirmSpend: true,
-    });
-    assert.strictEqual(out.watching, true);
-    const read = h.runs.find((r) => r && r.env && r.env.NYX_IMAGE);
-    assert.ok(read, "the local image was read through Process.RunAsync");
-    assert.strictEqual(read.env.NYX_IMAGE, evil, "the path travels verbatim in the environment");
-    assert.ok(!read.args.join(" ").includes("INJECTED"), "the path is not in the script");
-    assert.ok(!read.args.join(" ").includes(evil));
-    assert.ok(read.args[read.args.length - 1].includes("$env:NYX_IMAGE"));
-    spawned.length = 0;
+    assert.ok(JSON.stringify(ok.body).includes(localPng.replace(/\\/g, "\\\\")) || JSON.stringify(ok.body).includes(localPng));
   });
 
   await test("nyx_media_delete_key asks with a destructive dialog and deletes only when confirmed", async () => {
@@ -469,7 +435,7 @@ function findGenerateButton(tree) {
 
   await test("sync URL result: saved files and stored jobs keep path strings, never { url, path, ok } objects", async () => {
     const h = host({ approval: "off", pollAnswer: () => new Promise(() => {}) });
-    h.secrets.set("nyx.openai.apiKey", SECRET);
+    h.secrets.set("nyx.cometapi.apiKey", SECRET);
     h.http.FetchAsync = async (req) => {
       h.http.calls.push(req);
       if (req.method === "POST") {
@@ -478,9 +444,9 @@ function findGenerateButton(tree) {
       return new Promise(() => {});
     };
     const out = await h.tools.nyx_media_generate.call({
-      provider: "openai",
+      provider: "cometapi",
       kind: "image",
-      model: "gpt-image-2.6-flare",
+      model: "gpt-image-2",
       prompt: "a red apple",
       confirmSpend: true,
     });
@@ -517,51 +483,204 @@ function findGenerateButton(tree) {
     assert.ok(a.files[0].url.endsWith("0.png") && b.files[0].url.endsWith("1.png"));
   });
 
-  await test("nyx_media_job_status saves an inline Google video to disk and never returns its base64", async () => {
-    const h = host({ approval: "on", pollAnswer: () => new Promise(() => {}) });
-    h.secrets.set("nyx.google.apiKey", SECRET);
-    const videoB64 = "AAAAIGZ0eXBpc29t";
+  await test("writeInlineFiles: sync b64 prefix is shortened and the folder keeps its own separator", async () => {
+    const longId = "a".repeat(120);
+    const h = host({ approval: "off", folder: "D:/slash [out]/media", pollAnswer: () => new Promise(() => {}) });
+    h.secrets.set("nyx.cometapi.apiKey", SECRET);
     h.http.FetchAsync = async (req) => {
       h.http.calls.push(req);
       return {
         ok: true,
         status: 200,
-        text: JSON.stringify({
-          id: "inter_1",
-          status: "completed",
-          steps: [{ type: "model_output", content: [{ type: "video", mime_type: "video/mp4", data: videoB64 }] }],
-        }),
+        text: JSON.stringify({ id: longId, data: [{ b64_json: "AAAA" }] }),
       };
     };
-    const out = await h.tools.nyx_media_job_status.call({ provider: "google", jobId: "inter_1", kind: "video" });
+    const out = await h.tools.nyx_media_generate.call({
+      provider: "cometapi",
+      kind: "image",
+      model: "gpt-image-2",
+      prompt: "inline",
+      confirmSpend: true,
+    });
     assert.strictEqual(out.status, "completed");
-    assert.strictEqual(out.inline, undefined, "the base64 does not go back to the model");
-    assert.ok(!JSON.stringify(out).includes(videoB64));
-    assert.strictEqual(out.downloads.saved, 1);
-    const writes = h.runs.filter((r) => r && r.env && r.env.NYX_FILE);
-    assert.strictEqual(writes.length, 1, "the inline bytes were written through Process.RunAsync");
-    assert.ok(writes[0].env.NYX_FILE.endsWith(".mp4"), writes[0].env.NYX_FILE);
-    assert.strictEqual(writes[0].stdin, videoB64);
-    assert.ok(!writes[0].args.join(" ").includes("NYX_FILE=" + writes[0].env.NYX_FILE));
+    const write = h.runs.find((r) => r && r.env && r.env.NYX_FILE);
+    assert.ok(write, "the inline file was written");
+    const written = write.env.NYX_FILE;
+    assert.ok(written.startsWith("D:/slash [out]/media/"), "the folder separator is kept: " + written);
+    assert.ok(!written.includes("\\"), "no backslash is added to a slash folder: " + written);
+    const name = written.slice("D:/slash [out]/media/".length);
+    assert.ok(name.length <= 80 + 4, "the long prefix is shortened: " + name);
+    assert.ok(!name.includes(longId), "the full prefix is not used: " + name);
+    assert.ok(name.endsWith(".png"), name);
   });
 
-  await test("extensionOfMime: inline files use their mime type, not always .mp4", async () => {
-    for (const [mime, ext] of [["image/png", ".png"], ["image/jpeg", ".jpg"], ["image/webp", ".webp"], ["video/webm", ".webm"], ["audio/mpeg", ".mp3"]]) {
-      const h = host({ approval: "on", pollAnswer: () => new Promise(() => {}) });
-      h.secrets.set("nyx.google.apiKey", SECRET);
-      h.http.FetchAsync = async () => ({
-        ok: true,
-        status: 200,
-        text: JSON.stringify({
-          id: "inter_mime",
-          status: "completed",
-          outputs: [{ mime_type: mime, data: "AAAA" }],
-        }),
+  await test("retired providers: every provider tool answers with a clear error and never touches stored keys", async () => {
+    const toolNames = [
+      "nyx_media_key_status",
+      "nyx_media_delete_key",
+      "nyx_media_check_key",
+      "nyx_media_generate",
+      "nyx_media_job_status",
+      "nyx_media_download",
+      "nyx_media_watch",
+      "nyx_media_build_request",
+    ];
+    for (const retired of ["openai", "google"]) {
+      for (const name of toolNames) {
+        const h = host({ pollAnswer: () => ({ ok: true, status: 200, text: completed }) });
+        h.secrets.set("nyx." + retired + ".apiKey", SECRET);
+        const args = { provider: retired };
+        if (name === "nyx_media_job_status" || name === "nyx_media_watch" || name === "nyx_media_download") args.jobId = "old_1";
+        if (name === "nyx_media_download") args.model = "gpt-image-2";
+        if (name === "nyx_media_generate") {
+          Object.assign(args, { kind: "image", model: "gpt-image-2", prompt: "x", confirmSpend: true });
+        }
+        if (name === "nyx_media_build_request") Object.assign(args, { kind: "image", model: "gpt-image-2", prompt: "x" });
+        let caught = null;
+        try {
+          await h.tools[name].call(args);
+        } catch (err) {
+          caught = err;
+        }
+        assert.ok(caught, name + " " + retired + " must throw");
+        assert.ok(/opencode/.test(caught.message), name + " " + retired + ": " + caught.message);
+        assert.ok(/Settings > Providers/.test(caught.message), name + " " + retired + ": " + caught.message);
+        assert.ok(/removed/.test(caught.message), name + " " + retired + ": " + caught.message);
+        assert.strictEqual(h.http.calls.length, 0, name + " sends nothing");
+        assert.strictEqual(h.confirmations.length, 0, name + " asks nothing");
+        assert.strictEqual(h.secrets.get("nyx." + retired + ".apiKey"), SECRET, name + " keeps the old key untouched");
+        assert.ok(!h.runs.some((r) => r && r.env && r.env.NYX_FILE), name + " writes nothing");
+      }
+    }
+  });
+
+  await test("old unfinished openai/google jobs end failed with a short reason and are not polled", async () => {
+    for (const provider of ["openai", "google"]) {
+      const oldJob = {
+        provider: provider,
+        jobId: "old_watch",
+        kind: "image",
+        model: provider === "google" ? "gemini-nano-banana-3" : "gpt-image-2",
+        state: "watching",
+        createdAt: Date.now() - 5000,
+        prompt: "an old job",
+      };
+      const h = host({ jobs: JSON.stringify([oldJob]), pollAnswer: () => ({ ok: true, status: 200, text: completed }) });
+      for (let i = 0; i < 30; i++) await tick();
+      await settleTasks();
+      const job = storedJobs(h).find((one) => one.jobId === "old_watch");
+      assert.ok(job, provider + " old job is kept");
+      assert.strictEqual(job.state, "failed", provider + " old unfinished job ends failed");
+      assert.ok(/opencode/i.test(job.error || job.lastError || ""), provider + " reason names opencode: " + (job.error || job.lastError));
+      assert.ok(!/failed|GET/i.test(h.http.calls.filter((c) => !c.url.endsWith("/balance")).map((c) => c.method).join(",")));
+    }
+  });
+
+  await test("old finished openai/google jobs load, show their name, can be favorited/removed, and Repeat/Retry/Edit only explain", async () => {
+    const view = { Memo: (key, version, fn) => fn() };
+    const labels = (tree) => {
+      const out = [];
+      walk(tree, (node) => {
+        if (typeof node.text === "string") out.push(node.text);
+        if (node.props && typeof node.props.text === "string") out.push(node.props.text);
+        if (node.props && typeof node.props.label === "string") out.push(node.props.label);
       });
-      await h.tools.nyx_media_job_status.call({ provider: "google", jobId: "inter_mime", kind: "video" });
-      const writes = h.runs.filter((r) => r && r.env && r.env.NYX_FILE);
-      assert.strictEqual(writes.length, 1, mime);
-      assert.ok(writes[0].env.NYX_FILE.endsWith(ext), mime + " -> " + writes[0].env.NYX_FILE);
+      return out.join(" | ");
+    };
+    for (const provider of ["openai", "google"]) {
+      const model = provider === "google" ? "gemini-nano-banana-3" : "gpt-image-2";
+      const doneJob = {
+        provider: provider,
+        jobId: "old_done",
+        kind: "image",
+        model: model,
+        state: "completed",
+        createdAt: Date.now() - 20000,
+        finishedAt: Date.now() - 10000,
+        prompt: "an old apple",
+        files: ["D:\\out\\old.png"],
+        artifacts: [CDN],
+        favorite: false,
+        retryRequest: { provider: provider, kind: "image", model: model, prompt: "an old apple", options: {} },
+      };
+      const h = host({ jobs: JSON.stringify([doneJob]), folder: "D:\\out", pollAnswer: () => ({ ok: true, status: 200, text: completed }) });
+      const pending = await h.tools.nyx_media_pending.call({});
+      assert.strictEqual(pending.jobs.length, 1, provider + " old job loads");
+      let tree = h.panels[0].render(view, { width: 380 });
+      const label = provider === "google" ? "Google Gemini" : "OpenAI";
+      assert.ok(labels(tree).includes(label), provider + " label is readable: " + labels(tree).slice(0, 300));
+      const heart = [];
+      walk(tree, (node) => {
+        if (node.type === "iconButton" && node.props && node.props.label === "Mark as favorite") heart.push(node);
+      });
+      assert.ok(heart.length >= 1, "old job can be favorited");
+      heart[0].props.onPress();
+      assert.strictEqual(storedJobs(h).find((j) => j.jobId === "old_done").favorite, true, "favorite stored");
+      tree = h.panels[0].render(view, { width: 380 });
+      assert.ok(labels(tree).includes("Remove from favorites"), "favorited old job can be unfavorited");
+      const details = [];
+      walk(tree, (node) => {
+        if (node.type === "iconButton" && node.props && node.props.label === "Details") details.push(node);
+      });
+      assert.ok(details.length >= 1, "detail opens for an old job");
+      details[0].props.onPress();
+      tree = h.panels[0].render(view, { width: 380 });
+      const button = (text) => {
+        const found = [];
+        walk(tree, (node) => {
+          if (node.type === "button" && node.props && node.props.text === text) found.push(node);
+        });
+        return found;
+      };
+      const toastCount = h.toasts.length;
+      for (const text of ["Repeat", "Edit in Studio"]) {
+        const found = button(text);
+        assert.ok(found.length >= 1, text + " is offered on an old finished job");
+        found[0].props.onPress();
+      }
+      assert.strictEqual(h.toasts.length, toastCount + 2, "Repeat and Edit explain instead of sending");
+      assert.ok(h.toasts.every((t) => t[0] !== "error" || /OpenCode/.test(t[2] || "")), JSON.stringify(h.toasts));
+      assert.strictEqual(storedJobs(h).length, 1, "nothing drafted");
+      button("Back")[0].props.onPress();
+      tree = h.panels[0].render(view, { width: 380 });
+      const trash = [];
+      walk(tree, (node) => {
+        if (node.type === "iconButton" && node.props && node.props.label === "Delete files") trash.push(node);
+      });
+      assert.ok(trash.length >= 1, "old job files can be deleted");
+      trash[0].props.onPress();
+      tree = h.panels[0].render(view, { width: 380 });
+      const confirmDelete = button("Move to Recycle Bin");
+      assert.ok(confirmDelete.length >= 1, "delete asks first");
+      confirmDelete[0].props.onPress();
+      await settleTasks();
+      assert.strictEqual(storedJobs(h).length, 0, "deleted old job leaves the list");
+      assert.strictEqual(h.http.calls.filter((c) => !c.url.endsWith("/balance")).length, 0, "nothing was sent");
+
+      const failedJob = {
+        provider: provider,
+        jobId: "old_failed",
+        kind: "image",
+        model: model,
+        state: "failed",
+        createdAt: Date.now() - 15000,
+        finishedAt: Date.now() - 12000,
+        prompt: "an old pear",
+        error: "old error",
+        retryRequest: { provider: provider, kind: "image", model: model, prompt: "an old pear", options: {} },
+      };
+      const hf = host({ jobs: JSON.stringify([failedJob]), pollAnswer: () => ({ ok: true, status: 200, text: completed }) });
+      const failedTree = hf.panels[0].render(view, { width: 380 });
+      const retry = [];
+      walk(failedTree, (node) => {
+        if (node.type === "iconButton" && node.props && node.props.label === "Retry generation") retry.push(node);
+      });
+      assert.ok(retry.length >= 1, "Retry is offered on an old failed job");
+      const beforeRetry = hf.toasts.length;
+      retry[0].props.onPress();
+      assert.strictEqual(hf.toasts.length, beforeRetry + 1, "Retry explains");
+      assert.ok(/OpenCode/.test(hf.toasts[hf.toasts.length - 1][2] || ""));
+      assert.strictEqual(hf.http.calls.filter((c) => !c.url.endsWith("/balance")).length, 0, "Retry sent nothing");
     }
   });
 

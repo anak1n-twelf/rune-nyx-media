@@ -471,7 +471,7 @@ server.listen(0, "127.0.0.1", async () => {
     assert.strictEqual(state.posts, 0);
   });
 
-  await test("openai: no job to check, so the create is refused before any request", async () => {
+  await test("openai: the retired provider is refused before any request", async () => {
     reset();
     await reject(
       () =>
@@ -479,7 +479,7 @@ server.listen(0, "127.0.0.1", async () => {
           { provider: "openai", kind: "image", model: "gpt-image-2", prompt: "a fern", confirmSpend: true },
           KEY,
         ),
-      /answers in the POST/,
+      /unknown provider/,
     );
     assert.strictEqual(state.posts, 0);
   });

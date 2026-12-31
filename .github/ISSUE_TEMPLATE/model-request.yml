@@ -6,7 +6,7 @@ body:
     id: provider
     attributes:
       label: Provider
-      placeholder: "reAPI, CometAPI, OpenAI or a new one"
+      placeholder: "reAPI, CometAPI, BeatAPI or a new one"
     validations:
       required: true
   - type: input

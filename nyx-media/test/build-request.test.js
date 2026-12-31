@@ -507,20 +507,6 @@ test("cometapi video kling-4.5: model-routes with the id in the path and a 480p 
   assert.throws(() => build("cometapi", "video", "kling-4-0-flash", "x"), /only kling-4.5 is wired/);
 });
 
-test("openai image: b64_json family, no response_format, no poll", () => {
-  const r = build("openai", "image", "gpt-image-2", "a quiet street", { size: "1024x1024", quality: "medium" });
-  assert.strictEqual(r.url, "https://api.openai.com/v1/images/generations");
-  assert.deepStrictEqual(r.body, {
-    model: "gpt-image-2",
-    prompt: "a quiet street",
-    size: "1024x1024",
-    quality: "medium",
-  });
-  assert.strictEqual(r.body.response_format, undefined);
-  assert.strictEqual(r.poll, null);
-  assert.throws(() => build("openai", "image", "gpt-image-1", "x"), /closed/);
-});
-
 test("errors: unknown provider, kind, model, option and a missing prompt", () => {
   assert.throws(() => build("dalle", "image", "x", "x"), /unknown provider/);
   assert.throws(() => build("reapi", "audio", "x", "x"), /unknown kind/);
@@ -528,7 +514,8 @@ test("errors: unknown provider, kind, model, option and a missing prompt", () =>
   assert.throws(() => build("cometapi", "video", "kling-v9", "x", { image: "https://example.com/a.png" }), /image2video/);
   assert.throws(() => build("reapi", "image", "gpt-image-2.4", "x", { n: 4 }), /unknown option "n"/);
   assert.throws(() => build("reapi", "image", "gpt-image-2.4", "   "), /prompt/);
-  assert.throws(() => build("openai", "video", "sora", "x"), /images only/);
+  assert.throws(() => build("openai", "image", "gpt-image-2", "x"), /unknown provider/);
+  assert.throws(() => build("google", "image", "gemini-nano-banana-3", "x"), /unknown provider/);
 });
 
 test("references: only public HTTPS hosts pass, private or credentialed hosts are refused", () => {
@@ -562,7 +549,7 @@ test("redaction: no builder result carries a key, only the placeholder", () => {
   const results = [
     build("reapi", "image", "nano-banana-2.1", "x"),
     build("cometapi", "image", "seedream-5-0-pro-260628", "x"),
-    build("openai", "image", "gpt-image-2", "x"),
+    build("beatapi", "image", "mj-v9", "x"),
   ];
   for (const r of results) {
     assert.strictEqual(r.headers.Authorization, "Bearer <redacted>");

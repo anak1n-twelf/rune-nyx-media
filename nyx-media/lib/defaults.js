@@ -56,18 +56,19 @@ function normalize(raw) {
   return out;
 }
 
-function resolveGlobal(defaults, kind) {
+// The model for a kind when none is named: the one chosen in Settings, else the last one used, else the first that can
+// run here (OpenCode's first: it needs no key). ready(provider) says what can run; without any, it is as if all could.
+function resolveGlobal(defaults, kind, ready, last) {
+  const can = (one) => typeof ready !== "function" || ready(one.provider);
   const global = isObject(defaults) && isObject(defaults.global) ? defaults.global : null;
-  const item = global && isObject(global[kind]) ? global[kind] : null;
-  if (item) {
-    const entry = catalog.catalogEntry({ provider: item.provider, kind: kind, model: item.model });
-    if (entry) return { provider: entry.provider, model: entry.model };
-  }
+  const wanted = [global && global[kind], last]
+    .filter(isObject)
+    .map((item) => catalog.catalogEntry({ provider: item.provider, kind: kind, model: item.model }))
+    .filter(Boolean);
   const entries = catalog.listCatalog({ kind: kind });
-  if (entries.length > 0) {
-    return { provider: entries[0].provider, model: entries[0].model };
-  }
-  return { provider: "", model: "" };
+  const usable = entries.filter(can);
+  const found = wanted.find(can) || usable.find((one) => one.provider === "opencode") || usable[0] || wanted[0] || entries[0];
+  return found ? { provider: found.provider, model: found.model } : { provider: "", model: "" };
 }
 
 function resolveForProvider(defaults, provider, kind) {

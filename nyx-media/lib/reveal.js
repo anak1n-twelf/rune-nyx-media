@@ -5,7 +5,8 @@
 // decoration of it. The order comes from soft noise seeded by the job id, so every job grows its own pattern.
 //
 // create({ images, now }) -> { draw(key, spec), sweep() }
-//   spec: { seed, w, h, pitch, percent, clear: { rx, ry }, dark }
+//   spec: { seed, w, h, pitch, percent, clear: { rx, ry }, dark }, or for the chat { look: "dots", boxes: [{ x, y, w, h }] }
+//   plain dots that grow, inside the boxes only, with the resting ones in the same image (`clear` is then optional).
 //   draw() answers { base, lit, next, warm } or null. next = the cells about to light, which the panel pulses;
 //   warm = the ids of the coming frame, to be drawn almost invisible.
 
@@ -62,6 +63,7 @@ function rgb(color) {
 
 // Every visible cell in the order it lights. An ellipse in the middle stays empty, so the text over it reads well.
 function layoutOf(spec) {
+  if (spec.look === "dots") return dotLayoutOf(spec);
   const seed = hashOf(spec.seed);
   const pitch = spec.pitch;
   const cols = Math.max(1, Math.floor(spec.w / pitch));
@@ -90,6 +92,55 @@ function layoutOf(spec) {
   }
   cells.sort((a, b) => a.order - b.order);
   return cells;
+}
+
+// The dots of the chat, box by box. Each box fills at the same pace with a pattern of its own.
+function dotLayoutOf(spec) {
+  const all = [];
+  spec.boxes.forEach((box, n) => {
+    const seed = hashOf(spec.seed + "#" + n);
+    const cols = Math.max(1, Math.floor(box.w / spec.pitch));
+    const rows = Math.max(1, Math.floor(box.h / spec.pitch));
+    const cells = [];
+    for (let row = 0; row < rows; row++) {
+      for (let col = 0; col < cols; col++) {
+        const x = box.x + (box.w - cols * spec.pitch) / 2 + (col + 0.5) * spec.pitch;
+        const y = box.y + (box.h - rows * spec.pitch) / 2 + (row + 0.5) * spec.pitch;
+        // In a tile of the panel the percentage stands in the middle.
+        if (spec.clear && Math.hypot((x - spec.w / 2) / spec.clear.rx, (y - spec.h / 2) / spec.clear.ry) < 1) continue;
+        cells.push({
+          x: x,
+          y: y,
+          order: noiseAt(seed, col / 5, row / 5) + 0.75 * randomAt(seed + 7, col, row),
+        });
+      }
+    }
+    cells.sort((a, b) => a.order - b.order);
+    cells.forEach((cell, i) => all.push({ x: cell.x, y: cell.y, order: i / cells.length }));
+  });
+  return all.sort((a, b) => a.order - b.order);
+}
+
+// A dot takes this share of the way to grow from its resting size.
+const GROW_SHARE = 0.08;
+const DOT_REST = 0.9;
+// An image larger than this many pixels is drawn at a lower scale: the host shares 32 MB among every plugin.
+const DOT_PIXELS = 400000;
+
+function dotSvg(spec, cells, onlyNext) {
+  const fill = spec.dark ? "#ededed" : "#171717";
+  const top = spec.pitch * 0.27;
+  const at = (Math.min(100, Math.max(0, spec.percent)) / 100) * (1 + GROW_SHARE);
+  const scale = Math.min(2, Math.sqrt(DOT_PIXELS / Math.max(1, spec.w * spec.h)));
+  const body = cells
+    .map((cell) => {
+      const on = Math.min(1, Math.max(0, (at - cell.order) / GROW_SHARE));
+      if (onlyNext && !(cell.order >= at && cell.order < at + NEXT_SHARE)) return "";
+      const size = onlyNext ? 0.5 : on;
+      return `<circle cx="${cell.x.toFixed(1)}" cy="${cell.y.toFixed(1)}" r="${(DOT_REST + (top - DOT_REST) * size).toFixed(2)}" fill-opacity="${(onlyNext ? 0.7 : 0.18 + 0.62 * on).toFixed(2)}"/>`;
+    })
+    .join("");
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${Math.round(spec.w * scale)}" height="${Math.round(spec.h * scale)}" viewBox="0 0 ${spec.w} ${spec.h}"><g fill="${fill}">${body}</g></svg>`;
 }
 
 function litCount(total, percent) {
@@ -192,6 +243,7 @@ function create(deps) {
     if (!images || typeof images.FromSvg !== "function") {
       return null;
     }
+    const plain = spec.look === "dots";
     const place = [key, spec.seed, spec.w, spec.h].join("|");
     const id = place + (spec.dark ? "|d" : "|l");
     // A theme change replaces the field at once: waiting for the old one to idle would leave no room for the new one.
@@ -213,7 +265,7 @@ function create(deps) {
       if (streams.size >= MAX_STREAMS) {
         return null;
       }
-      stream = { base: fromSvg(baseSvg(spec, cells)), shown: null, flight: null, retired: null, used: 0 };
+      stream = { base: plain ? null : fromSvg(baseSvg(spec, cells)), shown: null, flight: null, retired: null, used: 0 };
       streams.set(id, stream);
     }
     stream.used = now();
@@ -224,8 +276,8 @@ function create(deps) {
     }
     // One frame decodes at a time while the last one stays on screen, so a step never blinks.
     if (!stream.flight && !stream.retired && (!stream.shown || stream.shown.percent !== percent)) {
-      const lit = fromSvg(litSvg(spec, cells));
-      const next = fromSvg(nextSvg(spec, cells));
+      const lit = fromSvg(plain ? dotSvg(spec, cells, false) : litSvg(spec, cells));
+      const next = fromSvg(plain ? dotSvg(spec, cells, true) : nextSvg(spec, cells));
       if (lit !== null && next !== null) {
         stream.flight = { percent: percent, lit: lit, next: next, at: null };
       } else {
@@ -262,4 +314,4 @@ function create(deps) {
   return { draw, sweep };
 }
 
-module.exports = { create, layoutOf, litCount, litSvg, nextSvg, baseSvg };
+module.exports = { create, layoutOf, litCount, litSvg, nextSvg, baseSvg, dotSvg };

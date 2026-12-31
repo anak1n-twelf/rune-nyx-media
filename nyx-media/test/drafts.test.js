@@ -8,6 +8,8 @@
 
 const assert = require("assert");
 const watch = require("../lib/watch");
+// The limit the tests work with: the real one takes thousands of jobs.
+const CAP = 60;
 
 let passed = 0;
 let failed = 0;
@@ -65,7 +67,7 @@ function harness(options) {
       state.notified.push(job.state);
     },
   };
-  const watcher = watch.create(deps);
+  const watcher = watch.create(Object.assign({ historyMax: CAP }, deps));
   return {
     watcher,
     state,
@@ -289,7 +291,7 @@ function harness(options) {
         request: { kind: "image", model: "m", prompt: "sending me", options: {} },
       },
     ];
-    for (let i = 0; i < watch.HISTORY_MAX; i++) {
+    for (let i = 0; i < CAP; i++) {
       saved.push({ provider: "reapi", jobId: "done" + i, state: "completed", createdAt: 1 });
     }
     // 52 jobs are stored; the new draft makes 53, trimmed back to HISTORY_MAX.
@@ -300,7 +302,7 @@ function harness(options) {
     assert.ok(ids.includes("draft-sending"), "the draft being sent is kept");
     assert.ok(!ids.includes("done0") && !ids.includes("done1") && !ids.includes("done2"), "the oldest finished jobs go first");
     assert.ok(ids.includes("done3"));
-    assert.strictEqual(ids.length, watch.HISTORY_MAX);
+    assert.strictEqual(ids.length, CAP);
   });
 
   await test("clearFinished and remove: finished jobs go, drafts in approval or sending stay", () => {

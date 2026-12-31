@@ -8,13 +8,13 @@
 // boolean true. nyx_media_job_status reads a job with ONE GET and never waits. Neither downloads a file.
 // The tool call budget of the host (30 to 45 s) is why a create returns immediately.
 //
-// Settings › Nyx Media (lib/settings.js): one section per provider with a secure field, Save, the stored
+// Settings › Nyx Studio (lib/settings.js): one section per provider with a secure field, Save, the stored
 // status, Delete and Check. It writes through the same Secrets calls, names and value rule as the tools
 // below, and the value is never displayed.
 //
 // Tools on the app's client MCP server:
 // - nyx_media_key_status / nyx_media_delete_key: the OS keyring through Rune's Secrets service, namespaced per
-//   plugin. A value is checked and deleted, never returned. A key is only entered in Settings › Nyx Media, never
+//   plugin. A value is checked and deleted, never returned. A key is only entered in Settings › Nyx Studio, never
 //   through a tool, so it never passes through the chat.
 // - nyx_media_build_request: the pure builders in lib/providers.js, which need no key.
 // - nyx_media_check_key: one free validation GET per provider, through lib/check.js and lib/http.js.
@@ -25,7 +25,7 @@
 // global fetch; lib/http.js keeps its fetch path as a fallback. UNVERIFIED: that the host Http service answers
 // the Check GET in a real Rune run (the shape is the one go-usage uses), and what a provider answers a valid
 // key. Only the unauthenticated answer of each endpoint was checked, without a key.
-// UNVERIFIED (milestone 3): that the Settings page appears under Nyx Media and that ui.field, ui.button and
+// UNVERIFIED (milestone 3): that the Settings page appears under Nyx Studio and that ui.field, ui.button and
 // the redraw after Save, Delete or Check render in Rune. Rune is not started for this milestone; the page tree
 // and the keyring calls are covered by test/settings.test.js instead.
 // UNVERIFIED (milestone 6): the live reAPI and CometAPI create and poll answers, the job id field of each
@@ -42,8 +42,9 @@
 const plugin = require("@opencode/plugin");
 const providers = require("./lib/providers");
 const check = require("./lib/check");
+const http = require("./lib/http");
 const generate = require("./lib/generate");
-const codexMod = require("./lib/codex");
+const opencode = require("./lib/opencode");
 const download = require("./lib/download");
 const balance = require("./lib/balance");
 const settingsPage = require("./lib/settings");
@@ -51,12 +52,25 @@ const watch = require("./lib/watch");
 const scan = require("./lib/scan");
 const panel = require("./lib/panel");
 const playerMod = require("./lib/player");
+const agentMod = require("./lib/agent");
 const previews = require("./lib/previews");
 const catalog = require("./lib/catalog");
 const presets = require("./lib/presets");
+const creatorMod = require("./lib/creator");
+const modeMod = require("./lib/mode");
 const studioMod = require("./lib/studio");
 const defaultsMod = require("./lib/defaults");
+const inlineMod = require("./lib/inline");
+const followups = require("./lib/followups");
+const prices = require("./lib/prices");
+const fields = require("./lib/fields");
+const sref = require("./lib/sref");
+const custom = require("./lib/custom");
+const trouble = require("./lib/trouble");
+const speech = require("./lib/speech");
+const botsKeysMod = require("./lib/bots-keys");
 const ui = require("@opencode/ui");
+const markMod = require("./lib/mark");
 
 // The tool-call budget the host allows is 30 to 45 s (measured); everything in one call stays under this.
 const CALL_BUDGET_MS = 25000;
@@ -98,7 +112,25 @@ function checkValue(text) {
   return value;
 }
 
+// Providers this plugin used to talk to directly. Their models now come from OpenCode's own providers.
+const RETIRED_PROVIDERS = ["openai", "google"];
+
+function isRetiredProvider(value) {
+  return typeof value === "string" && RETIRED_PROVIDERS.includes(value);
+}
+
+function retiredProviderMessage(value) {
+  const label = value === "google" ? "Google Gemini" : "OpenAI";
+  return (
+    `provider ${JSON.stringify(value)} was removed from Nyx Studio. ${label} now lives in OpenCode: ` +
+    `use provider "opencode" and connect it in OpenCode's Settings > Providers. Nothing was sent.`
+  );
+}
+
 function providerOf(value) {
+  if (isRetiredProvider(value)) {
+    throw new Error(retiredProviderMessage(value));
+  }
   if (typeof value !== "string" || !PROVIDER_LIST.includes(value)) {
     throw new Error(`provider must be one of ${PROVIDER_LIST.join(", ")}; got ${JSON.stringify(value)}`);
   }
@@ -119,7 +151,7 @@ function secretName(provider) {
 const PROVIDER_SCHEMA = {
   type: "string",
   enum: PROVIDER_LIST,
-  description: "reapi, cometapi, openai or google.",
+  description: "reapi, cometapi, beatapi, opencode, custom (the user's own OpenAI-compatible image server, set in Settings), or for speech elevenlabs, xai or fishaudio. openai and google are retired and answer with an error.",
 };
 
 module.exports = plugin.defineWindow((ctx) => {
@@ -148,8 +180,40 @@ module.exports = plugin.defineWindow((ctx) => {
     return service || null;
   }
 
-  function secrets() {
+  // A voice key that is not stored here may be one the user gave to Bots (lib/bots-keys.js).
+  const fromBots = {};
+  const botsKeys = botsKeysMod.create({
+    process: serviceOrNull("Process"),
+    dataDir: () => {
+      const app = serviceOrNull("App");
+      return app && typeof app.PluginDataDir === "function" ? app.PluginDataDir() : "";
+    },
+    wait: (seconds, then) => {
+      if (taskApi) taskApi.spawn(async () => (await taskApi.wait(seconds), then()));
+    },
+  });
+
+  // The keyring, with those keys behind the ones stored in it. Only reading sees them.
+  function keysOrNull() {
     const service = secretsOrNull();
+    if (!service) return null;
+    return {
+      GetAsync: async (name) => {
+        const own = await service.GetAsync(name);
+        const provider = PROVIDER_LIST.find((one) => botsKeys.has(one) && secretName(one) === name);
+        if (!provider) return own;
+        const stored = typeof own === "string" && own !== "";
+        const value = stored ? own : await botsKeys.get(provider);
+        fromBots[provider] = !stored && value !== "";
+        return value;
+      },
+      SetAsync: (name, value) => service.SetAsync(name, value),
+      DeleteAsync: (name) => service.DeleteAsync(name),
+    };
+  }
+
+  function secrets() {
+    const service = keysOrNull();
     if (!service) {
       throw new Error("the Secrets service is unavailable, so no key can be stored or read");
     }
@@ -170,6 +234,7 @@ module.exports = plugin.defineWindow((ctx) => {
   const storeService = serviceOrNull("Store");
   const appService = serviceOrNull("App");
   const systemService = serviceOrNull("System");
+  const menuService = serviceOrNull("Menu");
 
   function downloadsDir() {
     try {
@@ -287,7 +352,6 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function saveArtifactsNow(urls, prefix, budgetMs, opts) {
-    const google = opts.provider === "google";
     return download.downloadAll(
       {
         urls: urls,
@@ -297,9 +361,6 @@ module.exports = plugin.defineWindow((ctx) => {
         budgetSec: Math.floor(budgetMs / 1000),
         echPrograms: download.echPrograms(downloadsDir()),
         only: opts.only,
-        // Google serves its videos only with the key, from a path with no file extension.
-        googleKey: google ? await secrets().GetAsync(secretName("google")) : undefined,
-        defaultExt: google ? ".mp4" : undefined,
       },
       { process: processService },
     );
@@ -385,6 +446,20 @@ module.exports = plugin.defineWindow((ctx) => {
   function refreshBalanceLater(provider) {
     if (page && typeof page.refreshBalance === "function") {
       page.refreshBalance(provider).catch(() => {});
+    }
+  }
+
+  // Reads the live OpenCode model list through the host Server service and hands it to the catalog. Called at
+  // startup, from the Settings Refresh button, and from the OpenCode key check. Never throws.
+  async function refreshOpenCodeModels() {
+    try {
+      const listed = await opencode.list(serverService);
+      if (listed.ok) {
+        catalog.setOpenCodeModels(listed.models);
+      }
+      return listed;
+    } catch (err) {
+      return { ok: false, status: 0, error: err && err.message ? err.message : String(err), models: [] };
     }
   }
 
@@ -500,7 +575,7 @@ module.exports = plugin.defineWindow((ctx) => {
     return next;
   }
 
-  // Composer pill: "on" (the default) shows the Nyx Media pill above the composer, "off" hides it by returning
+  // Composer pill: "on" (the default) shows the Nyx Studio pill above the composer, "off" hides it by returning
   // null from its show. Anything that is not "off" reads as on, so an older store without the key keeps the pill.
   let showComposerPillValue = null;
   let showComposerPillMemory = "on";
@@ -595,6 +670,81 @@ module.exports = plugin.defineWindow((ctx) => {
     return next;
   }
 
+  // A plain on/off setting, on until it is turned off.
+  function onOff(name) {
+    let value = null;
+    let memory = "on";
+    try {
+      value = storeService ? storeService.Value(name, "on") : null;
+    } catch (err) {
+      value = null;
+    }
+    return {
+      get: () => {
+        try {
+          return (value ? value.Get() : memory) === "off" ? "off" : "on";
+        } catch (err) {
+          return memory;
+        }
+      },
+      set: (next) => {
+        memory = next === "off" ? "off" : "on";
+        if (value) value.Set(memory);
+        if (changedSignal) changedSignal.Fire();
+      },
+    };
+  }
+  const chatGallery = onOff("chatGallery");
+  const agentNotice = onOff("agentNotice");
+  const sessionsService = serviceOrNull("Sessions");
+  const serverService = serviceOrNull("Server");
+  const timelineService = serviceOrNull("Timeline");
+
+  function sessionOf(id) {
+    try {
+      return sessionsService && typeof sessionsService.Get === "function" ? sessionsService.Get(id) || null : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  // The agent is told only where the host lets the plugin write to the chat's server.
+  function canTellAgent() {
+    return Boolean(taskApi && serverService && typeof serverService.RequestAsync === "function") && agentNotice.get() === "on";
+  }
+
+  const agent = agentMod.create({
+    enabled: canTellAgent,
+    inChat: () => chatGallery.get() === "on",
+    list: () => (watcher ? watcher.list() : []),
+    parentOf: (id) => {
+      const session = sessionOf(id);
+      return (session && session.parentId) || "";
+    },
+    label: (jobs) => {
+      if (jobs.length > 1) {
+        return say("agent.many", { count: jobs.length }, `${jobs.length} generations finished`);
+      }
+      const job = jobs[0];
+      const name = job.model || job.provider;
+      if (job.state === "completed") {
+        const count = (job.files || []).length;
+        return say("agent.done", { name: name, count: count }, `${name} finished: ${count} file(s)`);
+      }
+      return job.state === "cancelled"
+        ? say("agent.cancelled", { name: name }, `${name} was cancelled`)
+        : say("agent.ended", { name: name }, `${name} did not finish`);
+    },
+    post: async (id, body) => {
+      const session = sessionOf(id);
+      const options = session && session.serverId ? { server: session.serverId } : undefined;
+      await serverService.RequestAsync("POST", "/api/session/" + serverService.EncodeUri(id) + "/synthetic", body, options);
+    },
+    spawn: (fn) => taskApi.spawn(fn),
+    wait: (seconds) => taskApi.wait(seconds),
+    now: () => Date.now(),
+  });
+
   function say(key, args, fallback) {
     if (page && typeof page.t === "function") {
       const text = page.t(key, args);
@@ -606,12 +756,13 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function announce(job) {
+    agent.settled(job);
     const name = job.model || job.jobId;
     let title;
     let body;
     if (job.state === "completed") {
       const count = Array.isArray(job.files) ? job.files.length : 0;
-      title = say("watch.done", { model: name }, `Nyx Media: ${name} is ready`);
+      title = say("watch.done", { model: name }, `Nyx Studio: ${name} is ready`);
       if (count > 0) {
         body = say("watch.files", { count: count, folder: job.folder || "" }, `${count} file(s) saved in ${job.folder}`);
         if (job.downloadError) {
@@ -623,14 +774,14 @@ module.exports = plugin.defineWindow((ctx) => {
         body = say("watch.linksOnly", {}, "Finished. Read the result with nyx_media_pending.");
       }
     } else if (job.state === "failed") {
-      title = say("watch.failed", { model: name }, `Nyx Media: ${name} failed`);
-      body = job.error || "";
+      title = say("watch.failed", { model: name }, `Nyx Studio: ${name} failed`);
+      body = trouble.words(job, say);
     } else if (job.state === "unknown") {
-      title = say("watch.unknown", { model: name }, `Nyx Media: no confirmation for ${name}`);
-      body = job.error || "";
+      title = say("watch.unknown", { model: name }, `Nyx Studio: no confirmation for ${name}`);
+      body = trouble.words(job, say);
     } else {
-      title = say("watch.stopped", { model: name }, `Nyx Media: stopped watching ${name}`);
-      body = job.error || "";
+      title = say("watch.stopped", { model: name }, `Nyx Studio: stopped watching ${name}`);
+      body = trouble.words(job, say);
     }
     if (notificationsService && typeof notificationsService.Notify === "function") {
       notificationsService.Notify({ title: title, body: body, sound: true });
@@ -715,6 +866,7 @@ module.exports = plugin.defineWindow((ctx) => {
             }
           },
           read: readJobs,
+          size: () => (jobsText || "").length,
           set: (list) => {
             const text = JSON.stringify(list);
             jobsWritten = text;
@@ -735,6 +887,18 @@ module.exports = plugin.defineWindow((ctx) => {
           if (!job || job.provider === "local") {
             return { status: "completed" };
           }
+          // Old jobs of the retired providers end as failed instead of being polled forever.
+          if (isRetiredProvider(job.provider)) {
+            return { status: "failed", note: retiredProviderMessage(job.provider) };
+          }
+          // OpenCode needs no key: its status comes from the host Server service.
+          if (job.provider === "opencode") {
+            return generate.jobStatus(
+              { provider: job.provider, jobId: job.jobId, model: job.model, kind: job.kind },
+              "",
+              { http: hostHttp, server: serverService },
+            );
+          }
           const value = await secrets().GetAsync(secretName(job.provider));
           if (typeof value !== "string" || value.length === 0) {
             throw new Error(`no ${job.provider} key is stored`);
@@ -751,8 +915,18 @@ module.exports = plugin.defineWindow((ctx) => {
           }
           const artifacts = Array.isArray(outcome.artifacts) ? outcome.artifacts : [];
           const inline = Array.isArray(outcome.inline) ? outcome.inline : [];
+          const blobs = Array.isArray(outcome.blobs) ? outcome.blobs : [];
           const prefix = job.provider + "-" + job.jobId;
           const saved = await saveForJob(job.provider, artifacts, prefix, BACKGROUND_SAVE_MS, only);
+          if (blobs.length > 0) {
+            const got = await saveOpenCodeBlobs(blobs, prefix, artifacts.length);
+            return {
+              folder: got.folder || saved.folder,
+              files: (saved.files || []).concat(got.files),
+              missing: saved.missing,
+              error: saved.error || got.error,
+            };
+          }
           if (inline.length === 0) {
             return saved;
           }
@@ -786,6 +960,163 @@ module.exports = plugin.defineWindow((ctx) => {
     // A window that closes gives its claims back: another one goes on with its jobs.
     if (claimsValue && claimsValue.Changed && typeof claimsValue.Changed.Connect === "function") {
       claimsValue.Changed.Connect(() => watcher.resume());
+    }
+  }
+
+  // Media history records: one small JSON record per completed non-local job in
+  // <downloadFolder>/.nyx-media/. Saves run in background tasks and never fail the job. The first start
+  // after the update writes any missing records in one background pass.
+  {
+    const library = require("./lib/library");
+    const signatures = new Map();
+    const queue = new Map();
+    let flushing = false;
+    const recordKey = (job) => job.provider + ":" + job.jobId;
+    const eligible = (job) =>
+      Boolean(job) &&
+      job.provider !== "local" &&
+      job.state === "completed" &&
+      Array.isArray(job.files) &&
+      job.files.length > 0 &&
+      !job.downloadError &&
+      !job.saveState;
+    const recordFor = (job) => {
+      try {
+        return library.recordOf(job);
+      } catch (err) {
+        return null;
+      }
+    };
+    const flush = () => {
+      if (flushing || queue.size === 0 || !taskApi || !processService || typeof processService.RunAsync !== "function") {
+        return;
+      }
+      flushing = true;
+      taskApi.spawn(async () => {
+        try {
+          while (queue.size > 0) {
+            const items = Array.from(queue.values());
+            queue.clear();
+            let folder = "";
+            try {
+              folder = downloads.folder();
+            } catch (err) {
+              folder = "";
+            }
+            if (folder === "") {
+              for (const item of items) signatures.delete(item.key);
+              continue;
+            }
+            for (const item of items) {
+              try {
+                await library.saveRecord(folder, item.job, processService);
+              } catch (err) {
+                signatures.delete(item.key);
+                marks.delete(item.key);
+              }
+            }
+          }
+        } finally {
+          flushing = false;
+          if (queue.size > 0) flush();
+        }
+      });
+    };
+    const marks = new Map();
+    const queueChanged = (list) => {
+      if (!Array.isArray(list)) return;
+      for (const job of list) {
+        if (!eligible(job)) continue;
+        // What a finished job can still change; the record itself is only made when one of these did.
+        const key = recordKey(job);
+        const mark = [job.finishedAt, job.files.join("<"), job.favorite === true, (job.artifacts || []).length, job.sessionId || ""].join("|");
+        if (marks.get(key) === mark) continue;
+        marks.set(key, mark);
+        const record = recordFor(job);
+        if (!record) continue;
+        let sig = "";
+        try {
+          sig = JSON.stringify(record);
+        } catch (err) {
+          continue;
+        }
+        const waiting = queue.get(key);
+        if (signatures.get(key) === sig && (!waiting || waiting.sig === sig)) continue;
+        signatures.set(key, sig);
+        queue.set(key, { key: key, sig: sig, job: job });
+      }
+      flush();
+    };
+    if (watcher && taskApi && processService && typeof processService.RunAsync === "function") {
+      watcher.onChange(() => {
+        try {
+          queueChanged(watcher.list());
+        } catch (err) {
+          // A record failure must never fail the job or its redraw.
+        }
+      });
+      let initial = [];
+      try {
+        initial = watcher.list();
+      } catch (err) {
+        initial = [];
+      }
+      if (Array.isArray(initial) && initial.some(eligible)) {
+        taskApi.spawn(async () => {
+          try {
+            let folder = "";
+            try {
+              folder = downloads.folder();
+            } catch (err) {
+              folder = "";
+            }
+            if (folder === "") return;
+            let current = [];
+            try {
+              current = watcher.list();
+            } catch (err) {
+              current = [];
+            }
+            const pending = (Array.isArray(current) ? current : []).filter(eligible);
+            if (pending.length === 0) return;
+            const known = new Set();
+            try {
+              const records = await library.readRecords(folder, processService);
+              for (const record of records) {
+                if (record && typeof record.provider === "string" && typeof record.jobId === "string") {
+                  known.add(record.provider + ":" + record.jobId);
+                }
+              }
+            } catch (err) {
+              // No records could be read: write what is missing.
+            }
+            for (const job of pending) {
+              if (!eligible(job)) continue;
+              const record = recordFor(job);
+              if (!record) continue;
+              const key = recordKey(job);
+              let sig = "";
+              try {
+                sig = JSON.stringify(record);
+              } catch (err) {
+                continue;
+              }
+              if (known.has(key) || signatures.has(key)) {
+                if (!signatures.has(key)) signatures.set(key, sig);
+                continue;
+              }
+              signatures.set(key, sig);
+              try {
+                await library.saveRecord(folder, job, processService);
+              } catch (err) {
+                signatures.delete(key);
+              }
+            }
+          } catch (err) {
+            // A failed backfill is retried on the next start.
+          }
+        });
+      }
     }
   }
   // ---------------------------------------------------------------------------------------------------------
@@ -822,6 +1153,8 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
   const changedSignal = typeof ctx.CreateSignal === "function" ? ctx.CreateSignal() : null;
+  // Scrolling and hovering in the gallery: only the gallery hears it.
+  const scrollSignal = typeof ctx.CreateSignal === "function" ? ctx.CreateSignal() : null;
   const clockSignal = typeof ctx.CreateSignal === "function" ? ctx.CreateSignal() : null;
   let disposed = false;
   if (ctx.Disposing && typeof ctx.Disposing.Connect === "function") {
@@ -950,17 +1283,13 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
-  // The shape preset the panel is currently filtered to ("" when none or custom), for validated drafts.
-  function currentPanelPreset() {
-    try {
-      const id = panelPrefs.get().preset;
-      return typeof id === "string" && id !== "" && id !== "custom" && presets.getPreset(id) ? id : "";
-    } catch (err) {
-      return "";
-    }
+  const requestImage = previews.create(taskApi, processService, () => disposed, serviceOrNull("App"));
+  if (taskApi) {
+    taskApi.spawn(async () => {
+      await taskApi.wait(20);
+      await requestImage.trim();
+    });
   }
-
-  const requestImage = previews.create(taskApi, processService, () => disposed);
 
   // Deletes a job's saved files by moving them to the Recycle Bin, never erasing them. Each path must sit inside
   // the download folder: one path outside it refuses the whole request. The paths travel in an environment
@@ -1013,6 +1342,13 @@ module.exports = plugin.defineWindow((ctx) => {
       answer(false);
       return;
     }
+    // The record kept beside them (the whole prompt, the options) goes with the last of a job's files.
+    const library = require("./lib/library");
+    const gone = new Set(list);    for (const job of watcher ? watcher.list() : []) {
+      if ((job.files || []).length > 0 && job.files.every((path) => gone.has(path))) {
+        list.push(download.joinPath(download.joinPath(folder.replace(/[\\/]+$/, ""), library.RECORD_DIR), library.recordFileName(job.provider, job.jobId)));
+      }
+    }
     taskApi.spawn(async () => {
       let ok = false;
       try {
@@ -1025,6 +1361,9 @@ module.exports = plugin.defineWindow((ctx) => {
         ok = Boolean(output && (output.ok === true || output.code === 0));
       } catch (err) {
         ok = false;
+      }
+      if (ok) {
+        requestImage.forget(list);
       }
       answer(ok);
     });
@@ -1077,7 +1416,7 @@ module.exports = plugin.defineWindow((ctx) => {
     return null;
   }
 
-  // Writes a base64-encoded file returned inline by a provider (Google Gemini, OpenAI, CometAPI) through the
+  // Writes a base64-encoded file returned inline by a provider (CometAPI) through the
   // process's stdin, so a multi-megabyte image never hits Windows' environment or command line limits. The script is
   // constant and the path travels in an environment variable: PowerShell also reads typographic quotes as quotes, so
   // no escaping makes a path safe inside its text.
@@ -1109,7 +1448,21 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function extensionOfMime(mimeType) {
-    const mime = String(mimeType || "").toLowerCase();
+    const mime = String(mimeType || "").toLowerCase().split(";")[0].trim();
+    if (mime.startsWith("audio/")) {
+      const sub = mime.slice(6);
+      if (sub.includes("mpeg") || sub.includes("mp3")) return "mp3";
+      if (sub.includes("wav")) return "wav";
+      if (sub.includes("ogg")) return "ogg";
+      if (sub.includes("opus")) return "opus";
+      if (sub.includes("flac")) return "flac";
+      if (sub.includes("aac")) return "aac";
+      if (sub.includes("mp4") || sub.includes("m4a")) return "m4a";
+      if (sub.includes("wma")) return "wma";
+      if (sub.includes("webm")) return "webm";
+      const clean = sub.replace(/^x-/, "").replace(/[^a-z0-9]/g, "");
+      return clean || "mp3";
+    }
     if (mime.includes("webm")) return "webm";
     if (mime.includes("quicktime")) return "mov";
     if (mime.includes("jpeg") || mime.includes("jpg")) return "jpg";
@@ -1129,17 +1482,20 @@ module.exports = plugin.defineWindow((ctx) => {
     const out = { folder: "", files: [], error: "" };
     const folders = [downloads.folder(), defaultFolder()].filter((path, i, all) => path !== "" && all.indexOf(path) === i);
     if (folders.length === 0) {
-      out.error = "download folder is not set; configure it in Settings › Nyx Media";
+      out.error = "download folder is not set; configure it in Settings › Nyx Studio";
       return out;
     }
     const total = before + items.length;
+    // The same shortening as downloadAll uses, and the folder's own separator.
+    const safePrefix = download.safePart(prefix, "nyx-" + Date.now());
     for (let i = 0; i < items.length; i += 1) {
-      const name = prefix + (total > 1 ? "-" + (before + i + 1) : "") + "." + items[i].ext;
+      const ext = String(items[i].ext || "").replace(/^\.+/, "");
+      const name = safePrefix + (total > 1 ? "-" + (before + i + 1) : "") + (ext ? "." + ext : "");
       let firstError = "";
       let path = "";
       for (const folder of folders) {
         try {
-          path = await writeBase64File(folder.replace(/[\\/]+$/, "") + "\\" + name, items[i].data);
+          path = await writeBase64File(download.joinPath(folder.replace(/[\\/]+$/, ""), name), items[i].data);
           out.folder = out.folder || folder;
           break;
         } catch (err) {
@@ -1154,31 +1510,20 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     return out;
   }
-  // OpenAI auth mode: "api" (api.openai.com key in OS keyring) or "codex" (local Codex CLI with ChatGPT sub).
-  let openaiModeValue = null;
-  let openaiModeMemory = "api";
-  try {
-    openaiModeValue = storeService ? storeService.Value("openaiMode", "api") : null;
-  } catch (err) {
-    openaiModeValue = null;
+  // What the user reads when an old job of a retired provider is asked for again.
+  function retiredNotice(provider) {
+    const name = provider === "google" ? "Gemini" : "OpenAI";
+    return say(
+      "provider.retired",
+      { provider: name },
+      name + " is now used through OpenCode: connect it in Settings > Providers and choose the OpenCode provider here. Nothing was sent.",
+    );
   }
-  const openaiModeStore = {
-    get() {
-      const v = openaiModeValue ? openaiModeValue.Get() : openaiModeMemory;
-      return v === "codex" ? "codex" : "api";
-    },
-    set(next) {
-      const v = next === "codex" ? "codex" : "api";
-      if (openaiModeValue) {
-        openaiModeValue.Set(v);
-      } else {
-        openaiModeMemory = v;
-      }
-      if (changedSignal) changedSignal.Fire();
-    },
-  };
-  function isOpenAiCodex() {
-    return openaiModeStore.get() === "codex";
+
+  // The one place that says whether a provider needs a stored key: OpenCode uses the provider sign-ins the
+  // user already has in OpenCode.
+  function needsKey(provider) {
+    return provider !== "opencode" && provider !== custom.NAME;
   }
 
   function mimeTypeForImagePath(filePath) {
@@ -1189,7 +1534,7 @@ module.exports = plugin.defineWindow((ctx) => {
     return "image/png";
   }
 
-  // Reads a local PNG/JPEG/WebP/GIF file into base64 for Google Gemini inline image-to-video / editing. The path comes
+  // Reads a local PNG/JPEG/WebP/GIF file into base64 for OpenCode reference images. The path comes
   // from the model, so it travels in an environment variable and never as part of the script.
   const READ_IMAGE_SCRIPT =
     "$ErrorActionPreference = 'Stop'; $f = $env:NYX_IMAGE; " +
@@ -1230,49 +1575,152 @@ module.exports = plugin.defineWindow((ctx) => {
     };
   }
 
-  // Expands local image paths in options.image_urls into { mime_type, data } for Google Gemini requests
-  // without mutating the caller's options object (so drafts and retryRequest keep only the lightweight path).
-  async function resolveGoogleLocalImages(provider, options) {
-    if (provider !== "google" || !options || typeof options !== "object" || !Array.isArray(options.image_urls)) {
+  // OpenCode reference images must be base64 in the request body: local image paths are read here, public HTTPS URLs
+  // are fetched into the download folder with the existing downloader and read back, and inline { data, mime }
+  // objects pass as they are. The caller's options object is never mutated.
+  let openCodeRefSeq = 0;
+  const REMOVE_TEMP_SCRIPT =
+    "$ErrorActionPreference = 'SilentlyContinue'; if (Test-Path -LiteralPath $env:NYX_FILE) { Remove-Item -LiteralPath $env:NYX_FILE -Force }";
+  async function removeTempFile(filePath) {
+    if (!processService || typeof processService.RunAsync !== "function") return;
+    await processService.RunAsync({
+      program: "powershell.exe",
+      args: ["-NoProfile", "-NonInteractive", "-Command", REMOVE_TEMP_SCRIPT],
+      env: { NYX_FILE: filePath },
+      timeout: 20,
+    });
+  }
+  async function resolveOpenCodeImages(options) {
+    if (!options || typeof options !== "object") {
       return options;
     }
-    const hasLocal = options.image_urls.some((item) => providers.isLocalImagePath(item));
-    if (!hasLocal) {
-      return options;
+    const out = Object.assign({}, options);
+    if (Array.isArray(options.image_urls)) out.image_urls = await readOpenCodeImages(options.image_urls);
+    for (const field of ["first_frame_image", "last_frame_image"]) {
+      if (options[field] !== undefined) out[field] = (await readOpenCodeImages([options[field]]))[0];
     }
+    return out;
+  }
+  async function readOpenCodeImages(list) {
     const resolved = [];
-    for (const item of options.image_urls) {
-      if (providers.isLocalImagePath(item)) {
-        resolved.push(await readLocalImageBase64(item));
-      } else {
-        resolved.push(item);
+    for (const item of list) {
+      if (item && typeof item === "object" && !Array.isArray(item) && typeof item.data === "string" && item.data !== "") {
+        const mime = typeof item.mime === "string" && item.mime !== "" ? item.mime : item.mime_type;
+        if (typeof mime === "string" && mime !== "") {
+          const next = { data: item.data, mime: mime };
+          if (typeof item.name === "string" && item.name !== "") next.name = item.name;
+          resolved.push(next);
+          continue;
+        }
       }
+      if (typeof item === "string" && providers.isLocalImagePath(item)) {
+        const read = await readLocalImageBase64(item);
+        resolved.push({ data: read.data, mime: read.mime_type, name: item.split(/[\\/]/).pop() });
+        continue;
+      }
+      if (typeof item === "string" && providers.isPublicHttpsUrl(item)) {
+        const folder = downloads.folder();
+        if (folder === "") {
+          throw new Error("download folder is not set; configure it in Settings \u203a Nyx Studio");
+        }
+        openCodeRefSeq += 1;
+        const prefix = download.safePart("nyx-opencode-ref-" + Date.now().toString(36) + "-" + openCodeRefSeq, "nyx-ref");
+        const saved = await download.downloadAll(
+          {
+            urls: [item],
+            folder: folder,
+            proxy: await downloads.proxy(),
+            prefix: prefix,
+            budgetSec: 20,
+            echPrograms: download.echPrograms(downloadsDir()),
+          },
+          { process: processService },
+        );
+        const okFile = (saved.files || []).find((file) => file && file.ok && typeof file.path === "string");
+        if (!okFile) {
+          const bad = (saved.files || []).find((file) => file && !file.ok);
+          throw new Error("could not read reference image " + item + (bad && bad.error ? ": " + bad.error : ""));
+        }
+        try {
+          const read = await readLocalImageBase64(okFile.path);
+          const clean = item.split(/[?#]/)[0];
+          const name = clean.split("/").pop() || "reference";
+          resolved.push({ data: read.data, mime: read.mime_type, name: name });
+        } finally {
+          await removeTempFile(okFile.path).catch(() => {});
+        }
+        continue;
+      }
+      resolved.push(item);
     }
-    return Object.assign({}, options, { image_urls: resolved });
+    return resolved;
   }
 
-  // Runs a synchronous model (poll === null: Google Gemini, OpenAI, CometAPI gpt-image / gemini-nano-banana-3),
+  // Saves completed OpenCode video blobs into the download folder: the bytes come through the OpenCode CLI run by
+  // the Process service (RequestAsync only returns text), and land under a temporary name until their size matches.
+  async function saveOpenCodeBlobs(blobs, prefix, before) {
+    const out = { folder: "", files: [], error: "" };
+    if (!Array.isArray(blobs) || blobs.length === 0) {
+      return out;
+    }
+    const folders = [downloads.folder(), defaultFolder()].filter((path, i, all) => path !== "" && all.indexOf(path) === i);
+    if (folders.length === 0) {
+      out.error = "download folder is not set; configure it in Settings \u203a Nyx Studio";
+      return out;
+    }
+    const total = before + blobs.length;
+    const safePrefix = download.safePart(prefix, "nyx-" + Date.now());
+    for (let i = 0; i < blobs.length; i += 1) {
+      const ext = extensionOfMime(blobs[i].mime || "video/mp4");
+      const name = safePrefix + (total > 1 ? "-" + (before + i + 1) : "") + "." + ext;
+      let firstError = "";
+      let savedPath = "";
+      for (const folder of folders) {
+        try {
+          savedPath = await opencode.downloadBlob(
+            processService,
+            blobs[i],
+            download.joinPath(folder.replace(/[\\/]+$/, ""), name),
+          );
+          out.folder = out.folder || folder;
+          break;
+        } catch (err) {
+          firstError = firstError || (err && err.message ? err.message : String(err));
+        }
+      }
+      if (savedPath !== "") {
+        out.files.push(savedPath);
+      } else {
+        out.error = out.error || firstError;
+      }
+    }
+    return out;
+  }
+
+  // Runs a synchronous model (poll === null: CometAPI gpt-image / gemini-nano-banana-3),
   // saves its inline base64 images or artifact URLs to the download folder, and returns a completed payload
   // suitable for watcher.approve(), watcher.send() or watcher.recordCompleted(). What could not be saved is told in
   // downloadError and missing, and the watcher tries again.
   const SYNC_TIMEOUT_MS = 300000;
   const SYNC_SAVE_MS = 90000;
   async function executeSyncGeneration(req, key) {
-    if (req.provider === "openai" && isOpenAiCodex()) {
-      return codexMod.generateImage(req, downloads.folder(), processService);
+    if (req.kind === speech.KIND) {
+      const folder = downloads.folder();
+      if (folder === "") throw new Error("download folder is not set; configure it in Settings › Nyx Studio. Nothing was sent.");
+      const out = await speech.run(Object.assign({ folder: download.checkFolder(folder), confirmSpend: true }, req), key, { process: processService });
+      return { provider: out.provider, model: out.model, jobId: out.jobId, completed: true, files: out.files, folder: folder, artifacts: [] };
     }
-    const sendOptions = await resolveGoogleLocalImages(req.provider, req.options);
     const out = await generate.runSyncJob(
       {
         provider: req.provider,
         kind: req.kind,
         model: req.model,
         prompt: req.prompt,
-        options: sendOptions,
+        options: req.options,
         confirmSpend: true,
       },
       key,
-      { http: hostHttp, timeoutMs: SYNC_TIMEOUT_MS },
+      { http: hostHttp, timeoutMs: SYNC_TIMEOUT_MS, server: serverService },
     );
     const artifacts = Array.isArray(out.artifacts) ? out.artifacts : [];
     let saved = {};
@@ -1307,31 +1755,37 @@ module.exports = plugin.defineWindow((ctx) => {
     };
   }
 
-  // The one place a generation leaves from: the approval card, the Studio and (with approval off) the tool. It reads
+  // The one place a generation leaves from: the approval card and, with approval off, the Studio and the tool. It reads
   // the key at that moment and makes exactly one POST. A provider may take well over the default 15 s to accept a job,
   // and giving up on an accepted one would hide a job that was charged.
   const CREATE_TIMEOUT_MS = 120000;
   async function sendRequest(provider, request) {
-    const useCodex = provider === "openai" && isOpenAiCodex();
-    const value = useCodex ? "" : await secrets().GetAsync(secretName(provider));
-    if (!useCodex && (typeof value !== "string" || value.length === 0)) {
-      throw new Error(`no ${provider} key is stored; add it in Settings › Nyx Media first`);
+    providerOf(provider);
+    const withKey = needsKey(provider);
+    const address = custom.get().url;
+    const value = withKey || provider === custom.NAME ? (await secrets().GetAsync(secretName(provider))) || "" : "";
+    if (withKey && (typeof value !== "string" || value.length === 0)) {
+      throw new Error(`no ${provider} key is stored; add it in Settings › Nyx Studio first`);
     }
+    // The key read belongs to the address of that moment.
+    if (custom.get().url !== address) throw new Error("the address of your own provider changed meanwhile; nothing was sent");
     const wanted = request && typeof request === "object" ? request : {};
+    const wantedOptions =
+      provider === "opencode" ? await resolveOpenCodeImages(wanted.options) : wanted.options;
     const call = {
       provider: provider,
       kind: wanted.kind,
       model: wanted.model,
       prompt: wanted.prompt,
-      options: wanted.options,
+      options: wantedOptions,
     };
     if (!providers.buildRequest(call).poll) {
       return executeSyncGeneration(call, value);
     }
-    const sendOptions = await resolveGoogleLocalImages(provider, wanted.options);
-    return generate.createJob(Object.assign({}, call, { options: sendOptions, confirmSpend: true }), value, {
+    return generate.createJob(Object.assign({}, call, { options: wantedOptions, confirmSpend: true }), value, {
       http: hostHttp,
       timeoutMs: CREATE_TIMEOUT_MS,
+      server: serverService,
     });
   }
 
@@ -1395,7 +1849,9 @@ module.exports = plugin.defineWindow((ctx) => {
     if (typeof job.provider !== "string" || job.provider === "" || typeof job.jobId !== "string" || job.jobId === "") {
       return;
     }
-    watcher.cancel(job.provider, job.jobId);
+    if (watcher.cancel(job.provider, job.jobId)) {
+      agent.settled(watcher.list().find((one) => one.provider === job.provider && one.jobId === job.jobId));
+    }
   }
 
   // ---------------------------------------------------------------------------------------------------------
@@ -1454,12 +1910,19 @@ module.exports = plugin.defineWindow((ctx) => {
     if (folder === "") {
       return;
     }
-    setAutoImportDone(true);
+    // Mark the empty state done only after the rebuild succeeds, so a failed rebuild is retried next start.
     taskApi.spawn(async () => {
       try {
         await rebuildFromFolder({ auto: true });
+        let list = [];
+        try {
+          list = watcher.list();
+        } catch (err) {
+          list = [];
+        }
+        setAutoImportDone(!(Array.isArray(list) && list.length > 0));
       } catch (err) {
-        // A failed automatic rebuild leaves the empty state as it was.
+        // A failed automatic rebuild leaves the empty state as it was; the guard stays clear.
       }
     });
   }
@@ -1474,9 +1937,11 @@ module.exports = plugin.defineWindow((ctx) => {
     if (!watcher || typeof watcher.importFiles !== "function") {
       if (!opts.auto) {
         toastErr(
-          say("panel.title", {}, "Nyx Media"),
+          say("panel.title", {}, "Nyx Studio"),
           say("import.failed", { error: "background watching is not available in this host" }, "Could not rebuild from the folder: background watching is not available in this host"),
         );
+      } else {
+        throw new Error("background watching is not available in this host");
       }
       return 0;
     }
@@ -1487,22 +1952,30 @@ module.exports = plugin.defineWindow((ctx) => {
     try {
       const folder = downloads.folder();
       const entries = await scan.listFolder(folder, processService);
-      const added = Number(watcher.importFiles(entries)) || 0;
+      let records = [];
+      try {
+        const library = require("./lib/library");
+        records = await library.readRecords(folder, processService);
+      } catch (err) {
+        records = [];
+      }
+      const added = Number(watcher.importFiles(entries, records)) || 0;
       if (added > 0 || !opts.auto) {
         toastOk(
-          say("panel.title", {}, "Nyx Media"),
+          say("panel.title", {}, "Nyx Studio"),
           say("import.done", { count: added }, `${added} file(s) added from the folder`),
         );
       }
       return added;
     } catch (err) {
-      if (!opts.auto) {
-        const message = err && err.message ? err.message : String(err);
-        toastErr(
-          say("panel.title", {}, "Nyx Media"),
-          say("import.failed", { error: message }, `Could not rebuild from the folder: ${message}`),
-        );
+      if (opts.auto) {
+        throw err;
       }
+      const message = err && err.message ? err.message : String(err);
+      toastErr(
+        say("panel.title", {}, "Nyx Studio"),
+        say("import.failed", { error: message }, `Could not rebuild from the folder: ${message}`),
+      );
       return 0;
     } finally {
       folderImportBusy = false;
@@ -1513,109 +1986,12 @@ module.exports = plugin.defineWindow((ctx) => {
     return say("panel.selection.noPublicUrl", {}, "No public image URL; this image cannot be used as a reference");
   }
 
-  function urlsOfJobs(jobs) {
-    const seen = new Set();
-    const out = [];
-    for (const job of Array.isArray(jobs) ? jobs : []) {
-      for (const url of panel.publicImageUrls(job)) {
-        if (!seen.has(url)) {
-          seen.add(url);
-          out.push(url);
-        }
-      }
-    }
-    return out;
-  }
-
   function swallow(result) {
     if (result && typeof result.catch === "function") {
       result.catch(() => {});
     }
   }
 
-  // Copies text with whichever clipboard surface the host offers (Clipboard first, then System).
-  function copyTextNative(text) {
-    const clip = serviceOrNull("Clipboard");
-    if (clip) {
-      if (typeof clip.CopyText === "function") {
-        try {
-          swallow(clip.CopyText(text));
-          return true;
-        } catch (err) {
-          // Fall through to the next surface.
-        }
-      }
-      if (typeof clip.SetText === "function") {
-        try {
-          swallow(clip.SetText(text));
-          return true;
-        } catch (err) {
-          // Fall through to the next surface.
-        }
-      }
-    }
-    if (systemService && typeof systemService.CopyText === "function") {
-      try {
-        systemService.CopyText(text);
-        return true;
-      } catch (err) {
-        return false;
-      }
-    }
-    return false;
-  }
-
-  // Inserts text into the active session's composer through the host Composer service, probing the shapes
-  // the host may expose (InsertText, else SetText; plain, then session-scoped). UNVERIFIED: no plugin in
-  // this repo calls these methods, so a host without them simply falls through to the clipboard below.
-  function composerInsert(text) {
-    const composer = serviceOrNull("Composer");
-    if (!composer) {
-      return false;
-    }
-    const methods = [];
-    if (typeof composer.InsertText === "function") {
-      methods.push(composer.InsertText);
-    }
-    if (typeof composer.SetText === "function") {
-      methods.push(composer.SetText);
-    }
-    const sessionId = currentSessionId();
-    const shapes = [];
-    for (const method of methods) {
-      shapes.push(() => method.call(composer, text));
-      if (sessionId) {
-        shapes.push(() => method.call(composer, text, sessionId));
-        shapes.push(() => method.call(composer, sessionId, text));
-      }
-    }
-    for (const run of shapes) {
-      try {
-        const result = run();
-        swallow(result);
-        if (result !== false) {
-          if (typeof composer.Focus === "function") {
-            try {
-              swallow(sessionId ? composer.Focus(sessionId) : composer.Focus());
-            } catch (err) {
-              try {
-                swallow(composer.Focus());
-              } catch (err2) {
-                // Focus is a courtesy; the inserted text already landed.
-              }
-            }
-          }
-          return true;
-        }
-      } catch (err) {
-        // Try the next shape.
-      }
-    }
-    return false;
-  }
-
-  // @img: mentions (contract 1.22): completed images and videos with a public HTTPS URL, read synchronously from
-  // the watcher's in-memory list. MentionItem.text is the URL and note carries the model.
   const MENTION_MAX = 32;
   const MENTION_PREFIX = "img:";
   const MENTION_MEDIA_EXT = /\.(png|jpe?g|webp|gif|avif|bmp|mp4|webm|mov|m4v)$/i;
@@ -1682,54 +2058,34 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
-  // No builder accepts more than 16 reference images (lib/catalog.js caps are 16/14/1), so a larger
-  // selection cannot become one generation: refuse it here with the limit instead of inserting a text
-  // whose generate call would only fail validation later.
-  const REFERENCE_MAX = 16;
+  // The first picture of each job, as something the composer can start from.
+  function picturesOf(jobs) {
+    return (Array.isArray(jobs) ? jobs : [jobs])
+      .map((job) => ({
+        url: panel.publicImageUrls(job)[0] || "",
+        path: ((job && job.files) || []).find((path) => providers.isLocalImagePath(path)) || "",
+      }))
+      .filter((one) => one.url !== "" || one.path !== "");
+  }
 
-  function useAsReference(jobs) {
-    const urls = urlsOfJobs(jobs);
-    if (urls.length === 0) {
-      toastErr(say("panel.title", {}, "Nyx Media"), noPublicUrl());
-      return false;
+  // "Use as reference" and "Animate": the composer opens with the pictures in place, ready for the words.
+  function startFrom(kind, jobs) {
+    const items = picturesOf(jobs);
+    if (items.length === 0) {
+      toastErr(say("panel.title", {}, "Nyx Studio"), noPublicUrl());
+      return;
     }
-    if (urls.length > REFERENCE_MAX) {
-      toastErr(
-        say("panel.title", {}, "Nyx Media"),
-        say(
-          "reference.tooMany",
-          { max: REFERENCE_MAX, count: urls.length },
-          "A generation accepts at most " + REFERENCE_MAX + " reference image(s); " + urls.length + " selected. Deselect some first.",
-        ),
-      );
-      return false;
-    }
-    const joined = urls.join("\n");
-    const text = say(
-      "reference.insert",
-      { count: urls.length, urls: joined },
-      "Use these image(s) as reference: call nyx_media_generate with kind \"image\" and options.image_urls " +
-        "set to the public URL(s) below, then apply the prompt I write next.\n" + joined,
-    );
-    if (composerInsert(text)) {
-      toastOk(say("reference.inserted", {}, "Inserted in the composer"), joined);
-      return true;
-    }
-    if (copyTextNative(joined)) {
-      toastOk(say("reference.copied", {}, "Reference image URLs copied"), joined);
-      return true;
-    }
-    toastErr(say("reference.copyFailed", {}, "Could not copy the URLs; use these instead"), joined);
-    return false;
+    studioView.start(kind, items);
+    enterStudio();
   }
 
   function providerLabel(provider) {
     return say("provider." + provider, {}, provider);
   }
 
-  // Refuses to go on without a stored key (Codex signs in by itself and needs none).
+  // Refuses to go on without a stored key (OpenCode uses its own sign-ins).
   async function requireKey(provider) {
-    if (provider === "openai" && isOpenAiCodex()) {
+    if (!needsKey(provider)) {
       return;
     }
     const value = await secrets().GetAsync(secretName(provider));
@@ -1739,7 +2095,7 @@ module.exports = plugin.defineWindow((ctx) => {
         say(
           "edit.noKey",
           { provider: label },
-          "No " + label + " key is stored; add it in Settings › Nyx Media first. Nothing was sent.",
+          "No " + label + " key is stored; add it in Settings › Nyx Studio first. Nothing was sent.",
         ),
       );
     }
@@ -1786,14 +2142,15 @@ module.exports = plugin.defineWindow((ctx) => {
           : currentSessionId() || undefined,
       retryOf: typeof wanted.retryOf === "string" && wanted.retryOf !== "" ? wanted.retryOf : undefined,
       preset: presetId !== "" ? presetId : undefined,
+      chatAt: wanted.chatAt,
     });
   }
 
   function draftCreated(bodyKey) {
     showPanel(true);
     toastOk(
-      say("panel.title", {}, "Nyx Media"),
-      say(bodyKey, {}, "Draft created. Press Generate in the Nyx Media panel to send it; nothing is charged until then."),
+      say("panel.title", {}, "Nyx Studio"),
+      say(bodyKey, {}, "Draft created. Press Generate in the Nyx Studio panel to send it; nothing is charged until then."),
     );
   }
 
@@ -1802,7 +2159,7 @@ module.exports = plugin.defineWindow((ctx) => {
     makeDraftValidated(args)
       .then(() => draftCreated(bodyKey))
       .catch((err) => {
-        toastErr(say("panel.title", {}, "Nyx Media"), err && err.message ? err.message : String(err));
+        toastErr(say("panel.title", {}, "Nyx Studio"), err && err.message ? err.message : String(err));
       });
   }
 
@@ -1811,12 +2168,12 @@ module.exports = plugin.defineWindow((ctx) => {
       return;
     }
     if (panel.isSelectableImage(job)) {
-      openEdit([job]);
+      startFrom("image", [job]);
       return;
     }
     const snap = watch.snapshotOf(job);
     if (!snap) {
-      toastErr(say("panel.title", {}, "Nyx Media"), say("panel.vary.unavailable", {}, "This job cannot be varied."));
+      toastErr(say("panel.title", {}, "Nyx Studio"), say("panel.vary.unavailable", {}, "This job cannot be varied."));
       return;
     }
     const nextOptions = snap.options && typeof snap.options === "object" ? Object.assign({}, snap.options) : {};
@@ -1831,7 +2188,6 @@ module.exports = plugin.defineWindow((ctx) => {
         model: snap.model,
         prompt: snap.prompt,
         options: nextOptions,
-        preset: snap.kind === "image" ? currentPanelPreset() : "",
         sessionId:
           typeof job.sessionId === "string" && job.sessionId !== "" ? job.sessionId : currentSessionId() || undefined,
         retryOf: typeof job.jobId === "string" ? job.jobId : undefined,
@@ -1869,9 +2225,13 @@ module.exports = plugin.defineWindow((ctx) => {
     if (!job || typeof job !== "object") {
       return;
     }
+    if (isRetiredProvider(job.provider)) {
+      toastErr(say("panel.title", {}, "Nyx Studio"), retiredNotice(job.provider));
+      return;
+    }
     const snap = watch.snapshotOf(job);
     if (!snap) {
-      toastErr(say("panel.title", {}, "Nyx Media"), say("panel.repeat.unavailable", {}, "This job has no request to repeat."));
+      toastErr(say("panel.title", {}, "Nyx Studio"), say("panel.repeat.unavailable", {}, "This job has no request to repeat."));
       return;
     }
     const repeat = () =>
@@ -1882,8 +2242,7 @@ module.exports = plugin.defineWindow((ctx) => {
           model: snap.model,
           prompt: snap.prompt,
           options: snap.options,
-          preset: snap.kind === "image" ? currentPanelPreset() : "",
-          sessionId:
+            sessionId:
             typeof job.sessionId === "string" && job.sessionId !== "" ? job.sessionId : currentSessionId() || undefined,
           retryOf: typeof job.jobId === "string" ? job.jobId : undefined,
         },
@@ -1896,11 +2255,13 @@ module.exports = plugin.defineWindow((ctx) => {
     swallow(confirmUnknown().then((yes) => (yes ? repeat() : undefined)));
   }
 
-  // The panel's Retry: a NEW approval draft from the job's snapshot (watcher.retry spends nothing), with
-  // the panel's current shape preset applied through presets.applyPreset first when one is filtered to.
-  // An unbuildable preset refuses the draft with the builder's own message instead of sending anything.
+  // The panel's Retry: a new approval draft from the job's snapshot (watcher.retry spends nothing).
   function retryJob(job) {
     if (!watcher || !job || typeof job !== "object" || job.provider === "local") {
+      return;
+    }
+    if (isRetiredProvider(job.provider)) {
+      toastErr(say("panel.title", {}, "Nyx Studio"), retiredNotice(job.provider));
       return;
     }
     const snap = watch.snapshotOf(job);
@@ -1909,14 +2270,9 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     const retry = (extra) => {
       try {
-        const presetId = snap.kind === "image" ? currentPanelPreset() : "";
-        if (presetId !== "") {
-          extra.options = presets.applyPreset(presetId, job.provider, snap.model, snap.options, snap.prompt);
-          extra.preset = presetId;
-        }
         watcher.retry(job.provider, job.jobId, extra);
       } catch (err) {
-        toastErr(say("panel.title", {}, "Nyx Media"), err && err.message ? err.message : String(err));
+        toastErr(say("panel.title", {}, "Nyx Studio"), err && err.message ? err.message : String(err));
       }
     };
     if (job.state !== "unknown") {
@@ -1944,7 +2300,9 @@ module.exports = plugin.defineWindow((ctx) => {
     if (!job || typeof job !== "object") {
       return null;
     }
-    return catalog.estimateCost({ provider: job.provider, kind: job.kind || "image", model: job.model });
+    const request = job.request && typeof job.request === "object" ? job.request : {};
+    const usd = prices.usdOf({ provider: job.provider, kind: job.kind || "image", model: job.model, options: request.options, prompt: request.prompt });
+    return usd === null ? { known: false } : { known: true, amountUsd: usd, currency: "USD" };
   }
 
   // A low-balance notice only when the Settings balance was actually read and is not positive (true is
@@ -1960,340 +2318,60 @@ module.exports = plugin.defineWindow((ctx) => {
     return "";
   }
 
-  // Host detail/lightbox when the Images service offers one; otherwise false and the panel's own detail
-  // view (large preview, prompt, meta, actions) does the job. UNVERIFIED: no known method in this repo.
-  function nativeDetail(job) {
-    const images = serviceOrNull("Images");
-    if (!images || !job || typeof job !== "object") {
-      return false;
-    }
-    const target =
-      (Array.isArray(job.files) && typeof job.files[0] === "string" ? job.files[0] : "") ||
-      panel.publicImageUrls(job)[0] ||
-      "";
-    if (target === "") {
-      return false;
-    }
-    for (const name of ["OpenPreview", "Preview", "ShowPreview", "OpenLightbox"]) {
-      if (typeof images[name] === "function") {
-        try {
-          swallow(images[name](target));
-          return true;
-        } catch (err) {
-          return false;
-        }
-      }
-    }
-    return false;
-  }
+  // -------- What the panel's detail does with one finished image.
 
-  // ---------------------------------------------------------------------------------------------------------
-  // The Edit dialog: a prompt plus a provider/model that accepts image_urls (lib/catalog.js), created
-  // as an approval draft — never a direct POST. The dialog is registered below (AddDialog); when the
-  // host has no Dialog service, Edit explains itself instead of pretending.
-
-  const EDIT_DIALOG_ID = "edit";
-  const editState = { urls: [], provider: "", model: "", preset: "", editor: null, busy: false, error: "", sessionId: "" };
-
-  function bumpEdit() {
-    if (changedSignal) {
-      try {
-        changedSignal.Fire();
-      } catch (err) {
-        // The dialog redraws on its own when the host re-renders it.
-      }
-    }
-  }
-
-  function editEditor(reset) {
-    if (!editState.editor || typeof editState.editor.Text !== "function") {
-      try {
-        editState.editor = ctx.CreateEditor("");
-      } catch (err) {
-        editState.editor = null;
-      }
-      if (!editState.editor || typeof editState.editor.Text !== "function") {
-        const mem = {
-          text: "",
-          Text: () => mem.text,
-          SetText: (value) => {
-            mem.text = typeof value === "string" ? value : "";
-          },
-        };
-        editState.editor = mem;
-      }
-    }
-    if (reset) {
-      try {
-        editState.editor.SetText("");
-      } catch (err) {
-        // A host editor that refuses a clear still opens empty enough for a new prompt.
-      }
-    }
-    return editState.editor;
-  }
-
-  // Image models whose builder accepts image_urls AND that poll (a synchronous model cannot be drafted).
-  function editModels(provider) {
-    return catalog
-      .listImageModelsWithReferences(provider)
-      .filter((entry) => entry.hasPoll);
-  }
-
-  function editProviders() {
-    const out = [];
-    for (const entry of catalog.listImageModelsWithReferences()) {
-      if (entry.hasPoll && !out.includes(entry.provider)) {
-        out.push(entry.provider);
-      }
-    }
-    return out;
-  }
-
-  function pickEditModel(provider, urls) {
-    const models = editModels(provider);
-    const fitting = models.find((entry) => {
-      const limit = catalog.imageReferenceLimit(entry.provider, "image", entry.model);
-      return limit === null || urls.length <= limit;
-    });
-    const pick = fitting || models[0];
-    return pick ? pick.model : "";
-  }
-
-  function closeEditDialog() {
-    const dialog = serviceOrNull("Dialog");
-    if (dialog && typeof dialog.Close === "function") {
-      try {
-        dialog.Close();
-      } catch (err) {
-        // Closing is a courtesy; the draft is already stored.
-      }
-    }
-  }
-
-  function openEdit(jobs) {
-    const urls = urlsOfJobs(jobs);
-    if (urls.length === 0) {
-      toastErr(say("panel.title", {}, "Nyx Media"), noPublicUrl());
-      return false;
-    }
-    const providerList = editProviders();
-    if (providerList.length === 0) {
-      toastErr(
-        say("panel.title", {}, "Nyx Media"),
-        say("edit.noModels", {}, "No image model that accepts reference images is available."),
-      );
-      return false;
-    }
-    const dialog = serviceOrNull("Dialog");
-    if (!dialog || typeof dialog.Open !== "function" || typeof ctx.AddDialog !== "function") {
-      toastErr(
-        say("panel.title", {}, "Nyx Media"),
-        say("edit.unavailable", {}, "The edit dialog is not available in this host."),
-      );
-      return false;
-    }
-    const first = Array.isArray(jobs) && jobs.length > 0 ? jobs[0] : null;
-    const firstProvider = first && typeof first.provider === "string" ? first.provider : "";
-    editState.urls = urls;
-    editState.provider = providerList.includes(firstProvider) ? firstProvider : providerList[0];
-    editState.model = pickEditModel(editState.provider, urls);
-    editState.preset = currentPanelPreset();
-    editState.busy = false;
-    editState.error = "";
-    editState.sessionId = currentSessionId() || "";
-    editEditor(true);
-    bumpEdit();
-    try {
-      dialog.Open(EDIT_DIALOG_ID, {
-        urls: urls.slice(),
-        provider: editState.provider,
-        model: editState.model,
-      });
-    } catch (err) {
-      toastErr(
-        say("panel.title", {}, "Nyx Media"),
-        say("edit.unavailable", {}, "The edit dialog is not available in this host."),
-      );
-      return false;
-    }
-    return true;
-  }
-
-  async function createEditDraft() {
-    if (editState.busy) {
+  // Opens the Studio with everything this job was made from.
+  function reuseJob(job) {
+    if (job && isRetiredProvider(job.provider)) {
+      toastErr(say("panel.title", {}, "Nyx Studio"), retiredNotice(job.provider));
       return;
     }
-    const editor = editState.editor;
-    const prompt =
-      editor && typeof editor.Text === "function" ? String(editor.Text() || "").trim() : "";
-    editState.error = "";
-    try {
-      if (prompt === "") {
-        throw new Error(say("edit.invalidPrompt", {}, "Write a prompt for the edit first. Nothing was sent."));
-      }
-      const entry = catalog.catalogEntry(editState.provider, "image", editState.model);
-      const limit = entry && entry.references ? entry.references.maxImageUrls : null;
-      if (entry && entry.references.imageUrls && limit !== null && editState.urls.length > limit) {
-        throw new Error(
-          say(
-            "edit.tooMany",
-            { max: limit, count: editState.urls.length },
-            "This model accepts at most " + limit + " reference image(s); " + editState.urls.length + " selected.",
-          ),
-        );
-      }
-      const presetList = presets.presetsFor(editState.provider, editState.model);
-      const presetEntry = presetList.find((item) => item.id === editState.preset);
-      const presetId = presetEntry && presetEntry.available ? presetEntry.id : "";
-      editState.busy = true;
-      bumpEdit();
-      await makeDraftValidated({
-        provider: editState.provider,
-        kind: "image",
-        model: editState.model,
-        prompt: prompt,
-        options: { image_urls: editState.urls.slice() },
-        preset: presetId,
-        sessionId: editState.sessionId || currentSessionId() || undefined,
-      });
-      editState.busy = false;
-      closeEditDialog();
-      showPanel(true);
-      toastOk(
-        say("panel.title", {}, "Nyx Media"),
-        say("edit.created", {}, "Draft created. Press Generate in the Nyx Media panel to send it; nothing is charged until then."),
-      );
-    } catch (err) {
-      editState.busy = false;
-      editState.error = err && err.message ? err.message : String(err);
-      bumpEdit();
-      toastErr(say("edit.title", {}, "Edit image(s)"), editState.error);
-    }
+    const snap = watch.snapshotOf(job);
+    openStudio({
+      kind: (snap && snap.kind) || job.kind || "image",
+      provider: job.provider,
+      model: (snap && snap.model) || job.model,
+      prompt: (snap && snap.prompt) || job.prompt || "",
+      options: (snap && snap.options) || {},
+      preset: typeof job.preset === "string" ? job.preset : "",
+    });
   }
 
-  function renderEditDialog(view, props) {
-    // Every change of editState fires changedSignal (bumpEdit), so its version covers the whole dialog.
-    if (view && typeof view.Memo === "function" && changedSignal) {
-      return view.Memo("nyx-edit-dialog", changedSignal.Version() + "|" + lookKey(), () => buildEditDialog(props));
-    }
-    return buildEditDialog(props);
-  }
-
-  function buildEditDialog(props) {
-    const data = props && props.data && typeof props.data === "object" ? props.data : props && typeof props === "object" ? props : {};
-    if (Array.isArray(data.urls) && data.urls.length > 0 && editState.urls.length === 0) {
-      editState.urls = data.urls.slice();
-    }
-    const editor = editEditor(false);
-    const providerList = editProviders();
-    if (!providerList.includes(editState.provider)) {
-      editState.provider = providerList[0] || "";
-    }
-    const models = editModels(editState.provider);
-    if (!models.some((entry) => entry.model === editState.model)) {
-      editState.model = pickEditModel(editState.provider, editState.urls);
-    }
-    const entry = catalog.catalogEntry(editState.provider, "image", editState.model);
-    const limit = entry && entry.references ? entry.references.maxImageUrls : null;
-    const tooMany = Boolean(entry && entry.references.imageUrls && limit !== null && editState.urls.length > limit);
-    const presetList = presets.presetsFor(editState.provider, editState.model).filter((item) => item.available);
-    const effectivePreset = presetList.some((item) => item.id === editState.preset) ? editState.preset : "custom";
-    const presetLabel = (item) => (page && typeof page.t === "function" ? page.t(item.labelKey) : item.id);
-    const children = [
-      ui.text(say("edit.title", {}, "Edit image(s)"), { size: 15, weight: "semibold", color: "text-strong" }),
-      ui.text(
-        say("edit.selected", { count: editState.urls.length }, editState.urls.length + " reference image(s)"),
-        { size: 12, color: "text-weak", wrap: true },
-      ),
-      ui.field({
-        key: "nyx-edit-prompt",
-        editor: editor,
-        label: say("edit.prompt", {}, "Prompt"),
-        placeholder: say("edit.promptPlaceholder", {}, "Describe the edit…"),
-        invalid: editState.error !== "",
-        onSubmit: () => {
-          swallow(createEditDraft());
-        },
+  // A follow-up of the provider (vary, upscale, zoom, animate…) as a draft with its price.
+  function followupJob(job, index, id) {
+    const item = followups.find(job, index, id);
+    if (!item) return;
+    draftInBackground(
+      Object.assign({}, item.request, {
+        sessionId: typeof job.sessionId === "string" && job.sessionId !== "" ? job.sessionId : currentSessionId() || undefined,
       }),
-      ui.row({ gap: 8, align: "center", wrap: true }, [
-        ui.text(say("edit.provider", {}, "Provider"), { size: 12, color: "text-weak" }),
-        ui.select({
-          key: "nyx-edit-provider",
-          value: editState.provider,
-          options: providerList.map((provider) => ({ value: provider, label: providerLabel(provider) })),
-          onChange: (event) => {
-            const next = event && typeof event.value === "string" ? event.value : editState.provider;
-            if (next !== editState.provider) {
-              editState.provider = next;
-              editState.model = pickEditModel(next, editState.urls);
-              bumpEdit();
-            }
-          },
-        }),
-        ui.text(say("edit.model", {}, "Model"), { size: 12, color: "text-weak" }),
-        ui.select({
-          key: "nyx-edit-model",
-          value: editState.model,
-          options: models.map((item) => ({ value: item.model, label: item.model })),
-          onChange: (event) => {
-            editState.model = event && typeof event.value === "string" ? event.value : editState.model;
-            bumpEdit();
-          },
-        }),
-      ]),
-      ui.row({ gap: 8, align: "center", wrap: true }, [
-        ui.text(say("edit.preset", {}, "Preset"), { size: 12, color: "text-weak" }),
-        ui.select({
-          key: "nyx-edit-preset",
-          value: effectivePreset,
-          options: presetList.map((item) => ({ value: item.id, label: presetLabel(item) })),
-          onChange: (event) => {
-            editState.preset = event && typeof event.value === "string" ? event.value : effectivePreset;
-            bumpEdit();
-          },
-        }),
-      ]),
-    ];
-    if (tooMany) {
-      children.push(
-        ui.text(
-          say(
-            "edit.tooMany",
-            { max: limit, count: editState.urls.length },
-            "This model accepts at most " + limit + " reference image(s); " + editState.urls.length + " selected.",
-          ),
-          { size: 12, color: "status-warning", wrap: true, w: "full" },
-        ),
-      );
-    }
-    if (editState.error !== "") {
-      children.push(
-        ui.text(editState.error, { size: 12, color: "status-danger", wrap: true, w: "full" }),
-      );
-    }
-    children.push(
-      ui.row({ gap: 8, justify: "end" }, [
-        ui.button({
-          text: say("edit.cancel", {}, "Cancel"),
-          variant: "ghost",
-          size: "small",
-          disabled: editState.busy,
-          onPress: () => closeEditDialog(),
-        }),
-        ui.button({
-          text: say("edit.create", {}, "Create draft"),
-          variant: "primary",
-          size: "small",
-          loading: editState.busy,
-          disabled: editState.busy || tooMany || models.length === 0,
-          onPress: () => {
-            swallow(createEditDraft());
-          },
-        }),
-      ]),
+      "followup.created",
     );
-    return ui.col({ key: "nyx-edit", gap: 10, pad: 16, w: "full" }, children);
+  }
+
+  // This image as the style of a new Midjourney one.
+  function useAsStyle(job) {
+    const url = panel.publicImageUrls(job)[0];
+    if (!url) {
+      toastErr(say("panel.title", {}, "Nyx Studio"), noPublicUrl());
+      return;
+    }
+    const target = midjourneyTarget();
+    openStudio(
+      target.provider === "beatapi"
+        ? Object.assign({ kind: "image", prompt: "--sref " + url }, target)
+        : Object.assign({ kind: "image", prompt: "", options: { sref: url } }, target),
+    );
+  }
+
+  // Where a style is used: the default image model when it is a Midjourney, else the one whose key is stored.
+  function midjourneyTarget() {
+    const reapi = { provider: "reapi", model: "midjourney" };
+    const beat = { provider: "beatapi", model: "mj-v9" };
+    const chosen = defaultsMod.normalize(defaultsStore.get()).global.image;
+    if (chosen && chosen.model === beat.model) return beat;
+    if (chosen && chosen.model === reapi.model) return reapi;
+    return page && page.hasKey("beatapi") && !page.hasKey("reapi") ? beat : reapi;
   }
 
   // -----------------------------------------------------------------------------------------------------------
@@ -2341,12 +2419,95 @@ module.exports = plugin.defineWindow((ctx) => {
       }
     },
   };
+  // A text kept between starts; in memory where the host has no store.
+  function textStore(name, empty) {
+    let value = null;
+    let memory = empty;
+    try {
+      value = storeService ? storeService.Value(name, empty) : null;
+    } catch (err) {
+      value = null;
+    }
+    return {
+      get: () => (value ? value.Get() : memory),
+      set: (text) => {
+        if (value) value.Set(text);
+        else memory = text;
+      },
+    };
+  }
+
+  // Whether a provider can run something now: its key is stored, or OpenCode offers models.
+  function providerReady(provider) {
+    if (provider === custom.NAME) return custom.ready();
+    return needsKey(provider) ? Boolean(page && !page.lacksKey(provider)) : catalog.openCodeModels().length > 0;
+  }
+
+  // Reads a provider's voices in the background. While a search is being typed only its last words are asked for.
+  const wantedVoices = {};
+  function loadVoices(provider, query) {
+    if (!taskApi) {
+      speech.keepVoices(provider, query, { status: "ready", list: [], error: "" });
+      return;
+    }
+    if (query) wantedVoices[provider] = query;
+    taskApi.spawn(async () => {
+      if (query) {
+        await taskApi.wait(0.4);
+        if (wantedVoices[provider] !== query) {
+          speech.forgetVoices(provider, query);
+          return;
+        }
+      }
+      speech.keepVoices(provider, query, await readVoices(provider, query));
+      if (changedSignal && !disposed) changedSignal.Fire();
+    });
+  }
+
+  async function readVoices(provider, query) {
+    try {
+      const key = await secrets().GetAsync(secretName(provider));
+      if (typeof key !== "string" || key === "") throw new Error("no " + provider + " key is stored");
+      const from = speech.PROVIDERS[provider];
+      const headers = Object.assign({ Accept: "application/json" }, from.auth(key));
+      return await speech.loadVoices(provider, query, (path) =>
+        http.request({ method: "GET", url: from.host + path, headers: headers, secret: key, maxJsonBytes: 8 * 1024 * 1024, largeBody: true }, hostHttp),
+      );
+    } catch (err) {
+      return { status: "failed", list: [], error: err && err.message ? err.message : String(err) };
+    }
+  }
+
+  const pictureUi = markMod.create(ctx).wrap(ui);
+  function studioDraft(req) {
+    return makeDraftValidated({
+      provider: req.provider,
+      kind: req.kind,
+      model: req.model,
+      prompt: req.prompt,
+      options: req.options,
+      preset: req.preset || "",
+      presetApplied: true,
+      sessionId: currentSessionId() || undefined,
+      chatAt: Date.now(),
+    }).then((draft) => {
+      showPanel(true);
+      toastOk(
+        say("approval.toast", {}, "Nyx Studio: approve the generation"),
+        say("approval.toastBody", {}, "Press Generate on the card to send it. Nothing is charged until then."),
+      );
+      return draft;
+    });
+  }
   const studioView = studioMod.create({
-    ui: ui,
     t: (key, args, fallback) => say(key, args, fallback),
     createEditor: (text) => ctx.CreateEditor(text),
     refresh: () => {
       if (changedSignal) changedSignal.Fire();
+    },
+    // Where the composer is a dialog it lies over the card: it goes once the request is on its way.
+    sent: () => {
+      if (!composerMode.on()) studioView.close();
     },
     close: () => {
       try {
@@ -2371,9 +2532,11 @@ module.exports = plugin.defineWindow((ctx) => {
           seen.add(u);
           out.push({
             url: u,
+            kind: job.kind || "image",
+            path: (job.files || [])[(job.artifacts || []).indexOf(u)] || "",
             label: (job.model ? "[" + job.model + "] " : "") + (shortPrompt || u.split("/").pop() || u),
           });
-          if (out.length >= 24) return out;
+          if (out.length >= 60) return out;
         }
         const files = (Array.isArray(job.files) ? job.files : []).filter((f) => providers.isLocalImagePath(f));
         for (const f of files) {
@@ -2382,37 +2545,53 @@ module.exports = plugin.defineWindow((ctx) => {
           const base = String(f).split(/[\\/]/).pop() || f;
           out.push({
             url: f,
-            label: "[local] " + (shortPrompt || base),
+            kind: "image",
+            path: f,
+            label: shortPrompt || base,
           });
-          if (out.length >= 24) return out;
+          if (out.length >= 60) return out;
         }
       }
       return out;
     },
     styleRefsStore: styleRefsStore,
+    styleHistory: () => (watcher ? sref.discover(watcher.list()).slice(0, 24) : []),
+    price: prices.usdOf,
+    recentModels: (kind) => (watcher ? watcher.list() : []).filter((job) => job && job.kind === kind && job.model).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)).slice(0, 40).map((job) => job.provider + ":" + job.model),
     defaultsStore: defaultsStore,
-    createDraft: (req) => {
-      const sessionId = currentSessionId() || undefined;
-      return makeDraftValidated({
-        provider: req.provider,
-        kind: req.kind,
-        model: req.model,
-        prompt: req.prompt,
-        options: req.options,
-        preset: req.preset || "",
-        presetApplied: true,
-        sessionId: sessionId,
-      }).then(() => draftCreated("studio.created"));
+    lastStore: textStore("studioLast", "{}"),
+    ready: providerReady,
+    addProvider: (provider) => {
+      if (page && typeof page.show === "function") page.show(provider);
+      if (layoutService && typeof layoutService.OpenSettings === "function") layoutService.OpenSettings("nyx-media");
     },
-    // Resolves once the generation is on its way (its card is in the panel), not when it is finished.
+    voices: (provider, query) => speech.find(provider, query, loadVoices),
+    playSample: (url) => player.toggle(url),
+    sampleState: (url) => player.state(url).status,
+    pickFiles: (done) => {
+      const workspace = serviceOrNull("Workspace");
+      if (!workspace || typeof workspace.PickFileAsync !== "function") return;
+      swallow(
+        workspace.PickFileAsync({ title: say("pickers.refs.file", {}, "Choose a file"), multiple: true, extensions: ["png", "jpg", "jpeg", "webp", "gif"] }).then((paths) => {
+          if (Array.isArray(paths) && paths.length > 0) done(paths);
+        }),
+      );
+    },
+    createDraft: studioDraft,
+    // With approval on, Generate and Enter ask first, as the agent's tool does: a line meant for the chat must not cost
+    // money. With it off, resolves once the generation is on its way (its card is in the panel), not when it is finished.
     generateNow: async (req) => {
       const provider = providerOf(req.provider);
       const request = { kind: req.kind, model: req.model, prompt: req.prompt, options: req.options };
       const sessionId = currentSessionId() || undefined;
+      if (approvalOn()) {
+        if (!watcher) throw new Error(say("studio.noApproval", {}, "The approval card is not available here. Nothing was sent."));
+        return studioDraft(req);
+      }
       providers.buildRequest(Object.assign({ provider: provider }, request));
       await requireKey(provider);
       if (watcher) {
-        startGeneration(provider, request, sessionId);
+        startGeneration(provider, Object.assign({ chatAt: Date.now() }, request), sessionId);
         showPanel(true);
         return;
       }
@@ -2420,27 +2599,166 @@ module.exports = plugin.defineWindow((ctx) => {
         sendRequest(provider, request).then(
           (out) =>
             toastOk(
-              say("studio.title", {}, "Nyx Media Studio"),
+              say("studio.title", {}, "Nyx Studio"),
               out.files && out.files.length > 0
                 ? say("watch.files", { count: out.files.length, folder: out.folder || "" }, out.files.length + " file(s) saved in " + (out.folder || ""))
                 : out.downloadError || out.jobId,
             ),
-          (err) => toastErr(say("studio.title", {}, "Nyx Media Studio"), err && err.message ? err.message : String(err)),
+          (err) => toastErr(say("studio.title", {}, "Nyx Studio"), err && err.message ? err.message : String(err)),
         ),
       );
     },
   });
+  const popoverService = serviceOrNull("Popover");
+  let composerDraftsValue = null;
+  let composerDraftsMemory = "{}";
+  try {
+    composerDraftsValue = storeService ? storeService.Value("composerDrafts", "{}") : null;
+  } catch (err) {
+    composerDraftsValue = null;
+  }
+  // The session whose composer is on screen: a new session has none yet.
+  function composerSession() {
+    try {
+      const route = appService && typeof appService.Route === "function" ? appService.Route() : null;
+      if (route) return typeof route.sessionId === "string" ? route.sessionId : "";
+    } catch (err) {
+      // The last one drawn.
+    }
+    return currentSessionId();
+  }
+  function windowWidth() {
+    try {
+      const own = windowsService && typeof windowsService.ParentBounds === "function" ? windowsService.ParentBounds() : null;
+      return own ? own.width / (own.scale > 0 ? own.scale : 1) : 0;
+    } catch (err) {
+      return 0;
+    }
+  }
+  // No service tells it: what the window leaves beside the side panel, up to the host's own limit.
+  function composerWidth() {
+    const whole = windowWidth() || 1200;
+    let side = 0;
+    try {
+      if (layoutService.RegionOpen() && layoutService.Narrow() !== true) side = layoutService.SideWidth() || 0;
+    } catch (err) {
+      side = 0;
+    }
+    // A panel at full screen has the composer over it.
+    if (side > whole * 0.72) side = 0;
+    return Math.min(794, whole - side - 32);
+  }
+  let creatorView = null;
+  const composerMode = modeMod.create({
+    composer: typeof ctx.AddSlot === "function" ? serviceOrNull("Composer") : null,
+    editor: () => studioView.api.promptEditor(),
+    session: composerSession,
+    extraLines: () => (creatorView ? creatorView.extraLines() : 0),
+    width: composerWidth,
+    soon: taskApi ? (then) => taskApi.spawn(async () => (await taskApi.wait(0.05), disposed ? undefined : then())) : undefined,
+    refresh: () => {
+      if (changedSignal) changedSignal.Fire();
+    },
+    store: {
+      get: () => (composerDraftsValue ? composerDraftsValue.Get() : composerDraftsMemory),
+      set: (text) => {
+        if (composerDraftsValue) composerDraftsValue.Set(text);
+        else composerDraftsMemory = text;
+      },
+    },
+  });
+  creatorView = creatorMod.create({
+    ui: pictureUi,
+    t: (key, args, fallback) => say(key, args, fallback),
+    studio: studioView,
+    mode: composerMode,
+    popover: popoverService,
+    version: () => (changedSignal ? changedSignal.Version() : 0),
+    imageFor: (path) => panelView.imageFor(path),
+    providerLabel: providerLabel,
+  });
+  if (popoverService && typeof ctx.AddPopover === "function") {
+    for (const one of creatorView.popovers) ctx.AddPopover(one);
+  }
+  // Ready before anyone turns the composer over.
+  studioView.open({});
+  studioView.state.open = false;
+
+  // Told while the host draws: writing in its composer waits for the next step.
+  let fitting = false;
+  function fitSoon(session) {
+    if (fitting || !taskApi) return;
+    fitting = true;
+    taskApi.spawn(async () => {
+      fitting = false;
+      composerMode.settle(session);
+      composerMode.fit();
+    });
+  }
+
+  // At full screen the panel's lists get the wheel from here (lib/scroll.js): above every other bar over the composer.
+  try {
+    ctx.AddSlot({
+      id: "wheel",
+      at: "composer.before",
+      order: -99,
+      render: () => {
+        if (changedSignal) changedSignal.Version();
+        if (scrollSignal) scrollSignal.Version();
+        return panelView.wheel.middle(composerMode.shown());
+      },
+    });
+  } catch (err) {
+    // A host without the slot: the wheel works at the sides of the window.
+  }
+
+  let modeSlots = 0;
+  try {
+    ctx.AddSlot({
+      id: "create",
+      at: "composer.before",
+      // Last, so that it is the one next to the composer.
+      order: 99,
+      render: (view, props) => {
+        if (changedSignal) changedSignal.Version();
+        const session = (props && props.sessionId) || "";
+        const active = composerMode.on(session);
+        if (active) studioView.version();
+        if ((active || composerMode.waiting(session)) && session === composerSession()) fitSoon(session);
+        return active ? creatorView.over(view) : null;
+      },
+    });
+    ctx.AddSlot({
+      id: "create-tools",
+      at: "composer.toolbar",
+      order: 1,
+      render: (view) => {
+        if (changedSignal) changedSignal.Version();
+        return creatorView.tools(view);
+      },
+    });
+    modeSlots = 2;
+  } catch (err) {
+    // A host without the slots opens the same things as a dialog.
+  }
+
   function openStudio(opts) {
-    const dialog = serviceOrNull("Dialog");
-    if (!dialog || typeof dialog.Open !== "function" || typeof ctx.AddDialog !== "function") {
-      toastErr(say("studio.title", {}, "Nyx Media Studio"), say("studio.unavailable", {}, "Studio dialog is not available in this host."));
+    studioView.show(opts || {});
+    enterStudio();
+  }
+
+  function enterStudio() {
+    if (modeSlots === 2 && composerMode.enter()) return;
+    try {
+      serviceOrNull("Dialog").Open(STUDIO_DIALOG_ID);
+    } catch (err) {
+      toastErr(say("studio.title", {}, "Nyx Studio"), say("studio.unavailable", {}, "Studio dialog is not available in this host."));
       return;
     }
-    studioView.open(opts || {});
     try {
-      dialog.Open(STUDIO_DIALOG_ID);
+      studioView.api.promptEditor().Focus();
     } catch (err) {
-      toastErr(say("studio.title", {}, "Nyx Media Studio"), say("studio.unavailable", {}, "Studio dialog is not available in this host."));
+      // The field is there, without the caret.
     }
   }
 
@@ -2495,7 +2813,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     const ext = String(path).toLowerCase().split(".").pop();
     const mime =
-      ext === "wav" ? "audio/wav" : ext === "m4a" ? "audio/mp4" : ext === "ogg" ? "audio/ogg" : ext === "flac" ? "audio/flac" : "audio/mpeg";
+      ext === "wav" ? "audio/wav" : ext === "m4a" ? "audio/mp4" : ext === "ogg" || ext === "opus" ? "audio/ogg" : ext === "flac" ? "audio/flac" : "audio/mpeg";
     player.sounding();
     return audio.PlayBytesAsync(bytes, mime);
   }
@@ -2504,6 +2822,8 @@ module.exports = plugin.defineWindow((ctx) => {
   // removing the job stops it. Behind another tab of the side region it goes on. `seen` waits for the panel to have
   // been open once, since a narrow window draws it in a drawer the host reports as closed.
   function keepPlaying(path, seen) {
+    // A few seconds of a voice, from the voice list.
+    if (/^https:/i.test(path) && watcher && !watcher.list().some((job) => (job.artifacts || []).includes(path))) return true;
     const session = currentSessionId();
     if (seen.session === undefined) {
       seen.session = session;
@@ -2538,16 +2858,72 @@ module.exports = plugin.defineWindow((ctx) => {
     tick: () => {
       if (clockSignal && !disposed) clockSignal.Fire();
     },
-    failed: () => toastErr(say("panel.title", {}, "Nyx Media"), say("panel.play.failed", {}, "This track could not be played.")),
+    failed: () => toastErr(say("panel.title", {}, "Nyx Studio"), say("panel.play.failed", {}, "This track could not be played.")),
   });
 
+  const VIEWER_DIALOG_ID = "nyx-viewer";
+  // Windows is only read through ParentBounds, for the app window width used by the panel's full-screen layout.
+  const windowsService = serviceOrNull("Windows");
+
+  // A saved file as OpenCode's own server hands it out, which reads outside the workspace too and can seek in it.
+  let localAt = 0;
+  let localNow = false;
+  function serverIsLocal() {
+    if (Date.now() - localAt > 2000) {
+      localNow = Boolean(serverService && serverService.IsLocal());
+      localAt = Date.now();
+    }
+    return localNow;
+  }
+  function localMedia(path) {
+    try {
+      const cut = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"));
+      if (cut <= 0 || !serverIsLocal()) return "";
+      const folder = path.slice(0, cut) + (path[cut - 1] === ":" ? "\\" : "");
+      return "/api/fs/read/" + encodeURIComponent(path.slice(cut + 1)) + "?location%5Bdirectory%5D=" + encodeURIComponent(folder);
+    } catch (err) {
+      return "";
+    }
+  }
+  const dialogService = serviceOrNull("Dialog");
+
   const panelView = panel.create({
+    showPanel: () => showPanel(true),
+    // In points, to tell when the panel covers the whole window (the bounds come in pixels).
+    windowWidth: windowWidth,
+    video: serviceOrNull("Video"),
+    // Where a video plays: the page OpenCode is on, and for the panel also that it shows.
+    videoHere: (place) => {
+      if (place === "viewer") return "";
+      if (place === "panel" && !panelVisible()) return "";
+      try {
+        const app = serviceOrNull("App");
+        return place + JSON.stringify(app && typeof app.Route === "function" ? app.Route() || null : null);
+      } catch (err) {
+        return place;
+      }
+    },
+    localMedia: localMedia,
+    wait: (seconds) => taskApi.wait(seconds),
+    panelVisible: () => panelVisible(),
+    openViewer: () => {
+      if (!dialogService || typeof dialogService.Open !== "function" || typeof ctx.AddDialog !== "function") return false;
+      try {
+        dialogService.Open(VIEWER_DIALOG_ID);
+        return true;
+      } catch (err) {
+        return false;
+      }
+    },
+    closeViewer: () => {
+      if (dialogService && typeof dialogService.Close === "function") dialogService.Close();
+    },
     requestImage: requestImage,
     deleteFiles: deleteFiles,
     approve: approveDraft,
     cancel: cancelDraft,
-    useAsReference: useAsReference,
-    edit: openEdit,
+    useAsReference: (jobs) => startFrom("image", jobs),
+    animate: (job) => startFrom("video", [job]),
     openStudio: openStudio,
     workspaceRelative: workspaceRelative,
     playAudio: (path) => {
@@ -2570,7 +2946,20 @@ module.exports = plugin.defineWindow((ctx) => {
     },
     estimateCost: estimateCostOfJob,
     balanceNotice: balanceNoticeOfJob,
-    nativeDetail: nativeDetail,
+    reuse: reuseJob,
+    followup: followupJob,
+    useAsStyle: useAsStyle,
+    midjourney: midjourneyTarget,
+    styleRefs: styleRefsStore,
+    menu: menuService ? (spec) => menuService.OpenAsync(spec) : undefined,
+    openFolder: () => {
+      if (systemService && typeof systemService.OpenPath === "function") systemService.OpenPath(downloads.folder());
+    },
+    openProvider: layoutService && typeof layoutService.OpenSettings === "function" ? (provider) => {
+      if (page) page.show(provider);
+      layoutService.OpenSettings("nyx-media");
+    } : undefined,
+    openSettings: layoutService && typeof layoutService.OpenSettings === "function" ? () => layoutService.OpenSettings("nyx-media") : undefined,
     rebuild: () => rebuildFromFolder(),
     createEditor: (text) => ctx.CreateEditor(text),
     refresh: () => {
@@ -2580,7 +2969,7 @@ module.exports = plugin.defineWindow((ctx) => {
     },
     sessionId: currentSessionId,
     reducedMotion: reducedMotion,
-    ui: ui,
+    ui: pictureUi,
     images: serviceOrNull("Images"),
     theme: themeService,
     locale: localeId,
@@ -2597,7 +2986,12 @@ module.exports = plugin.defineWindow((ctx) => {
     watcher: watcher,
     prefs: panelPrefs,
     changed: changedSignal,
+    scroll: scrollSignal,
+    scrolled: scrollSignal ? () => scrollSignal.Fire() : undefined,
     clock: clockSignal,
+    chatStyle: () => chatStyleStore.get(),
+    // One more frame for a reply whose pictures are landing: the clock wakes the chat and not the gallery.
+    tick: clockSignal ? () => clockSignal.Fire() : undefined,
     now: () => Date.now(),
     ensureTicker: ensureTicker,
   });
@@ -2651,10 +3045,22 @@ module.exports = plugin.defineWindow((ctx) => {
     created.note =
       String(created.note || "") +
       " The plugin now watches this job in the background: it saves the files, refreshes the balance and shows a" +
-      " notification when the job finishes. Read the result with nyx_media_pending (waitSeconds up to 20)." +
-      " Include this exact fenced block in your reply so the user sees the live card in the chat: " +
-      created.card;
+      " notification when the job finishes." +
+      afterwards("this job");
     return created;
+  }
+
+  // What the agent should do once a generation is on its way: with the notice on it has nothing to wait for.
+  function afterwards(what) {
+    const seen = chatGallery.get() === "on" ? " The card, and then its photos, show by themselves under your reply: do not paste them." : "";
+    if (canTellAgent()) {
+      return seen + " End your turn now and do not poll: you will get a message in this chat, with the files, when it finishes.";
+    }
+    return (
+      seen +
+      " Wait in short calls with nyx_media_pending (waitSeconds 20) until " + what + " is completed or cancelled; its files are listed there." +
+      (seen === "" ? " Read them so the chat shows the images." : "")
+    );
   }
 
   // A tool call carries the chat session it came from. A job stored before 0.7.0 has no sessionId, so the panel's
@@ -2688,11 +3094,13 @@ module.exports = plugin.defineWindow((ctx) => {
     },
     call: async (args) => {
       const provider = providerOf(args.provider);
-      if (provider === "openai" && isOpenAiCodex()) {
-        return { provider: provider, configured: true, mode: "codex" };
+      if (provider === "opencode") {
+        return { provider: provider, configured: true, mode: "opencode" };
       }
       const value = await secrets().GetAsync(secretName(provider));
-      return { provider: provider, configured: typeof value === "string" && value.length > 0 };
+      if (provider === custom.NAME) return { provider: provider, configured: custom.ready(), models: custom.get().models };
+      const configured = typeof value === "string" && value.length > 0;
+      return Object.assign({ provider: provider, configured: configured }, fromBots[provider] ? { from: "the Bots plugin" } : {});
     },
   });
 
@@ -2711,6 +3119,14 @@ module.exports = plugin.defineWindow((ctx) => {
       const provider = providerOf(args.provider);
       const key = secretName(provider);
       const label = providerLabel(provider);
+      if (provider === "opencode") {
+        return {
+          provider: provider,
+          key: key,
+          deleted: false,
+          note: "OpenCode needs no key; it uses what is connected in OpenCode",
+        };
+      }
       // The key belongs to the user: an agent may ask for this, and only they decide.
       const work = confirmed({
         title: say("deleteKey.title", { provider: label }, `Delete the ${label} key?`),
@@ -2723,10 +3139,11 @@ module.exports = plugin.defineWindow((ctx) => {
           return { provider: provider, key: key, deleted: false, note: "not confirmed by the user; the key is still stored" };
         }
         const deleted = await secrets().DeleteAsync(key);
+        const left = Boolean(await secrets().GetAsync(key));
         if (page) {
-          page.keyDeleted(provider);
+          page.keyDeleted(provider, left);
         }
-        return { provider: provider, key: key, deleted: deleted === true };
+        return Object.assign({ provider: provider, key: key, deleted: deleted === true }, left ? { note: "the key of the Bots plugin is used now; it is deleted in Bots" } : {});
       });
       return within(work, CALL_BUDGET_MS, {
         provider: provider,
@@ -2740,8 +3157,8 @@ module.exports = plugin.defineWindow((ctx) => {
   ctx.AddMcpTool({
     name: "nyx_media_check_key",
     description:
-      "Validate a media provider's stored API key with one free, read-only GET (reapi balance, cometapi token usage," +
-      " openai models). No generation, no POST, nothing billed. Returns { provider, configured, status, ok, note };" +
+      "Validate a media provider's stored API key with one free, read-only GET (reapi balance, cometapi token usage, beatapi balance)." +
+      " No generation, no POST, nothing billed. Returns { provider, configured, status, ok, note };" +
       " with no key stored it returns { provider, configured: false } and sends nothing. The key is never returned.",
     inputSchema: {
       type: "object",
@@ -2751,12 +3168,21 @@ module.exports = plugin.defineWindow((ctx) => {
     },
     call: async (args) => {
       const provider = providerOf(args.provider);
-      if (provider === "openai" && isOpenAiCodex()) {
-        const st = await codexMod.checkStatus(processService);
-        return { provider: provider, configured: st.ok, mode: "codex", status: st.ok ? 200 : 0, ok: st.ok, note: st.note };
+      if (provider === "opencode") {
+        const listed = await refreshOpenCodeModels();
+        return {
+          provider: provider,
+          configured: listed.ok === true,
+          mode: "opencode",
+          status: listed.ok ? 200 : listed.status || 0,
+          ok: listed.ok === true,
+          note: listed.ok
+            ? `accepted: OpenCode offers ${listed.models.length} image/video model(s)`
+            : listed.error || "OpenCode could not be reached",
+        };
       }
       const value = await secrets().GetAsync(secretName(provider));
-      if (typeof value !== "string" || value.length === 0) {
+      if (provider === custom.NAME ? !custom.ready() : typeof value !== "string" || value.length === 0) {
         return { provider: provider, configured: false };
       }
       return check.checkKey(provider, value, { http: hostHttp });
@@ -2767,25 +3193,33 @@ module.exports = plugin.defineWindow((ctx) => {
     name: "nyx_media_generate",
     description:
       "Create ONE billable media job at the provider. Always use this tool (never ad-hoc curl/python/shell scripts)" +
-      " for any supported image, video or music model so generations respect the user's approval guard, save into" +
-      " the Nyx Media download folder, and appear in the Nyx Media gallery." +
-      " With 'Approve each generation' on (the default in Settings › Nyx Media), nothing is sent or charged yet:" +
+      " for any supported image, video, music or speech model so generations respect the user's approval guard, save into" +
+      " the Nyx Studio download folder, and appear in the Nyx Studio gallery." +
+      " With 'Approve each generation' on (the default in Settings › Nyx Studio), nothing is sent or charged yet:" +
       " this call validates the request, stores a draft and returns { provider, model, kind, draftId, status:" +
       " 'awaiting_approval', card, note }, and the user sends it by pressing Generate on the card; do not call" +
       " this tool again for the same request. With approval off (or no background watcher), confirmSpend must be" +
       " the boolean true: without it the call is refused before any request is sent, and there is no default;" +
       " then async jobs return { provider, model, jobId, status, note } and the plugin watches them, while" +
-      " synchronous models (google Gemini image models, openai, CometAPI gpt-image / gemini-nano-banana-3)" +
+      " synchronous models (CometAPI gpt-image / gemini-nano-banana-3)" +
       " complete in the POST, save their files and return { provider, model, jobId, status: 'completed', files }." +
       " The body of the answer and the headers are never returned. The POST is never retried. provider is reapi," +
-      " cometapi, openai or google (omitting provider/model uses Settings › Nyx Media default models)." +
-      " Check async or approved jobs with nyx_media_pending in short calls. The approval card and the live job" +
-      " card are in the Nyx Media side panel; do not paste the returned card block in the chat.",
+      " cometapi, beatapi or opencode; openai and google are retired and answer with an error naming opencode" +
+      " (omitting provider/model uses Settings › Nyx Studio default models)." +
+      " Follow the note of the answer: by default you end your turn and get a message in the chat when the" +
+      " generation finishes, and its photos show under your reply without pasting anything." +
+      " Midjourney (reapi): a style goes in the prompt as --sref <code> with --sw 0-1000 for its strength (saved" +
+      " codes: nyx_media_styles; --sref random picks one), or as options.sref, the https URL of an image. To go on" +
+      " from a finished job set options.action (upscale, low_variation, high_variation, reroll, zoom, pan," +
+      " remix_subtle, remix_strong) with task_id, its job id, and index 1-4; animate one with kind video, model" +
+      " midjourney-video, options { task_id, index 0-3 }. On beatapi, Midjourney V9 is model mj-v9 (styles go" +
+      " in the prompt too; options.quality standard, hd or 4k; action variation with task_id and index 1-4) the" +
+      " others are muse-image-2, muse-video-2, seedance-2.6-flash, happywan and kling-v4.5-preview (480p is a draft). nyx_media_catalog lists every model with its options.",
     inputSchema: {
       type: "object",
       properties: {
         provider: PROVIDER_SCHEMA,
-        kind: { type: "string", enum: providers.KINDS, description: "image, video or music." },
+        kind: { type: "string", enum: providers.KINDS, description: "image, video, music or speech (the prompt is read aloud, word for word)." },
         model: { type: "string", description: "The provider's model id, as in nyx_media_build_request." },
         prompt: { type: "string", description: "The prompt. Required and non-empty." },
         options: {
@@ -2806,7 +3240,7 @@ module.exports = plugin.defineWindow((ctx) => {
     call: async (args, context) => {
       const started = Date.now();
       const defs = defaultsMod.normalize(defaultsStore.get());
-      const resolvedGlobal = !args.provider ? defaultsMod.resolveGlobal(defs, args.kind) : null;
+      const resolvedGlobal = !args.provider ? defaultsMod.resolveGlobal(defs, args.kind, providerReady) : null;
       const rawProvider = args.provider || (resolvedGlobal ? resolvedGlobal.provider : "");
       const provider = providerOf(rawProvider);
       const model =
@@ -2822,10 +3256,10 @@ module.exports = plugin.defineWindow((ctx) => {
         prompt: args.prompt,
         options: args.options,
       });
-      const useCodex = provider === "openai" && isOpenAiCodex();
-      const value = useCodex ? "" : await secrets().GetAsync(secretName(provider));
-      if (!useCodex && (typeof value !== "string" || value.length === 0)) {
-        throw new Error(`no ${provider} key is stored; add it in Settings › Nyx Media first. Nothing was sent.`);
+      const withKey = needsKey(provider);
+      const value = withKey ? await secrets().GetAsync(secretName(provider)) : "";
+      if (withKey && (typeof value !== "string" || value.length === 0)) {
+        throw new Error(`no ${provider} key is stored; add it in Settings › Nyx Studio first. Nothing was sent.`);
       }
       const resolvedSessionId =
         (context && typeof context.sessionId === "string" && context.sessionId.trim() !== ""
@@ -2833,6 +3267,7 @@ module.exports = plugin.defineWindow((ctx) => {
           : "") ||
         currentSessionId() ||
         undefined;
+      const chatId = agent.chatOf(resolvedSessionId) || undefined;
       // Approval on: store the draft and let the user spend from the card. Passing confirmSpend does not skip
       // the card; only the Generate button on it does, and it posts exactly once in the background.
       if (approvalOn() && watcher && typeof watcher.draft === "function") {
@@ -2842,11 +3277,12 @@ module.exports = plugin.defineWindow((ctx) => {
           model: model,
           prompt: args.prompt,
           options: args.options,
-          sessionId: resolvedSessionId,
+          sessionId: chatId,
+          askedAt: started,
         });
         showPanel(true);
         // In the app a toast; outside it (another window in front) a system notification, so the card is seen.
-        const askTitle = say("approval.toast", {}, "Nyx Media: approve the generation");
+        const askTitle = say("approval.toast", {}, "Nyx Studio: approve the generation");
         const askBody = say("approval.toastBody", {}, "Press Generate on the card to send it. Nothing is charged until then.");
         if (toastService && typeof toastService.Success === "function") {
           toastService.Success(askTitle, askBody);
@@ -2867,14 +3303,12 @@ module.exports = plugin.defineWindow((ctx) => {
           status: "awaiting_approval",
           card: card,
           note:
-            "Nothing was sent or charged yet. The approval card is open in the Nyx Media side panel, in front;" +
-            " the user presses Generate or Cancel there. Tell the user in one line, in English: \"Press Generate in the" +
-            " Nyx Media panel.\" Do not paste the card" +
-            " block: Rune draws custom code blocks only for its own ui fences, so it would show as plain code." +
+            "Nothing was sent or charged yet. The approval card is open in the Nyx Studio side panel" +
+            (chatGallery.get() === "on" ? " and under your reply;" : ";") +
+            " the user presses Generate or Cancel there. Tell the user so in one line, in their language." +
             " Do not call nyx_media_generate again for this request. After approval the plugin creates the job," +
-            " watches it, saves the files and notifies the user. Then wait in short calls with nyx_media_pending" +
-            " (waitSeconds 20) until this draftId is completed or cancelled; when completed, read its files (they" +
-            " are listed in nyx_media_pending) so the chat shows the images.",
+            " watches it, saves the files and notifies the user." +
+            afterwards("this draftId"),
         };
       }
       // Approval on but no watcher (a host without the task service): there is no card to approve with,
@@ -2883,7 +3317,7 @@ module.exports = plugin.defineWindow((ctx) => {
       if (approvalOn()) {
         throw new Error(
           "Approve each generation is on, but the approval card is not available in this host (no background task service);" +
-            " nothing was sent. Turn off 'Approve each generation' in Settings \u203a Nyx Media to generate directly with confirmSpend.",
+            " nothing was sent. Turn off 'Approve each generation' in Settings \u203a Nyx Studio to generate directly with confirmSpend.",
         );
       }
       // Approval off: the spend guard alone stands between the agent and the POST.
@@ -2899,7 +3333,7 @@ module.exports = plugin.defineWindow((ctx) => {
       let settled = null;
       let running = null;
       if (watcher) {
-        running = startGeneration(provider, wanted, resolvedSessionId, (out) => {
+        running = startGeneration(provider, Object.assign({ askedAt: started }, wanted), chatId, (out) => {
           answer = out;
         });
         showPanel();
@@ -2921,9 +3355,12 @@ module.exports = plugin.defineWindow((ctx) => {
           note:
             "The request was sent once and the provider has not answered yet. Do not call nyx_media_generate again for" +
             " this request: it would be charged twice. The plugin goes on in the background, saves the files and" +
-            " notifies the user. Wait with nyx_media_pending (waitSeconds 20) until this job is no longer sending.",
+            " notifies the user." +
+            afterwards("this job"),
         };
       }
+      // This answer already says how it ended.
+      if (settled) agent.noteTold([settled]);
       if (settled && (settled.state === "failed" || settled.state === "unknown")) {
         throw new Error(settled.error || "the generation failed");
       }
@@ -2942,7 +3379,10 @@ module.exports = plugin.defineWindow((ctx) => {
         downloadError: answer.downloadError,
         note:
           answer.files && answer.files.length > 0
-            ? "Generation completed and saved. Read its files so the chat shows the result."
+            ? "Generation completed and saved." +
+              (chatGallery.get() === "on"
+                ? " The user sees it under your reply: do not paste it. Read a file only if you need to look at it."
+                : " Read its files so the chat shows the result.")
             : "Generation completed." + (answer.downloadError ? " File save note: " + answer.downloadError : ""),
       };
     },
@@ -2972,7 +3412,7 @@ module.exports = plugin.defineWindow((ctx) => {
       },
       additionalProperties: false,
     },
-    call: async (args) => {
+    call: async (args, context) => {
       if (!watcher) {
         throw new Error("background watching is not available in this host; check a job with nyx_media_job_status");
       }
@@ -2981,12 +3421,14 @@ module.exports = plugin.defineWindow((ctx) => {
       for (let i = 0; i < seconds && before > 0 && watcher.runningCount() >= before; i++) {
         await taskApi.wait(1);
       }
-      let jobs = watcher.list().slice().reverse();
+      // Only what belongs to the chat that asks: another project's pictures are not this model's business.
+      const chat = agent.chatOf(context && context.sessionId) || currentSessionId();
+      let jobs = watcher.list().filter((job) => !job.sessionId || job.sessionId === chat).reverse();
       if (args.onlyWatching === true) {
         jobs = jobs.filter((job) => job.state === "watching" || job.state === "sending");
       }
-      // No session is adopted here: this list spans every session, so claiming its jobs for the caller would be wrong.
       const payload = { watching: watcher.watchingCount(), jobs: jobs.slice(0, 20).map(watchSummary) };
+      agent.noteTold(jobs.slice(0, 20), context && context.sessionId);
       const newest = payload.jobs.length > 0 ? payload.jobs[0] : null;
       const inline = newest && newest.state === "completed" ? await inlineImage(newest) : null;
       if (inline) {
@@ -3028,7 +3470,8 @@ module.exports = plugin.defineWindow((ctx) => {
         jobId: args.jobId,
         model: args.model,
         kind: args.kind,
-        sessionId: context && context.sessionId,
+        sessionId: agent.chatOf(context && context.sessionId) || undefined,
+        askedAt: Date.now(),
       });
       // A job that already existed was not given the session by track: adopt it for the chat that asks.
       adoptFromContext(provider, job.jobId, context);
@@ -3036,8 +3479,7 @@ module.exports = plugin.defineWindow((ctx) => {
       const card = panel.cardBlock(job.provider, job.jobId);
       return Object.assign(watchSummary(job), {
         note:
-          "watching; the plugin saves the files and shows a notification when the job finishes. The live card is" +
-          " in the Nyx Media side panel; do not paste the card block in the chat.",
+          "watching; the plugin saves the files and shows a notification when the job finishes." + afterwards("this job"),
         card: card,
       });
     },
@@ -3050,7 +3492,7 @@ module.exports = plugin.defineWindow((ctx) => {
       " processing, queued, modal or other. A completed job returns { provider, jobId, status, artifacts," +
       " credits?, downloads, note }: the artifact URLs, usage.credits when reported, and the files saved to the" +
       " download folder (set download=false to skip saving). A completed job also refreshes the balance shown in" +
-      " Settings › Nyx Media. model is required for cometapi. jobId must match [A-Za-z0-9._-].",
+      " Settings › Nyx Studio. model is required for cometapi. jobId must match [A-Za-z0-9._-].",
     inputSchema: {
       type: "object",
       properties: {
@@ -3080,12 +3522,12 @@ module.exports = plugin.defineWindow((ctx) => {
         throw new Error("jobId must be a non-empty string");
       }
       adoptFromContext(provider, args.jobId.trim(), context);
-      const useCodex = provider === "openai" && isOpenAiCodex();
-      const value = useCodex ? "" : await secrets().GetAsync(secretName(provider));
-      if (!useCodex && (typeof value !== "string" || value.length === 0)) {
-        throw new Error(`no ${provider} key is stored; add it in Settings › Nyx Media first. Nothing was sent.`);
+      const withKey = needsKey(provider);
+      const value = withKey ? await secrets().GetAsync(secretName(provider)) : "";
+      if (withKey && (typeof value !== "string" || value.length === 0)) {
+        throw new Error(`no ${provider} key is stored; add it in Settings › Nyx Studio first. Nothing was sent.`);
       }
-      const out = await generate.jobStatus(args, value, { http: hostHttp });
+      const out = await generate.jobStatus(args, value, { http: hostHttp, server: serverService });
       if (out.status !== "completed") {
         return out;
       }
@@ -3093,19 +3535,32 @@ module.exports = plugin.defineWindow((ctx) => {
       refreshBalanceLater(provider);
       const artifacts = Array.isArray(out.artifacts) ? out.artifacts : [];
       const inline = Array.isArray(out.inline) ? out.inline : [];
+      const blobs = Array.isArray(out.blobs) ? out.blobs : [];
       // Inline bytes are written to disk below; they are never returned to the model.
       delete out.inline;
-      if (args.download === false || (artifacts.length === 0 && inline.length === 0)) {
+      delete out.blobs;
+      if (args.download === false || (artifacts.length === 0 && inline.length === 0 && blobs.length === 0)) {
         return out;
       }
       try {
-        out.downloads = await saveToDisk(
-          provider + "-" + out.jobId,
-          provider,
-          artifacts,
-          inline,
-          CALL_BUDGET_MS - (Date.now() - started),
-        );
+        if (blobs.length > 0) {
+          const got = await saveOpenCodeBlobs(blobs, provider + "-" + out.jobId, artifacts.length);
+          out.downloads = {
+            folder: got.folder,
+            saved: got.files.length,
+            files: got.files.map((path) => ({ path: path, ok: true, via: "blob" })),
+            note: got.files.length + " of " + blobs.length + " file(s) saved in " + got.folder,
+          };
+          if (got.error) out.downloads.error = got.error;
+        } else {
+          out.downloads = await saveToDisk(
+            provider + "-" + out.jobId,
+            provider,
+            artifacts,
+            inline,
+            CALL_BUDGET_MS - (Date.now() - started),
+          );
+        }
         noteSaved(provider, out.jobId, artifacts, out.downloads);
         out.note =
           "completed: " +
@@ -3121,10 +3576,9 @@ module.exports = plugin.defineWindow((ctx) => {
   ctx.AddMcpTool({
     name: "nyx_media_download",
     description:
-      "Save generated files to the download folder set in Settings › Nyx Media (default: Downloads\\nyx-media)." +
+      "Save generated files to the download folder set in Settings › Nyx Studio (default: Downloads\\nyx-media)." +
       " Give either urls (artifact URLs from nyx_media_job_status) or provider + jobId (+ model for cometapi) to" +
-      " look the job up first. Free: it only downloads, and sends no API key to a file server (except Google's own," +
-      " for its own videos, given by provider + jobId). reAPI's" +
+      " look the job up first. Free: it only downloads, and sends no API key to a file server. reAPI's" +
       " artifact host goes through the download proxy when one is set. Returns { folder, saved, files, pending? }.",
     inputSchema: {
       type: "object",
@@ -3139,9 +3593,14 @@ module.exports = plugin.defineWindow((ctx) => {
     },
     call: async (args, context) => {
       const started = Date.now();
-      let urls = Array.isArray(args.urls) ? args.urls : [];
+      let urls = Array.isArray(args.urls) ? args.urls.filter((url) => providers.isPublicHttpsUrl(url)) : [];
+      if (Array.isArray(args.urls) && urls.length < args.urls.length) {
+        throw new Error("urls must be public https URLs; nothing was downloaded");
+      }
       let inline = [];
-      let prefix = typeof args.name === "string" ? args.name : "";
+      // A name of the caller's choice gets a stamp of its own: it must never fall on a file that is already there.
+      const stamp = started.toString(36) + "-" + (++downloadSeq);
+      let prefix = typeof args.name === "string" && args.name.trim() !== "" ? "nyx-media-" + download.safePart(args.name, "file").slice(0, 40) + "-" + stamp : "";
       let known = null;
       let from = "";
       if (urls.length === 0) {
@@ -3150,13 +3609,23 @@ module.exports = plugin.defineWindow((ctx) => {
         }
         const provider = providerOf(args.provider);
         adoptFromContext(provider, args.jobId.trim(), context);
-        const value = await secrets().GetAsync(secretName(provider));
-        if (typeof value !== "string" || value.length === 0) {
-          throw new Error(`no ${provider} key is stored; add it in Settings › Nyx Media first`);
+        const withKey = needsKey(provider);
+        const value = withKey ? await secrets().GetAsync(secretName(provider)) : "";
+        if (withKey && (typeof value !== "string" || value.length === 0)) {
+          throw new Error(`no ${provider} key is stored; add it in Settings › Nyx Studio first`);
         }
-        const job = await generate.jobStatus(args, value, { http: hostHttp });
+        const job = await generate.jobStatus(args, value, { http: hostHttp, server: serverService });
         if (job.status !== "completed") {
           return { jobId: job.jobId, status: job.status, note: "the job is not completed yet; nothing was saved" };
+        }
+        if (Array.isArray(job.blobs) && job.blobs.length > 0) {
+          const got = await saveOpenCodeBlobs(job.blobs, prefix || provider + "-" + job.jobId, 0);
+          return {
+            folder: got.folder,
+            saved: got.files.length,
+            files: got.files.map((path) => ({ path: path, ok: true, via: "blob" })),
+            note: got.files.length + " of " + job.blobs.length + " file(s) saved in " + got.folder + (got.error ? "; " + got.error : ""),
+          };
         }
         urls = Array.isArray(job.artifacts) ? job.artifacts : [];
         inline = Array.isArray(job.inline) ? job.inline : [];
@@ -3173,8 +3642,8 @@ module.exports = plugin.defineWindow((ctx) => {
         ? args.jobId.trim().replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._]+|[._]+$/g, "").slice(0, 80)
         : "";
       const fallbackPrefix = jobPart
-        ? (PROVIDER_LIST.includes(args.provider) ? args.provider + "-" : "nyx-media-") + jobPart
-        : "nyx-media-" + started.toString(36) + "-" + (++downloadSeq);
+        ? "nyx-media-" + jobPart.slice(0, 40) + "-" + stamp
+        : "nyx-media-" + stamp;
       const saved = await saveToDisk(
         prefix || fallbackPrefix,
         from,
@@ -3206,7 +3675,7 @@ module.exports = plugin.defineWindow((ctx) => {
       type: "object",
       properties: {
         provider: PROVIDER_SCHEMA,
-        kind: { type: "string", enum: providers.KINDS, description: "image, video or music." },
+        kind: { type: "string", enum: providers.KINDS, description: "image, video, music or speech (the prompt is read aloud, word for word)." },
         model: {
           type: "string",
           description:
@@ -3223,8 +3692,9 @@ module.exports = plugin.defineWindow((ctx) => {
       additionalProperties: false,
     },
     call: (args) => {
+      const provider = providerOf(args.provider);
       return providers.buildRequest({
-        provider: args.provider,
+        provider: provider,
         kind: args.kind,
         model: args.model,
         prompt: args.prompt,
@@ -3234,15 +3704,83 @@ module.exports = plugin.defineWindow((ctx) => {
   });
 
   ctx.AddMcpTool({
+    name: "nyx_media_voices",
+    description:
+      "The voices for kind speech on elevenlabs, xai (Grok) or fishaudio: { voices: [{ id, name, about }] }, the user's" +
+      " own first. Pass an id as options.voice of nyx_media_generate. Free: one read-only request with the stored key.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        provider: { type: "string", enum: speech.NAMES },
+        search: { type: "string", description: "Words of the name or the description, such as a language or an accent." },
+      },
+      required: ["provider"],
+      additionalProperties: false,
+    },
+    call: async (args) => {
+      if (!speech.has(args.provider)) throw new Error("provider must be one of " + speech.NAMES.join(", "));
+      const search = typeof args.search === "string" ? args.search.trim().slice(0, 100) : "";
+      const got = await readVoices(args.provider, search);
+      if (got.status === "failed") throw new Error("the voices could not be read: " + got.error);
+      return { voices: got.list.slice(0, 100).map((one) => ({ id: one.id, name: one.name, about: one.about })) };
+    },
+  });
+
+  ctx.AddMcpTool({
+    name: "nyx_media_styles",
+    description:
+      "The user's saved Midjourney styles: list them, or save one. With no arguments returns { styles: [{ name, code," +
+      " sv?, notes?, use }] }; use is what to add to a midjourney prompt. With name and code saves that style, or" +
+      " renames the one already saved with that code. Local only: no network request, nothing charged.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "With code: the name to save the style under." },
+        code: { type: "string", description: "With name: the numeric --sref code." },
+        sv: { type: "string", description: "Optional style version of the code, 4 or 6." },
+        thumb: { type: "string", description: "Optional local picture path shown with the style in the Styles screen." },
+      },
+      additionalProperties: false,
+    },
+    call: (args) => {
+      const opts = args && typeof args === "object" ? args : {};
+      let list = sref.normalizeLibrary(styleRefsStore.get());
+      if (opts.name !== undefined || opts.code !== undefined) {
+        const code = sref.normalize(opts.code);
+        if (!code) throw new Error("code must be a numeric --sref code, such as 1234567");
+        const old = list.find((style) => style.code === code);
+        list = sref.upsertStyle(list, Object.assign({}, old, { name: opts.name, code: code }, opts.sv === undefined ? {} : { sv: opts.sv }, opts.thumb === undefined ? {} : { thumb: opts.thumb }));
+        styleRefsStore.set(list);
+        if (changedSignal) changedSignal.Fire();
+      }
+      return {
+        styles: list.map((style) =>
+          Object.assign({ name: style.name, code: style.code }, style.sv ? { sv: style.sv } : {}, style.notes ? { notes: style.notes } : {}, {
+            use: sref.withCode("", style.code, style.sv).trim(),
+          }),
+        ),
+      };
+    },
+  });
+
+  // What one request costs with these options (the defaults when none are given), as the catalog reports it.
+  function estimateOf(entry) {
+    const known = catalog.estimateCost({ provider: entry.provider, kind: entry.kind, model: entry.model });
+    if (known.known) return known;
+    const usd = prices.usdOf({ provider: entry.provider, kind: entry.kind, model: entry.model, options: {} });
+    return usd === null ? known : Object.assign({}, known, { known: true, amountUsd: Number(usd.toFixed(4)), currency: "USD", reason: "provider-price-list-default-options" });
+  }
+
+  ctx.AddMcpTool({
     name: "nyx_media_catalog",
     description:
-      "List available Nyx Media models, supported controls, URL limits, shape presets and verified cost estimates." +
+      "List available Nyx Studio models, supported controls, URL limits, shape presets and verified cost estimates." +
       " Pure local lookup: sends no network request and requires no API key.",
     inputSchema: {
       type: "object",
       properties: {
-        provider: { type: "string", enum: providers.PROVIDERS, description: "Filter by provider: reapi, cometapi or openai." },
-        kind: { type: "string", enum: providers.KINDS, description: "Filter by kind: image, video or music." },
+        provider: PROVIDER_SCHEMA,
+        kind: { type: "string", enum: providers.KINDS, description: "Filter by kind: image, video, music or speech (the prompt is read aloud, word for word)." },
         model: { type: "string", description: "Optional model id to inspect one entry in detail." },
         editing: { type: "boolean", description: "When true, return only image models that accept reference images." },
       },
@@ -3250,6 +3788,9 @@ module.exports = plugin.defineWindow((ctx) => {
     },
     call: (args) => {
       const opts = args && typeof args === "object" ? args : {};
+      if (opts.provider !== undefined) {
+        providerOf(opts.provider);
+      }
       if (typeof opts.model === "string" && opts.model.trim() !== "") {
         const entry = catalog.catalogEntry({
           provider: opts.provider,
@@ -3262,7 +3803,7 @@ module.exports = plugin.defineWindow((ctx) => {
         return {
           models: [entry],
           presets: entry.kind === "image" ? presets.presetsFor(entry) : [],
-          estimate: catalog.estimateCost({ provider: entry.provider, kind: entry.kind, model: entry.model }),
+          estimate: estimateOf(entry),
         };
       }
       const filter = {};
@@ -3278,7 +3819,7 @@ module.exports = plugin.defineWindow((ctx) => {
       return {
         models: models.map((entry) =>
           Object.assign({}, entry, {
-            estimate: catalog.estimateCost({ provider: entry.provider, kind: entry.kind, model: entry.model }),
+            estimate: estimateOf(entry),
           }),
         ),
         presets: presets.listPresets ? presets.listPresets() : presets.PRESETS,
@@ -3288,39 +3829,55 @@ module.exports = plugin.defineWindow((ctx) => {
   });
 
   // -----------------------------------------------------------------------------------------------------------
-  // Settings › Nyx Media (milestone 3): the same keys, pasted once in a secure field. The page is registered even
+  // Settings › Nyx Studio (milestone 3): the same keys, pasted once in a secure field. The page is registered even
   // without the keyring, because it then says so in one line instead of showing key fields.
+  const chatStyleStore = textStore("chatStyle", inlineMod.DEFAULT);
+  const customStore = textStore("customProvider", "");
+  custom.load(customStore.get());
   page = settingsPage.create(ctx, {
+    customStore: customStore,
     providers: providers,
     check: check,
     balance: balance,
     http: hostHttp,
-    secrets: secretsOrNull,
+    secrets: keysOrNull,
+    fromBots: (provider) => fromBots[provider] === true,
     secretName: secretName,
     checkValue: checkValue,
     defaultsStore: defaultsStore,
-    openaiMode: openaiModeStore,
     confirm: confirmed,
     look: lookKey,
-    checkCodex: () => codexMod.checkStatus(processService),
+    // OpenCode's page: no key field, just the live model list and a Refresh button.
+    openCodeList: () => refreshOpenCodeModels(),
     downloads: downloads,
     approval: { get: approvalMode, set: setApprovalMode },
+    chatGallery: chatGallery,
+    chatStyle: {
+      get: () => inlineMod.styleOf(chatStyleStore.get()),
+      set: (next) => {
+        chatStyleStore.set(inlineMod.styleOf(next));
+        if (changedSignal) changedSignal.Fire();
+      },
+    },
+    agentNotice: agentNotice,
     showComposerPill: { get: composerPillMode, set: setShowComposerPill },
     showComposerToolbar: { get: composerToolbarMode, set: setShowComposerToolbar },
     // CometAPI's balance needs a personal access token (Usage → View), stored apart from its API key.
     usageSecretName: COMETAPI_USAGE_SECRET,
     rebuild: () => rebuildFromFolder(),
+    openLink: systemService && typeof systemService.OpenExternal === "function" ? (url) => systemService.OpenExternal(url) : null,
   });
+  // Load the OpenCode models once at startup, in the background; a missing route leaves the list empty.
+  refreshOpenCodeModels().catch(() => {});
   // The panel launcher is the only New tab entry: a session.panel menu item would list the same panel a second
   // time, without the description. The photo icon matches the plugin's media icon elsewhere.
   if (typeof ctx.AddPanel === "function") ctx.AddPanel({
     id: panel.PANEL_ID,
     order: 40,
     title: page.t("panel.title"),
-    description: page.t("panel.description"),
-    icon: "outline-photo",
+    icon: "models",
     width: 380,
-    mobile: { title: page.t("panel.title"), order: 50, kind: "drawer", icon: "outline-photo" },
+    mobile: { title: page.t("panel.title"), order: 50, kind: "drawer", icon: "models" },
     render: (view, props) => {
       noteSession(props);
       return panelView.render(view, props);
@@ -3341,31 +3898,90 @@ module.exports = plugin.defineWindow((ctx) => {
     });
   }
 
-  if (typeof ctx.AddDialog === "function") {
+  // Under each reply, what its agent asked to generate, and what the user made in the composer since: the card while it is made and the photos once it is done, with
+  // nothing for the agent to paste. A turn goes from the user's message to the next one.
+  const spans = new Map();
+  if (timelineService && timelineService.Changed && typeof timelineService.Changed.Connect === "function") {
+    timelineService.Changed.Connect(() => spans.clear());
+  }
+  function turnSpan(sessionId, messageId) {
+    let known = spans.get(sessionId);
+    if (!known || !known.has(messageId)) {
+      known = new Map();
+      const turns = timelineService.Turns(sessionId) || [];
+      let from = 0;
+      let open = [];
+      for (const turn of turns) {
+        if (turn.role === "user") {
+          for (const span of open) span.to = turn.timestamp;
+          open = [];
+          from = turn.timestamp;
+        } else if (from > 0 || turn.timestamp > 0) {
+          const span = { from: from || turn.timestamp, to: Infinity };
+          known.set(turn.messageId, span);
+          open.push(span);
+        }
+      }
+      if (!known.has(messageId)) known.set(messageId, null);
+      spans.set(sessionId, known);
+    }
+    return known.get(messageId);
+  }
+  // The chats where something was asked for, once for each list.
+  let askedFor = null;
+  function askedIn(sessionId) {
+    const list = watcher.list();
+    if (!askedFor || askedFor.list !== list) askedFor = { list: list, ids: new Set(list.filter((job) => job.askedAt > 0 || job.chatAt > 0).map((job) => job.sessionId)) };
+    return askedFor.ids.has(sessionId);
+  }
+  if (typeof ctx.AddSlot === "function" && timelineService && typeof timelineService.Turns === "function") {
     try {
-      ctx.AddDialog({
-        id: EDIT_DIALOG_ID,
-        title: page.t("edit.title"),
-        size: "medium",
-        render: (view, props) => renderEditDialog(view, props),
-      });
-      ctx.AddDialog({
-        id: STUDIO_DIALOG_ID,
-        title: say("studio.title", {}, "Nyx Media Studio"),
-        size: "tall",
-        render: (view) => {
-          return studioView.render(view);
+      ctx.AddSlot({
+        id: "nyx-reply",
+        at: "session.message.footer",
+        order: -20,
+        render: (view, props) => {
+          if (changedSignal) changedSignal.Version();
+          if (chatGallery.get() !== "on" || !watcher || !props || !props.sessionId) return null;
+          // Most chats have no generation: nothing is asked of the timeline for them.
+          if (!askedIn(props.sessionId)) return null;
+          return panelView.renderReply(view, props, turnSpan(props.sessionId, props.messageId));
         },
       });
     } catch (err) {
-      // A host without dialogs keeps the gallery; Edit then only explains itself through the panel.
+      // A host without the slot keeps the side panel.
+    }
+  }
+
+  if (typeof ctx.AddDialog === "function") {
+    try {
+      ctx.AddDialog({
+        id: VIEWER_DIALOG_ID,
+        size: "fullscreen",
+        render: (view) => {
+          if (changedSignal) changedSignal.Version();
+          return panelView.viewer.render("dialog");
+        },
+        onDismiss: () => panelView.viewer.closed(),
+      });
+      ctx.AddDialog({
+        id: STUDIO_DIALOG_ID,
+        title: say("studio.title", {}, "Nyx Studio"),
+        size: "tall",
+        render: (view) => {
+          if (changedSignal) changedSignal.Version();
+          return creatorView.render(view);
+        },
+      });
+    } catch (err) {
+      // A host without dialogs keeps the gallery.
     }
   }
 
   if (typeof ctx.AddCommand === "function") {
     ctx.AddCommand({
       id: "open-studio",
-      title: say("studio.title", {}, "Nyx Media Studio") + ": " + say("studio.open", {}, "New generation"),
+      title: say("studio.title", {}, "Nyx Studio") + ": " + say("studio.open", {}, "New generation"),
       keywords: "nyx media studio create generate image video music sref crear generar",
       section: "general",
       run: () => openStudio({}),
@@ -3381,12 +3997,12 @@ module.exports = plugin.defineWindow((ctx) => {
         }
       },
     });
-    // Open the panel already filtered by kind or by shape preset. These only write the panel preferences:
-    // no text is routed into the composer and nothing is generated or sent.
+    // The composer, ready for one kind or one shape. Nothing is sent.
     const kindCommands = [
       ["open-images", "command.images", "image"],
       ["open-video", "command.video", "video"],
       ["open-music", "command.music", "music"],
+      ["open-speech", "command.speech", "speech"],
     ];
     for (const [id, key, kind] of kindCommands) {
       ctx.AddCommand({
@@ -3394,7 +4010,7 @@ module.exports = plugin.defineWindow((ctx) => {
         title: page.t(key),
         keywords: "nyx media " + kind + " imagen video musica",
         section: "general",
-        run: () => openPanelWith({ kind: kind, preset: "" }),
+        run: () => openStudio({ kind: kind }),
       });
     }
     for (const presetId of ["wallpaper", "mobile", "post"]) {
@@ -3403,7 +4019,7 @@ module.exports = plugin.defineWindow((ctx) => {
         title: page.t("command." + presetId),
         keywords: "nyx media " + presetId + " preset imagen fondo movil",
         section: "general",
-        run: () => openPanelWith({ kind: "image", preset: presetId }),
+        run: () => openStudio({ kind: "image", preset: presetId }),
       });
     }
   }
@@ -3418,7 +4034,7 @@ module.exports = plugin.defineWindow((ctx) => {
             if (!composerPillOn()) {
               return null;
             }
-            return { icon: "outline-photo", label: page.t("panel.title"), title: page.t("panel.open") };
+            return { icon: "models", label: page.t("panel.title"), title: page.t("panel.open") };
           },
           run: () => openPanelWith({}),
         }) || null;
@@ -3427,7 +4043,7 @@ module.exports = plugin.defineWindow((ctx) => {
     // The pill is an extra way in; the commands and the panel tab remain.
   }
 
-  // The composer's + menu (contract 1.22): Image and Video open the panel already filtered to that kind.
+  // The composer's + menu (contract 1.22): each kind opens the Nyx Studio composer.
   try {
     if (typeof ctx.AddMenuItem === "function") {
       ctx.AddMenuItem({
@@ -3436,7 +4052,7 @@ module.exports = plugin.defineWindow((ctx) => {
         order: 40,
         title: page.t("composer.image"),
         icon: "outline-photo",
-        run: () => openPanelWith({ kind: "image", preset: "" }),
+        run: () => openStudio({ kind: "image" }),
       });
       ctx.AddMenuItem({
         menu: "composer.add",
@@ -3444,7 +4060,7 @@ module.exports = plugin.defineWindow((ctx) => {
         order: 41,
         title: page.t("composer.video"),
         icon: "outline-video",
-        run: () => openPanelWith({ kind: "video", preset: "" }),
+        run: () => openStudio({ kind: "video" }),
       });
       ctx.AddMenuItem({
         menu: "composer.add",
@@ -3452,7 +4068,15 @@ module.exports = plugin.defineWindow((ctx) => {
         order: 42,
         title: page.t("composer.music"),
         icon: "outline-audio",
-        run: () => openPanelWith({ kind: "music", preset: "" }),
+        run: () => openStudio({ kind: "music" }),
+      });
+      ctx.AddMenuItem({
+        menu: "composer.add",
+        id: "nyx-composer-speech",
+        order: 43,
+        title: page.t("composer.speech"),
+        icon: "speech-bubble",
+        run: () => openStudio({ kind: "speech" }),
       });
     }
   } catch (err) {
@@ -3465,7 +4089,7 @@ module.exports = plugin.defineWindow((ctx) => {
       ctx.AddMentionProvider({
         id: "nyx",
         label: page.t("mention.label"),
-        icon: "outline-photo",
+        icon: "models",
         prefix: MENTION_PREFIX,
         query: (text) => mentionItems(text),
       });
@@ -3484,7 +4108,6 @@ module.exports = plugin.defineWindow((ctx) => {
       if (!(count > 0)) {
         return null;
       }
-      const compact = Boolean(props && props.compact === true);
       const label = say("composer.toolbar", { count: count }, "Nyx: " + count + " running");
       const open = () => {
         try {
@@ -3493,48 +4116,15 @@ module.exports = plugin.defineWindow((ctx) => {
           // Opening the panel is best effort.
         }
       };
-      const build = () => {
-        if (compact) {
-          return ui.iconButton({
-            key: "nyx-composer-toolbar",
-            icon: "outline-photo",
-            label: label,
-            help: label,
-            variant: "ghost",
-            size: "small",
-            onPress: open,
-          });
-        }
-        const children = [];
-        if (!reducedMotion() && typeof ui.progressBar === "function") {
-          children.push(
-            ui.progressBar({
-              key: "nyx-composer-progress",
-              w: 40,
-              height: 3,
-              indeterminate: true,
-              tone: "accent",
-              label: label,
-            }),
-          );
-        }
-        children.push(
-          ui.button({
-            key: "nyx-composer-toolbar",
-            icon: "outline-photo",
-            text: label,
-            help: label,
-            variant: "ghost",
-            size: "small",
-            onPress: open,
-          }),
-        );
-        return ui.row({ key: "nyx-composer-toolbar-row", gap: 6, align: "center" }, children);
-      };
+      // The app's spinner and how many: its words are under the pointer.
+      const build = () =>
+        ui.row({ key: "nyx-composer-toolbar", h: 28, px: 6, gap: 6, radius: 8, align: "center", shrink: false, hover: "surface-hover", role: "button", label: label, help: label, helpSide: "top", cursor: "pointer", onPress: open }, [
+          reducedMotion() || typeof ui.loader !== "function" ? ui.icon("clock", { size: 14, color: "icon-weak" }) : ui.loader({ size: 14 }),
+          ui.text("{1}", { size: 12, color: "text-weak", tabular: true }, String(count)),
+        ]);
       const version = [
         changedSignal ? changedSignal.Version() : 0,
         count,
-        compact ? "1" : "0",
         reducedMotion() ? "1" : "0",
         label,
       ].join("|");
@@ -3565,7 +4155,7 @@ module.exports = plugin.defineWindow((ctx) => {
     id: "nyx-media",
     title: page.t("page.title"),
     description: page.t("page.description"),
-    icon: "lock",
+    icon: "models",
     entries: page.entries,
     render: page.render,
   });

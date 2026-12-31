@@ -59,7 +59,7 @@ test("controlsFor preserves catalog order, drops references and redundant aliase
   assert.deepEqual(keys, [
     "version", "aspect_ratio", "speed", "quality", "stylize", "chaos", "weird",
     "seed", "negative_prompt", "style", "stop", "raw", "draft", "hd", "tile", "niji",
-    "content_filter",
+    "content_filter", "sw", "cw", "dw", "iw", "extra",
   ]);
   assert.ok(!keys.includes("size"), "size alias must be omitted when aspect_ratio is shown");
   assert.ok(!keys.includes("image_urls"), "url-list controls belong to references");
@@ -146,8 +146,11 @@ test("controlsFor uses select for small integer ranges and number for wide ones"
   assert.equal(thinking.unverified, true);
 });
 
+// What only the panel fills in, about a job already made.
+const FOLLOWUP_ONLY = ["action", "task_id", "index", "custom_id", "zoom_ratio", "direction", "dimensions", "own_prompt"];
+
 test("controlsFor keeps every editable control across the catalog within the descriptor shape", () => {
-  const allowedKeys = new Set(["key", "type", "values", "min", "max", "step", "unverified", "example", "uiKind"]);
+  const allowedKeys = new Set(["key", "type", "values", "min", "max", "step", "default", "unverified", "example", "uiKind"]);
   const allowedKinds = new Set(["select", "switch", "number", "text"]);
   const all = catalog.listCatalog();
   assert.ok(all.length > 0);
@@ -159,6 +162,7 @@ test("controlsFor keeps every editable control across the catalog within the des
       const raw = modelEntry.controls[key];
       if (!raw || typeof raw !== "object") continue;
       if (raw.type === "url-list" || raw.type === "url" || raw.aliasFor) continue;
+      if (modelEntry.controls.task_id && FOLLOWUP_ONLY.includes(key)) continue;
       expectedKeys.push(key);
     }
     assert.deepEqual(keys, expectedKeys, modelEntry.provider + " " + modelEntry.model);

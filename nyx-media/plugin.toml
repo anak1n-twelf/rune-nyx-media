@@ -1,10 +1,12 @@
 id = "nyx-media"
-name = "Nyx Media"
-version = "0.15.0"
+name = "Nyx Studio"
+version = "0.25.3"
 contract = "1.22"
-description = "Stores Nyx media provider keys in the OS keyring, builds reAPI, CometAPI and OpenAI media requests, creates and checks media jobs with an explicit spend guard, saves the generated files, and shows each provider's balance."
+description = "Stores media provider keys in the OS keyring, builds reAPI, CometAPI, BeatAPI and OpenCode media requests, creates and checks media jobs with an explicit spend guard, saves the generated files, and shows each provider's balance."
 entry = "init.js"
-capabilities = ["network", "process", "secrets"]
+# server-write: one message in the chat when a generation its agent asked for has finished (Settings > General).
+# windows: ParentBounds for the app window width (the panel's full-screen layout); the viewer no longer opens its own window.
+capabilities = ["network", "process", "secrets", "server-write", "windows", "shaders"]
 
 [[stores]]
 name = "downloadFolder"
@@ -33,5 +35,20 @@ name = "styleRefs"
 [[stores]]
 name = "defaults"
 
+# The last model of each kind and the last voice of each provider.
 [[stores]]
-name = "openaiMode"
+name = "studioLast"
+
+[[stores]]
+name = "chatGallery"
+
+# The design of a generation in the chat: dots, line, thumbs, mist, outline or card.
+[[stores]]
+name = "chatStyle"
+
+[[stores]]
+name = "agentNotice"
+
+# The address and the models of the user's own provider; its key is in the keyring.
+[[stores]]
+name = "customProvider"

@@ -10,18 +10,26 @@
 // Authorization header raw (no "Bearer"), and the balance is data.balance. The user creates the token and stores
 // it in Settings; it lives in the keyring under its own name.
 //
+// BeatAPI: GET /v1/usage with the API key, answering data.credit_balance in US dollars.
+//
 // The secret travels as a header only, and only the number leaves this module.
 
+const beat = require("./beat-models");
 const http = require("./http");
 const check = require("./check");
+const speech = require("./speech");
 
-const SUPPORTED = ["reapi", "cometapi"];
+// OpenCode is not here: it has no balance of its own, because it spends the providers connected in OpenCode.
+const SUPPORTED = ["reapi", "cometapi", "beatapi"].concat(speech.NAMES.filter((name) => speech.PROVIDERS[name].balance));
+// Where the number is money and not credits of the provider.
+const IN_USD = ["cometapi", "beatapi"].concat(SUPPORTED.filter((name) => speech.has(name) && speech.PROVIDERS[name].balance.usd));
 
 const COMETAPI_STATS_URL = "https://api.cometapi.com/api/user/self/stats";
 
 const BALANCE_FIELDS = {
   reapi: ["balance", "credits", "remaining_credits"],
   cometapi: ["balance"],
+  beatapi: ["credit_balance"],
 };
 
 function numberOf(value) {
@@ -35,6 +43,10 @@ function numberOf(value) {
 }
 
 function readBalance(provider, body) {
+  if (speech.has(provider)) {
+    const left = body && typeof body === "object" ? speech.PROVIDERS[provider].balance.read(body) : null;
+    return left === null ? null : { value: left, field: "credit" };
+  }
   const roots = [];
   if (body && typeof body === "object") {
     roots.push(body);
@@ -63,14 +75,16 @@ async function fetchBalance(provider, key, options) {
   }
   const opts = options && typeof options === "object" ? options : {};
   const isCometApi = provider === "cometapi";
+  const voice = speech.has(provider) ? speech.PROVIDERS[provider] : null;
+  const headers = { ...(voice ? voice.auth(key) : { Authorization: isCometApi ? key : "Bearer " + key }), Accept: "application/json" };
+  if (provider === "beatapi") {
+    headers["User-Agent"] = beat.USER_AGENT;
+  }
   const result = await http.request(
     {
       method: "GET",
-      url: isCometApi ? COMETAPI_STATS_URL : check.checkUrl(provider),
-      headers: {
-        Authorization: isCometApi ? key : "Bearer " + key,
-        Accept: "application/json",
-      },
+      url: voice ? voice.host + voice.balance.path : isCometApi ? COMETAPI_STATS_URL : check.checkUrl(provider),
+      headers: headers,
       secret: key,
       timeoutMs: opts.timeoutMs,
     },
@@ -89,4 +103,4 @@ async function fetchBalance(provider, key, options) {
   return { provider: provider, ok: true, status: result.status, balance: found.value, field: found.field };
 }
 
-module.exports = { fetchBalance, readBalance, SUPPORTED, COMETAPI_STATS_URL };
+module.exports = { fetchBalance, readBalance, SUPPORTED, IN_USD, COMETAPI_STATS_URL };

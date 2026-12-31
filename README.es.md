@@ -2,8 +2,8 @@
 
 # Nyx Media para OpenCode Rune
 
-**Genera imágenes, vídeo y música desde el chat de OpenCode con reAPI, CometAPI, Google Gemini y OpenAI, y aprueba cada
-generación con un clic antes de que se cobre nada.**
+**Genera imágenes, vídeo, música y voz desde el chat de OpenCode con reAPI, CometAPI, BeatAPI o los proveedores que ya
+conectaste en OpenCode, y aprueba cada generación con un clic antes de que se cobre nada.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/anak1n-twelf/rune-nyx-media?label=release)](https://github.com/anak1n-twelf/rune-nyx-media/releases/latest)
@@ -18,6 +18,11 @@ generación con un clic antes de que se cobre nada.**
 
 </div>
 
+> **¿Vienes de la 0.15 o anterior?** Los proveedores propios de OpenAI (clave y Codex) y Google Gemini ya no están.
+> Conéctalos en **Ajustes › Proveedores** de OpenCode y elígelos aquí en **OpenCode**. Los trabajos antiguos se siguen
+> abriendo y tus claves guardadas no se tocan. La app muestra el plugin como **Nyx Studio**; su id sigue siendo
+> `nyx-media`. Algunas capturas son de una versión anterior.
+
 ![Nyx Media: cuatro variantes de Midjourney en el chat y el panel de trabajos al lado](nyx-media/docs/images/hero.jpg)
 
 Nyx Media da al agente de OpenCode Rune unas herramientas `nyx_media_*` para APIs de medios de pago. Pide un
@@ -29,7 +34,8 @@ archivos en la carpeta que elijas y muestra el resultado en el chat y en su prop
 - **Las claves nunca pasan por el chat.** Se pegan una vez en Ajustes y se guardan en el llavero del sistema.
 - **Los trabajos sobreviven al chat.** El plugin vigila cada trabajo por su cuenta, guarda los archivos y te avisa,
   aunque el turno del agente ya haya terminado.
-- **Un panel con todo lo que has generado**, de todas las sesiones, en vista de tarjetas, cuadrícula o lista.
+- **Un panel con todo lo que has generado**, de todas las sesiones, en cinco vistas.
+- **O créalo tú.** Un destello en el composer de OpenCode lo convierte en una barra de creación, con el precio antes de enviar.
 
 ## Recorrido
 
@@ -55,8 +61,9 @@ petición de tu equipo.
 
 ![Variantes de Midjourney en el chat](nyx-media/docs/images/chat-gallery.jpg)
 
-Cuando el trabajo termina, el agente lee los archivos guardados y Rune los muestra en la conversación. Un trabajo
-de Midjourney trae sus cuatro variantes; imágenes, vídeos y música quedan en tu carpeta de generaciones.
+La aprobación, el progreso y los archivos terminados salen bajo la respuesta que los pidió, y también lo que creas en el
+composer. Los vídeos se reproducen ahí mismo, y fotos y vídeos se abren a pantalla completa. El agente recibe un mensaje
+cuando termina su generación y sigue solo. En **Ajustes › General** hay seis diseños y se puede desactivar todo esto.
 
 ### Un panel para cada generación
 
@@ -67,8 +74,8 @@ el prompt, el proveedor, el tiempo y lo que costó, en dólares y en créditos. 
 esqueleto animado. Al pasar el ratón por una tarjeta puedes abrir el archivo en su carpeta, copiar el id del
 trabajo, mover los archivos a la Papelera de reciclaje o quitar la tarjeta.
 
-Cambia entre **This session** y **All sessions**, y filtra por **Images**, **Video** o **Music**. Tres vistas que
-se recuerdan entre reinicios:
+Cambia entre **This session** y **All sessions**, y filtra por **Images**, **Video** o **Music**. Cinco vistas
+(tarjetas, cuadrícula, lista, mosaico y escaparate) que se recuerdan entre reinicios:
 
 | Cuadrícula | Lista |
 | --- | --- |
@@ -77,6 +84,11 @@ se recuerdan entre reinicios:
 La cuadrícula y la lista cargan una imagen por trabajo filtrado. Las tarjetas cargan hasta cuatro.
 Si Rune no puede leer la imagen directamente, el panel puede mostrar una versión reducida incluso al
 ampliarla. Abre el archivo guardado para verlo a resolución completa.
+
+### Estilos y continuaciones de Midjourney
+
+Guarda tus códigos `--sref` con una imagen de cada uno, usa cualquier imagen como estilo, y varía, amplía, aleja, desplaza,
+repite o anima una de las cuatro imágenes. Cada continuación es un borrador con su precio por delante.
 
 ### Música con Suno
 
@@ -92,7 +104,7 @@ sonido con tonalidad y tempo.
 
 - **Dónde se guardan las generaciones**: la carpeta donde se descarga cada trabajo terminado, con **Open folder**.
 - **Generation**: el interruptor **Approve each generation**.
-- **Una sección por proveedor**: pega la clave una vez (va al llavero del sistema y el campo se vacía),
+- **Proveedores**: pega la clave una vez (va al llavero del sistema y el campo se vacía),
   compruébala con **Check** mediante una petición gratuita de solo lectura, bórrala con **Delete** y consulta el
   saldo de la cuenta cuando el proveedor lo ofrece.
 
@@ -109,10 +121,12 @@ se verifican. Es opcional y solo hace falta en redes que bloquean ese servidor. 
 | --- | --- |
 | [reAPI](https://reapi.ai) | Imágenes, vídeo y música (Suno). Saldo visible en Ajustes. |
 | [CometAPI](https://www.cometapi.com) | Imágenes y vídeo. Saldo visible en Ajustes con un token de uso. |
-| [OpenAI](https://platform.openai.com) | Imágenes, con clave de API o con tu suscripción de ChatGPT mediante Codex CLI. |
-| [Google Gemini](https://ai.google.dev) | Imágenes y vídeo. |
+| [BeatAPI](https://beatapi.io) | Imágenes y vídeo. Saldo visible en Ajustes. |
+| OpenCode | Imágenes y vídeo con los proveedores que conectaste en OpenCode (Gemini, OpenAI, OpenRouter…). Sin clave aquí. |
+| ElevenLabs, Grok y Fish Audio | Voz: un texto leído palabra por palabra. Sirven las claves guardadas en el plugin Bots. |
+| El tuyo | Imágenes de cualquier servidor que funcione como el de OpenAI: un servicio, una pasarela o un programa de tu equipo. |
 
-Modelos que el plugin conoce hoy, por proveedor y tipo:
+Los modelos principales por proveedor y tipo; el resto está en la [guía del plugin](nyx-media/README.md#image-models-on-reapi):
 
 | Proveedor | Tipo | Modelos | Destacado |
 | --- | --- | --- | --- |
@@ -132,16 +146,19 @@ Modelos que el plugin conoce hoy, por proveedor y tipo:
 | CometAPI | Vídeo | `veo3.1`, `veo3.1-fast` | Duración y tamaño |
 | CometAPI | Vídeo | `minimax-h3`, `minimax-h3-max` | Duración y tamaño |
 | CometAPI | Vídeo | `kling-*` | Relación de aspecto, duración, standard / pro, sonido |
-| OpenAI | Imagen | `gpt-image-2` y posteriores | Clave de API o Codex CLI |
-| Google | Imagen | `gemini-*-image*` | Imágenes de referencia locales o públicas |
-| Google | Vídeo | `gemini-omni-1.2-flash`, `veo-*` | Imágenes de referencia locales o públicas |
+| reAPI | Imagen | `midjourney-v9` | HD, thinking, `--sref`, y después ampliar, variar, repetir y describir |
+| reAPI | Imagen | Seedream 5.5 y 5.0 Pro, FLUX 3.1, FLUX Kontext, Qwen Image 3.0, Grok Imagine 2.0, Muse Image 2 y más | Cada uno con sus opciones documentadas |
+| BeatAPI | Imagen | `mj-v9`, `muse-image-2` | Midjourney V9 con tus estilos |
+| BeatAPI | Vídeo | `muse-video-2`, `seedance-2.6-flash`, `happywan`, `kling-v4.5-preview` | Precio por delante; Kling a 480p es un borrador |
+| OpenCode | Imagen y vídeo | Los modelos activos de tus proveedores conectados | Solo las opciones que declara cada modelo |
+| Voz | Voz | `eleven_v4`, `grok-tts`, `s3-pro` y otros | Lista de voces con muestras, precio según la longitud |
 
 **Esta lista irá creciendo.** Añadimos modelos y proveedores a medida que salen; sigue las
 [releases](https://github.com/anak1n-twelf/rune-nyx-media/releases) o abre un issue para pedir uno.
 
 Las opciones se comprueban contra cada modelo antes de enviar nada: una opción que el modelo no admite, o un valor
 fuera de su rango, se rechaza con la lista de valores válidos, así que una errata nunca cuesta créditos. Los
-modelos que responden en la misma petición (OpenAI, las imágenes de Gemini, y la familia GPT Image y Nano Banana 3 de
+modelos que responden en la misma petición (los de imagen de OpenCode, las voces, y la familia GPT Image y Nano Banana 3 de
 CometAPI) se guardan en cuanto responden.
 
 ## Instalación
@@ -262,5 +279,5 @@ pulsa **Reload** en Settings › Extensions › Plugins.
 
 ## Licencia
 
-[MIT](LICENSE). Nyx Media es un plugin independiente, sin relación con reAPI, CometAPI, OpenAI, Midjourney, Suno
+[MIT](LICENSE). Nyx Media es un plugin independiente, sin relación con reAPI, CometAPI, BeatAPI, OpenAI, Google, ElevenLabs, xAI, Fish Audio, Midjourney, Suno
 ni el proyecto OpenCode. Lo que generes se rige por los términos y precios de cada proveedor.

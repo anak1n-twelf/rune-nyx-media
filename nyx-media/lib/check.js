@@ -10,23 +10,40 @@
 // the host Http service answers this GET in a real Rune run (see lib/http.js).
 
 const http = require("./http");
+const beat = require("./beat-models");
+const opencode = require("./opencode");
 const providers = require("./providers");
+const custom = require("./custom");
+const speech = require("./speech");
 
 // Free, read-only endpoints. CometAPI's trailing slash is required: without it the server answers 301.
 const PATHS = {
   reapi: "/balance",
   cometapi: "/api/usage/token/",
-  openai: "/models",
-  google: "/models",
+  beatapi: "/v1/usage",
+  // OpenCode has no key and no key check route; checkKey asks the Server service for its model list instead.
+  opencode: "/api/model?types=image",
 };
 
 function checkUrl(provider) {
+  if (speech.has(provider)) {
+    return speech.PROVIDERS[provider].host + speech.PROVIDERS[provider].check;
+  }
+  if (provider === custom.NAME) {
+    return custom.get().url + "/models";
+  }
   return providers.BASE_URLS[provider] + PATHS[provider];
 }
 
 function noteFor(provider, result) {
   if (result.error) {
     return "no answer: " + result.error;
+  }
+  if (provider === custom.NAME) {
+    if (result.status === 404 || result.status === 405) return "it answers, but it has no model list to check the key with";
+    const list = result.ok && result.json && Array.isArray(result.json.data) ? result.json.data.map((one) => one && one.id) : [];
+    const missing = list.length > 0 ? custom.get().models.filter((name) => !list.includes(name)) : [];
+    if (missing.length > 0) return "accepted, but its list does not have: " + missing.join(", ");
   }
   if (result.ok) {
     return `accepted: the ${provider} endpoint answered HTTP ${result.status}`;
@@ -47,14 +64,34 @@ async function checkKey(provider, key, options) {
   if (!providers.PROVIDERS.includes(provider)) {
     throw new Error(`provider must be one of ${providers.PROVIDERS.join(", ")}; got ${JSON.stringify(provider)}`);
   }
-  if (typeof key !== "string" || key.trim() === "") {
+  const opts = options && typeof options === "object" ? options : {};
+  // OpenCode needs no key: it uses what the user connected in OpenCode, through the host Server service.
+  if (provider === "opencode") {
+    if (!opts.server) {
+      throw new Error("the opencode check needs the host Server service");
+    }
+    const listed = await opencode.list(opts.server, { timeout: opts.timeout });
+    return {
+      provider: provider,
+      configured: true,
+      status: listed.ok ? 200 : listed.status || 0,
+      ok: listed.ok === true,
+      note: listed.ok
+        ? `accepted: OpenCode offers ${listed.models.length} image/video model(s)`
+        : listed.error || "OpenCode could not be reached",
+    };
+  }
+  if (provider === custom.NAME) {
+    if (!custom.ready()) throw new Error("your own provider has no address yet");
+  } else if (typeof key !== "string" || key.trim() === "") {
     throw new Error("a stored, non-empty key is required");
   }
-  const opts = options && typeof options === "object" ? options : {};
-  const authHeaders =
-    provider === "google"
-      ? { "x-goog-api-key": key, Accept: "application/json" }
-      : { Authorization: "Bearer " + key, Accept: "application/json" };
+  const authHeaders = { ...(speech.has(provider) ? speech.PROVIDERS[provider].auth(key) : { Authorization: "Bearer " + key }), Accept: "application/json" };
+  if (provider === "beatapi") {
+    authHeaders["User-Agent"] = beat.USER_AGENT;
+  }
+  // A server on this computer may need no key.
+  if (!key) delete authHeaders.Authorization;
   const result = await http.request(
     {
       method: "GET",

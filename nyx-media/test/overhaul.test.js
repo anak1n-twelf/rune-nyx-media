@@ -93,7 +93,7 @@ async function test(name, fn) {
     assert.strictEqual(created.status, "queued");
   });
 
-  const syncBase = { provider: "openai", kind: "image", model: "gpt-image-2.6-flare", prompt: "a fox", confirmSpend: true };
+  const syncBase = { provider: "cometapi", kind: "image", model: "gpt-image-2", prompt: "a fox", confirmSpend: true };
 
   await test("generate: sync bodies travel as bytes and unreadable bodies are unknown", async () => {
     const seen = [];
@@ -125,7 +125,7 @@ async function test(name, fn) {
     }
   });
 
-  await test("generate: Kling task_result, Flux sample and Google Omni steps are read", async () => {
+  await test("generate: Kling task_result, Flux sample and moderation are read", async () => {
     const ask = (answer) => {
       const html = { calls: [] };
       const host = {
@@ -151,20 +151,6 @@ async function test(name, fn) {
     a = ask({ ok: true, status: 200, text: '{"status":"Request Moderated"}' });
     out = await generate.jobStatus({ provider: "cometapi", kind: "image", model: "flux-1.1-pro", jobId: "t3" }, "K", { http: a.host });
     assert.strictEqual(out.status, "failed");
-
-    a = ask({ ok: true, status: 200, text: '{"done":true,"response":{"generateVideoResponse":{"generatedSamples":[{"video":{"uri":"https://generativelanguage.googleapis.com/v1beta/files/f:download"}}]}}}' });
-    out = await generate.jobStatus({ provider: "google", kind: "video", model: "veo-3.1-generate-preview", jobId: "op1" }, "K", { http: a.host });
-    assert.strictEqual(a.html.calls[0].url, "https://generativelanguage.googleapis.com/v1beta/models/veo-3.1-generate-preview/operations/op1");
-    assert.strictEqual(out.status, "completed");
-    assert.deepStrictEqual(out.artifacts, ["https://generativelanguage.googleapis.com/v1beta/files/f:download"]);
-
-    a = ask({ ok: true, status: 200, bytes: Buffer.from(JSON.stringify({ id: "inter_1", status: "completed", steps: [{ type: "user_input", content: [{ type: "image", data: "USER" }] }, { type: "model_output", content: [{ type: "video", mime_type: "video/mp4", data: "AAAA" }] }] }), "utf8") });
-    out = await generate.jobStatus({ provider: "google", kind: "video", model: "gemini-omni-1.2-flash", jobId: "inter_1" }, "K", { http: a.host });
-    assert.strictEqual(out.status, "completed");
-    assert.deepStrictEqual(out.artifacts, []);
-    assert.strictEqual(out.inline.length, 1);
-    assert.strictEqual(out.inline[0].data, "AAAA");
-    assert.strictEqual(out.inline[0].mimeType, "video/mp4");
   });
 
   await test("providers: UNC image paths are refused, drive and POSIX paths stay accepted", () => {
@@ -174,60 +160,35 @@ async function test(name, fn) {
     assert.strictEqual(providers.isLocalImagePath("/home/me/a.png"), true);
   });
 
-  await test("download: Google key and proxy travel on stdin, never to another host, and redirects drop the key", async () => {
+  await test("download: proxy travels on stdin, never in argv, and only keeps file positions", async () => {
     const runs = [];
     const proc = {
       RunAsync: async (spec) => {
         runs.push(spec);
-        const url = spec.args[spec.args.length - 1];
-        if (url.includes("redirect.example")) {
-          return { ok: true, code: 0, stdout: "302 0 https://cdn.example.com/file.mp4", stderr: "", timedOut: false };
-        }
         return { ok: true, code: 0, stdout: "200 100 ", stderr: "", timedOut: false };
       },
     };
-    const googleUrl = "https://generativelanguage.googleapis.com/v1beta/files/f:download";
-    const out = await download.downloadAll(
-      { urls: [googleUrl], folder: "D:\\out", proxy: "", prefix: "p", budgetSec: 20, googleKey: "AIzaTESTKEY", defaultExt: ".mp4" },
-      { process: proc },
-    );
-    assert.strictEqual(out.files[0].ok, true);
-    assert.strictEqual(runs[0].args[0], "-q");
-    assert.strictEqual(runs[0].args[runs[0].args.indexOf("--config") + 1], "-");
-    assert.strictEqual(runs[0].stdin, 'header = "x-goog-api-key: AIzaTESTKEY"\n');
-    assert.ok(!JSON.stringify(runs[0].args).includes("AIzaTESTKEY"), "the key is never in argv");
-    assert.ok(runs[0].args.includes("D:\\out\\p.mp4"), "a Google :download URL gets the default .mp4 name");
-
-    runs.length = 0;
-    await download.downloadAll(
-      { urls: ["https://cdn.example.com/a.png"], folder: "D:\\out", proxy: "", prefix: "q", budgetSec: 20, googleKey: "AIzaTESTKEY" },
-      { process: proc },
-    );
-    assert.strictEqual(runs[0].stdin, undefined, "another host never receives the Google key");
-    assert.ok(!runs[0].args.includes("--config"));
-    assert.ok(!JSON.stringify(runs[0]).includes("AIzaTESTKEY"));
-
-    runs.length = 0;
-    const redirected = await download.downloadAll(
-      { urls: [googleUrl], folder: "D:\\out", proxy: "", prefix: "r", budgetSec: 20, googleKey: "AIzaTESTKEY", defaultExt: ".mp4" },
-      { process: { RunAsync: async (spec) => { runs.push(spec); const url = spec.args[spec.args.length - 1]; if (url.includes("generativelanguage")) { return { ok: true, code: 0, stdout: "302 0 https://cdn.example.com/file.mp4", stderr: "", timedOut: false }; } return { ok: true, code: 0, stdout: "200 500 video/mp4", stderr: "", timedOut: false }; } } },
-    );
-    assert.strictEqual(runs.length, 2);
-    assert.strictEqual(runs[0].stdin, 'header = "x-goog-api-key: AIzaTESTKEY"\n');
-    assert.strictEqual(runs[1].stdin, undefined, "the redirect target never receives the key");
-    assert.ok(runs[1].args[runs[1].args.length - 1].includes("cdn.example.com/file.mp4"));
-    assert.strictEqual(redirected.files[0].ok, true);
-
-    runs.length = 0;
     const proxied = await download.downloadAll(
       { urls: ["https://file.deepytb.com/media/a.png", "https://file.deepytb.com/media/b.png"], folder: "D:\\out", proxy: "http://u:p\"w@10.0.0.5:3128", prefix: "s", budgetSec: 20, only: [1] },
       { process: proc },
     );
     assert.strictEqual(runs.length, 1, "only the requested file position is downloaded");
+    assert.strictEqual(runs[0].args[0], "-q");
+    assert.strictEqual(runs[0].args[runs[0].args.indexOf("--config") + 1], "-");
     assert.ok(runs[0].args.includes("D:\\out\\s-2.png"), "the missing file keeps its position number");
     assert.strictEqual(runs[0].stdin, 'proxy = "http://u:p\\"w@10.0.0.5:3128"\n');
+    assert.ok(!JSON.stringify(runs[0].args).includes("3128"), "the proxy is never in argv");
     assert.strictEqual(proxied.saved, 1);
     assert.ok(/1 of 1 file/.test(proxied.note), proxied.note);
+
+    runs.length = 0;
+    const plain = await download.downloadAll(
+      { urls: ["https://cdn.example.com/a.png"], folder: "D:\\out", proxy: "", prefix: "q", budgetSec: 20 },
+      { process: proc },
+    );
+    assert.strictEqual(runs[0].stdin, undefined);
+    assert.ok(!runs[0].args.includes("--config"));
+    assert.strictEqual(plain.files[0].ok, true);
   });
 
   function makeWatch(extra) {

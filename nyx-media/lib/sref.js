@@ -1,12 +1,14 @@
 "use strict";
 
+const providers = require("./providers");
+
 // Pure Midjourney SREF helpers and the local style library for nyx-media.
 // No network, no clock, no randomness, no host APIs: everything here is safe to run in Node
 // tests and in the plugin render/handler paths.
 
 const CODE = /^[0-9]{1,20}$/;
 const VERSIONS = ["", "4", "6"];
-const MAX_STYLE_REFS = 40;
+const MAX_STYLE_REFS = 200;
 const MAX_NOTES = 240;
 
 // Style version is a separate optional Midjourney flag. A chosen saved style replaces BOTH
@@ -16,6 +18,25 @@ const SV_INLINE = /(^|[ \t\r\n])--sv[ \t]+([^\s]+)/gi;
 // one token, then optionally additional numeric codes. Never swallow prose written AFTER a
 // style (e.g. "--sref 123 at sunrise").
 const INLINE = /(^|[ \t\r\n])--sref([ \t]+(?!--)[^\s]+(?:[ \t]+[0-9]{1,20})*)/gi;
+
+// How strongly the style is applied: --sw, 0 to 1000. Midjourney uses 100 without it.
+const SW_INLINE = /(^|[ \t\r\n])--sw[ \t]+([0-9]{1,4})(?=$|[ \t\r\n])/gi;
+const SW_DEFAULT = 100;
+const SW_MAX = 1000;
+
+function readWeight(prompt) {
+  const found = Array.from(String(prompt || "").matchAll(SW_INLINE)).pop();
+  return found ? Math.min(SW_MAX, Number(found[2])) : null;
+}
+
+// Writes the weight at the end of the prompt; null, or the default one, takes it away.
+function withWeight(prompt, weight) {
+  const clean = String(prompt || "").replace(SW_INLINE, "").trimEnd();
+  if (weight === null || weight === undefined || Number(weight) === SW_DEFAULT) return clean;
+  const value = Math.round(Number(weight));
+  if (!(value >= 0 && value <= SW_MAX)) throw new Error("Invalid style weight.");
+  return clean + (clean ? " " : "") + "--sw " + value;
+}
 
 function normalize(input) {
   const text = String(input ?? "").trim().replace(/^--sref[ \t]+/i, "");
@@ -77,9 +98,12 @@ function styleVersionWarning(model, prompt, settings) {
   } else {
     return "";
   }
-  if (provider !== "reapi" || !/midjourney/i.test(modelId)) return "";
   const sv = read(prompt).sv;
   if (!sv) return "";
+  if (provider === "beatapi" && modelId === "mj-v9") {
+    return "Midjourney V9 on BeatAPI does not list --sv among what it takes. Remove --sv " + sv + ", or use Midjourney V7 on reAPI to keep that style.";
+  }
+  if (provider !== "reapi" || !/midjourney/i.test(modelId)) return "";
   const lower = modelId.toLowerCase();
   let version = lower.includes("v8-2") || /v8[._]2/i.test(lower)
     ? "8.2"
@@ -122,6 +146,20 @@ function keyForRows(rows, prompt) {
 function cleanNotes(value) {
   if (value === undefined || value === null) return "";
   return String(value).trim().slice(0, MAX_NOTES);
+}
+
+// The picture that stands for a style: a file of the gallery. Only its path is kept.
+function cleanThumb(value) {
+  const text = typeof value === "string" ? value.trim() : "";
+  // Never a network share: only showing it would sign in to another computer.
+  return text.length <= 400 && providers.isLocalImagePath(text) ? text : "";
+}
+
+function styleRow(id, name, code, sv, item) {
+  const row = { id: id, name: name, code: code, sv: sv, notes: cleanNotes(item.notes) };
+  const thumb = cleanThumb(item.thumb);
+  if (thumb) row.thumb = thumb;
+  return row;
 }
 
 function cleanId(value) {
@@ -168,7 +206,7 @@ function normalizeLibrary(raw) {
     } else {
       id = uniqueId("sref-" + code + (sv ? "-sv-" + sv : ""), ids);
     }
-    rows.push({ id: id, name: name, code: code, sv: sv, notes: cleanNotes(item.notes) });
+    rows.push(styleRow(id, name, code, sv, item));
   }
   return rows;
 }
@@ -184,11 +222,10 @@ function upsertStyle(list, entry) {
   if (!code) throw new Error("Invalid SREF code.");
   const sv = normalizeVersion(entry.sv === undefined ? "" : entry.sv);
   if (sv === null) throw new Error("Invalid SV version.");
-  const notes = cleanNotes(entry.notes);
   const requestedId = cleanId(entry.id);
   const index = requestedId ? rows.findIndex((row) => row.id === requestedId) : -1;
   if (index >= 0) {
-    rows[index] = { id: requestedId, name: name, code: code, sv: sv, notes: notes };
+    rows[index] = styleRow(requestedId, name, code, sv, entry);
     return rows;
   }
   if (rows.length >= MAX_STYLE_REFS) {
@@ -196,7 +233,7 @@ function upsertStyle(list, entry) {
   }
   const used = new Set(rows.map((row) => row.id));
   const id = requestedId || uniqueId("sref-" + code + (sv ? "-sv-" + sv : ""), used);
-  rows.push({ id: id, name: name, code: code, sv: sv, notes: notes });
+  rows.push(styleRow(id, name, code, sv, entry));
   return rows;
 }
 
@@ -205,8 +242,56 @@ function deleteStyle(list, id) {
   return normalizeLibrary(list).filter((row) => row.id !== target);
 }
 
+// The prompt a job was really made with: the provider's own text when it answered one (that is where --sref random has
+// become a number), else the full one kept for a retry, else the shortened one of the list.
+function promptOfJob(job) {
+  if (!job || typeof job !== "object") return "";
+  const kept = job.retryRequest && typeof job.retryRequest.prompt === "string" ? job.retryRequest.prompt : "";
+  for (const text of [job.wirePrompt, kept, job.prompt]) {
+    if (typeof text === "string" && read(text).code) return text;
+  }
+  return kept || job.prompt || "";
+}
+
+const PICTURE = /\.(png|jpe?g|webp|gif)$/i;
+
+// The styles used in the history, newest first: { code, sv, count, prompt, files (up to 4, for the picture) }.
+function discover(jobs) {
+  const found = new Map();
+  for (const job of Array.isArray(jobs) ? jobs.slice().reverse() : []) {
+    const prompt = promptOfJob(job);
+    const style = read(prompt);
+    const sv = normalizeVersion(style.sv);
+    if (!style.code || sv === null) continue;
+    const key = style.code + "/" + sv;
+    let entry = found.get(key);
+    if (!entry) {
+      entry = { code: style.code, sv: sv, count: 0, prompt: prompt, files: [] };
+      found.set(key, entry);
+    }
+    entry.count += 1;
+    if (job.state === "completed") {
+      for (const file of job.files || []) {
+        if (entry.files.length < 4 && PICTURE.test(file)) entry.files.push(file);
+      }
+    }
+  }
+  return Array.from(found.values());
+}
+
+function savedOf(rows, code, sv) {
+  return (Array.isArray(rows) ? rows : []).find((row) => row.code === code && (row.sv || "") === (sv || "")) || null;
+}
+
 module.exports = {
   MAX_STYLE_REFS,
+  SW_DEFAULT,
+  SW_MAX,
+  readWeight,
+  withWeight,
+  promptOfJob,
+  discover,
+  savedOf,
   normalize,
   normalizeVersion,
   read,

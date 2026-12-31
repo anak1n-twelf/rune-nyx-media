@@ -1,7 +1,7 @@
 {
   "name": "rune-nyx-media",
-  "version": "0.15.0",
-  "description": "Generate images, video and music from OpenCode Rune with reAPI, CometAPI, Google Gemini and OpenAI, approving each generation before it is charged.",
+  "version": "0.25.3",
+  "description": "Generate images, video, music and voice from OpenCode with reAPI, CometAPI, BeatAPI and the providers connected in OpenCode, approving each generation before it is charged.",
   "license": "MIT",
   "repository": {
     "type": "git",

@@ -37,8 +37,8 @@ function test(name, fn) {
 // Exports
 
 test("exports every helper and MAX_STYLE_REFS", () => {
-  assert.equal(MAX_STYLE_REFS, 40);
-  assert.equal(sref.MAX_STYLE_REFS, 40);
+  assert.equal(MAX_STYLE_REFS, 200);
+  assert.equal(sref.MAX_STYLE_REFS, 200);
   for (const name of [
     "normalize",
     "normalizeVersion",
@@ -390,13 +390,13 @@ test("normalizeLibrary handles invalid JSON and non-array inputs", () => {
 
 test("normalizeLibrary caps at MAX_STYLE_REFS and generates missing ids", () => {
   const many = [];
-  for (let i = 0; i < 45; i += 1) {
+  for (let i = 0; i < MAX_STYLE_REFS + 5; i += 1) {
     many.push({ id: "s" + i, name: "Style " + i, code: String(1000 + i) });
   }
   const capped = normalizeLibrary(many);
   assert.equal(capped.length, MAX_STYLE_REFS);
   assert.equal(capped[0].id, "s0");
-  assert.equal(capped[MAX_STYLE_REFS - 1].id, "s39");
+  assert.equal(capped[MAX_STYLE_REFS - 1].id, "s" + (MAX_STYLE_REFS - 1));
 
   const generated = normalizeLibrary([{ name: "No id", code: "77" }]);
   assert.equal(generated.length, 1);
@@ -476,17 +476,17 @@ test("upsertStyle enforces MAX_STYLE_REFS on additions but still allows updates"
       sv: i % 2 ? "4" : "",
     });
   }
-  assert.equal(lib.length, 40);
+  assert.equal(lib.length, MAX_STYLE_REFS);
 
   assert.throws(
-    () => upsertStyle(lib, { id: "id-41", name: "Overflow", code: "999" }),
-    /40|full/i,
+    () => upsertStyle(lib, { id: "id-new", name: "Overflow", code: "999" }),
+    /full/i,
   );
-  assert.throws(() => upsertStyle(lib, { name: "Overflow", code: "999" }), /40|full/i);
-  assert.equal(lib.length, 40);
+  assert.throws(() => upsertStyle(lib, { name: "Overflow", code: "999" }), /full/i);
+  assert.equal(lib.length, MAX_STYLE_REFS);
 
   const updated = upsertStyle(lib, { id: "id-1", name: "Edited", code: "555", sv: "6" });
-  assert.equal(updated.length, 40);
+  assert.equal(updated.length, MAX_STYLE_REFS);
   assert.deepEqual(updated[0], {
     id: "id-1",
     name: "Edited",
@@ -496,10 +496,10 @@ test("upsertStyle enforces MAX_STYLE_REFS on additions but still allows updates"
   });
 
   const deleted = deleteStyle(updated, "id-2");
-  assert.equal(deleted.length, 39);
-  const readded = upsertStyle(deleted, { id: "id-41", name: "Now fits", code: "999" });
-  assert.equal(readded.length, 40);
-  assert.equal(readded[readded.length - 1].id, "id-41");
+  assert.equal(deleted.length, MAX_STYLE_REFS - 1);
+  const readded = upsertStyle(deleted, { id: "id-new", name: "Now fits", code: "999" });
+  assert.equal(readded.length, MAX_STYLE_REFS);
+  assert.equal(readded[readded.length - 1].id, "id-new");
 });
 
 // -----------------------------------------------------------------------------------------------

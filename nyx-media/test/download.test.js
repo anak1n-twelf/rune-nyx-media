@@ -181,9 +181,9 @@ function argAfter(args, flag) {
     assert.strictEqual(proc.runs.length, 1, "only the https URL is fetched");
   });
 
-  await test("names: the job id becomes a safe file name, unknown extensions become .bin", async () => {
+  await test("names: the job id becomes a safe file name, and a URL without extension is renamed to its content type", async () => {
     const proc = fakeProcess(okAnswer);
-    await download.downloadAll(
+    const out = await download.downloadAll(
       { urls: ["https://cdn.x.com/a/b/song"], folder: "D:\\out", proxy: "", prefix: "reapi-../../evil", budgetSec: 20 },
       { process: proc },
     );
@@ -191,6 +191,37 @@ function argAfter(args, flag) {
     assert.ok(target.startsWith("D:\\out\\"), target);
     assert.ok(!target.slice("D:\\out\\".length).includes("\\"), "no folder escape: " + target);
     assert.ok(target.endsWith(".bin"), target);
+    assert.strictEqual(proc.runs.length, 2, "the successful download is renamed through a second Process call");
+    const rename = proc.runs[1];
+    assert.strictEqual(rename.program, "powershell.exe");
+    assert.strictEqual(rename.env.NYX_FROM, target);
+    assert.ok(rename.env.NYX_TO.endsWith(".png"), rename.env.NYX_TO);
+    assert.ok(!rename.args.join(" ").includes("D:\\out"), "paths travel in the environment, not the script");
+    assert.strictEqual(out.files[0].path, rename.env.NYX_TO, "the reported path follows the rename");
+  });
+
+  await test("content type rename: only after a successful download of a URL with no known extension", async () => {
+    const known = fakeProcess(okAnswer);
+    await download.downloadAll(
+      { urls: ["https://cdn.x.com/a/b/pic.png"], folder: "D:\\out", proxy: "", prefix: "p", budgetSec: 20 },
+      { process: known },
+    );
+    assert.strictEqual(known.runs.length, 1, "a known URL extension is never renamed");
+    const failed = fakeProcess(() => ({ ok: false, code: 22, stdout: "200 0 image/png", stderr: "HTTP 404", timedOut: false }));
+    const out = await download.downloadAll(
+      { urls: ["https://cdn.x.com/a/b/song"], folder: "D:\\out", proxy: "", prefix: "p", budgetSec: 20 },
+      { process: failed },
+    );
+    assert.strictEqual(failed.runs.length, 1, "a failed download is not renamed");
+    assert.ok(out.files[0].path.endsWith(".bin"));
+    const audio = fakeProcess(() => ({ ok: true, code: 0, stdout: "200 10 audio/mpeg", stderr: "", timedOut: false }));
+    const song = await download.downloadAll(
+      { urls: ["https://cdn.x.com/a/b/song"], folder: "D:\\out", proxy: "", prefix: "q", budgetSec: 20 },
+      { process: audio },
+    );
+    assert.ok(song.files[0].path.endsWith(".mp3"), song.files[0].path);
+    assert.strictEqual(download.extensionOfContentType("video/webm; codecs=vp9"), ".webm");
+    assert.strictEqual(download.extensionOfContentType("application/octet-stream"), "");
   });
 
   // ------------------------------------------------------------------ nyx-fetch (ECH) first, curl as the fallback
@@ -376,7 +407,9 @@ function argAfter(args, flag) {
   await test("nyx_media_download: saves given URLs, or looks a job up first", async () => {
     const h = host(() => ({ ok: true, status: 200, text: completed }), okAnswer);
     const a = await h.tools.nyx_media_download.call({ urls: [CDN], name: "apple" });
-    assert.strictEqual(a.files[0].path, "C:\\Users\\me\\Downloads\\nyx-media\\apple.png");
+    assert.match(a.files[0].path, /\\nyx-media\\nyx-media-apple-[a-z0-9]+-\d+\.png$/, "never over a file that is there");
+    await assert.rejects(() => h.tools.nyx_media_download.call({ urls: ["http://cdn.example.com/a.png"] }), /https/i);
+    await assert.rejects(() => h.tools.nyx_media_download.call({ urls: ["https://192.168.1.4/a.png"] }), /public/i);
     const b = await h.tools.nyx_media_download.call({ provider: "reapi", jobId: "task_abc" });
     assert.strictEqual(b.saved, 1);
     await assert.rejects(() => h.tools.nyx_media_download.call({}), /give urls, or provider and jobId/);
@@ -397,7 +430,7 @@ function argAfter(args, flag) {
     assert.strictEqual(targets.filter((t) => t.includes(a.files[0].path)).length, 1);
     assert.strictEqual(targets.filter((t) => t.includes(b.files[0].path)).length, 1);
     const c = await h.tools.nyx_media_download.call({ urls: [CDN], provider: "reapi", jobId: "task_abc" });
-    assert.ok(c.files[0].path.endsWith("\\reapi-task_abc.png"), c.files[0].path);
+    assert.match(c.files[0].path, /\\nyx-media-task_abc-[a-z0-9]+-\d+\.png$/, "links given by the caller never replace the job's own file");
   });
 
   console.log(`\n${passed} passed, ${failed} failed`);

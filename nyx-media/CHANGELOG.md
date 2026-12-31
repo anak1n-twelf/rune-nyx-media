@@ -1,5 +1,299 @@
 # Changelog
 
+## 0.25.3 - 2026-12-30
+
+### Added
+
+- **What you make in the composer is drawn in the chat too**, under the last reply: the approval, its progress and the
+  pictures. Only what an agent asked for was there. No agent is told about yours.
+
+### Changed
+
+- **The composer empties when it sends**, as every chat does; it kept the prompt and looked as if nothing had happened.
+  The model and its options stay.
+
+## 0.25.2 - 2026-12-30
+
+### Fixed
+
+- **The composer asks before it generates too.** With "Approve each generation" on, Enter and the Generate button in Nyx
+  Studio's composer went straight to the provider; only the agent's requests waited. Now both leave an approval card.
+- Pressing Enter twice in a row no longer makes the same generation twice.
+
+## 0.25.1 - 2026-12-30
+
+### Changed
+
+- **An approval in the chat reads as one question.** With the quiet designs it is a closed box: what is asked, the prompt,
+  the model and its options, and the price beside Cancel and Generate.
+
+### Fixed
+
+- Going from the chat to Nyx Studio in the composer takes the caret to the prompt. It stayed in OpenCode's own field, over
+  the row of choices.
+- Options that are lists or groups are listed in an approval too. They were sent without being shown.
+
+## 0.25.0 - 2026-12-30
+
+### Added
+
+- **Five quiet designs for a generation in the chat**, chosen in Settings > General > Design while generating (`chatStyle`):
+  *Dots* (the default), *Line*, *Thumbnails*, *Mist* and *Outline*. Each keeps the room of the files, shows the
+  percentage and the time, and turns into the pictures where they are. *Card* is the one there was.
+- Buttons of a generation in the chat come with the pointer, so its line stays whole in a narrow chat.
+
+### Changed
+
+- **The panel follows the same design.** What is chosen in Settings > General > Design while generating is used in the
+  chat and in the side panel. *Card* keeps the coloured cells in both.
+- **Generate in the composer is OpenCode's own send button**, in its colour and exactly over it. It was blue and slid
+  down as the prompt grew, because it assumed a height for the lines instead of taking the app's.
+- With the quiet designs, sound always shows a line while it is made. Approvals still show the whole prompt, every
+  option and the cost, and a generation the provider did not confirm still warns that it may have been charged.
+
+## 0.24.0 - 2026-12-30
+
+### Added
+
+- **Midjourney V9 on reAPI** (`midjourney-v9`). Imagine with native HD and Thinking tiers, then upscale (U1–U4 select or 4K),
+  variation, reroll and describe on a finished V9 task. Its own controls: `hd`, `thinking`, `iw`, `sref` (URL, numeric
+  code or `random`), `sw`, `profile` and raw/tile flags. V8-only options such as `version`, `niji`, `quality` and `cref`
+  are refused before anything is sent. Credits from the live V9 table: 58 standard, 115 HD, 144 Thinking, 202 HD+Thinking,
+  12 for a select upscale, 144 for 4K and 64 for a variation.
+
+## 0.23.1 - 2026-12-30
+
+### Changed
+
+- **Details use the whole height at full screen.** The picture or the video stopped at a fixed height: small on a large
+  window, and under the composer on a low one. It now takes what the panel leaves free. Beside the chat nothing changes.
+
+## 0.23.0 - 2026-12-30
+
+### Added
+
+- **The voice keys saved in Bots work here too:** ElevenLabs, Grok and Fish Audio are ready without pasting them again.
+  Settings says when a key comes from Bots; one pasted in Nyx Studio comes first.
+
+### Fixed
+
+- **The list of voices never loaded** in 0.21.0 and 0.22.0, so ElevenLabs and Fish Audio could not be used.
+- A voice key that may not read the balance is no longer marked for review: it works.
+- A free model shows $0.
+
+## 0.22.0 - 2026-12-30
+
+### Added
+
+- **Your own provider:** any image server that works like OpenAI's. Settings > Nyx Studio > Providers asks for its address,
+  its model names and, if it needs one, a key. It can be a service, a gateway or a program on this computer.
+
+### Changed
+
+- **A failure says what happened in plain words:** no balance, not allowed by the provider's rules, wrong key, too many
+  requests, no connection. What the provider answered is below, smaller, with a button to the provider's settings when the
+  remedy is there.
+- The details of a job offer only what can be done with it. A failed one no longer shows six buttons that do nothing.
+- In the mosaic, a failure or a song leaves the large place to a picture.
+
+### Faster
+
+- **GIF and WebP have real thumbnails.** They were read whole: a 7.6 MB GIF now takes 41 KB in the gallery, and a large WebP
+  43 KB in place of 361. Opened, they are the original file. An animated one stands still in the gallery.
+
+### Security
+
+- The key of your own provider goes only to the address it was saved for. Another address deletes it.
+- That address must be https, except on this computer or the local network, and cannot carry a user or a password.
+
+## 0.21.0 - 2026-12-30
+
+### Added
+
+- **Voice:** ElevenLabs, Grok and Fish Audio read a text aloud. The composer has a list of voices with a search and a sample
+  of each one, the price follows the length of the text, and agents have `nyx_media_voices`.
+- **Animate:** any picture opens the composer in video with that picture as its first frame.
+- **Choose a file** as a reference with the system's own dialog, for the models of OpenCode.
+- **Add a provider** at the end of the model list.
+
+### Changed
+
+- **The composer offers only what can run:** the models of providers with a key, and OpenCode's. It opens with the last model
+  used of each kind, and options and references come back after going through a model that does not take them.
+- **Edit and Use as reference open the composer** with the pictures in place, also those with no public link. The separate
+  Edit dialog is gone, and nothing is written in the chat.
+- **The + menu and the commands of each kind** open the composer in that kind.
+- A song no longer asks for "custom mode" or "instrumental": what the provider insists on has its usual answer.
+- The list keeps 3,000 jobs in place of 200.
+
+### Faster
+
+- Moving through a gallery of 5,000 jobs costs about 1 ms a step in place of 20 to 31, and one at rest costs nothing. Rows
+  are built again only when they change.
+- With more than 96 pictures the gallery could read the same files for ever and leave tiles empty. It no longer does.
+- What is on screen is read before what was scrolled past, and thumbnails already made do not wait for the new ones. The
+  thumbnails on disk that are dropped are the ones not seen for longest.
+
+### Security
+
+- An approval shows every option and the whole prompt before anything is sent.
+- An answer that may have been charged but brings no result is marked as such, never repeated by itself.
+- `nyx_media_download` takes public https links only and never writes over a file; `nyx_media_pending` shows an agent the jobs
+  of its own chat.
+- What a provider answers in an error reaches the agent as quoted data. Imported styles cannot point to network folders.
+- Deleting a job's files deletes its record. PRIVACY.md says all that is kept.
+
+## 0.20.0 - 2026-12-30
+
+### Added
+
+- **OpenCode provider:** images and video from the providers already connected in OpenCode, through the host
+  `Server` service and the local OpenCode CLI, with no stored API key. The OpenCode page in **Settings › Nyx Media**
+  lists its live image and video models grouped by provider and has Refresh. Requests to `opencode` never ask for a
+  key, and its page says Gemini, OpenAI and the rest are connected in OpenCode's Settings > Providers.
+- **One composer for the chat and for creating.** A sparkle in OpenCode's composer turns it into Nyx Media's, with the
+  same glass, and the same icon or Escape turns it back with the chat's draft as it was. A row of icons under the
+  prompt: image, video or song, the model, the format, the duration, the style (`--sref`), sound, references and the
+  other options. What you choose shows beside its icon, the format as a rectangle of its real shape with `16:9 2K High`,
+  and what is left alone stays an icon. Enter generates, Shift+Enter starts a new line, the price is at the end of the
+  row, and the prompt stays for another try. **+ New** turns the composer over too.
+- **Options with their answers.** Quality, complexity and thinking are chosen next to the shape and no longer typed,
+  there is one Auto, and a model with a long list shows six options, the ones you have set, and the rest on request.
+- **Mosaic view:** large pieces among small ones, and every block the same seen from the left as from the right, with no
+  hole at the end. A picture is cut to its place, never stretched.
+- **Showcase view:** one picture as large as the panel allows and the others in a strip under it. The arrow keys go on.
+
+### Removed
+
+- **The Studio dialog.** The composer takes its place; Save draft is under its options.
+- **The plugin's own Google Gemini and OpenAI/Codex integrations are gone.** Provider `openai` (API key and Codex
+  mode) and provider `google` are no longer supported; Gemini, OpenAI and the rest now come from OpenCode
+  (`provider: "opencode"`, connected in OpenCode's Settings > Providers). Old finished jobs of those providers still
+  load, show, open, can be favorited and deleted, and show a readable provider name; Repeat, Retry and Edit on them
+  say the provider now lives in OpenCode and send nothing. An old unfinished job of those providers ends as failed
+  with a short reason instead of being polled forever. The agent tools answer provider `openai` or `google` with an
+  error that names `opencode`. Stored keys in the OS keyring are never read or deleted.
+
+### Changed
+
+- **A press on a picture opens it over the gallery.** In every view it grows in a layer pinned over the panel, with the
+  arrows through the gallery's own media, the count, and a small bar for favorite, Details, Full screen and Close. The
+  gallery stays drawn below with its scroll position, and Escape or a press around the picture closes the layer.
+- **Full screen stays inside OpenCode.** Maximize opens the app's full-screen viewer dialog instead of a separate OS
+  window over the monitor; leaving it goes back to the layer or the gallery. The `full` place and its button in the
+  dialog are gone. The plugin keeps the `windows` capability only for `ParentBounds` (the panel width).
+- **A video plays where it is.** A press in the gallery plays it in its own place, in every view, instead of opening
+  the details or another program.
+- **Videos start at once.** The app had the whole file in a moment but took it in only when the window painted again,
+  so on a still window a video stayed loading for ever. Now the window paints while it loads.
+- **A video at rest is a picture.** Each one was a paused player that read its whole file. Its poster is the one Windows
+  makes, so a video that begins in black shows something too, and it stays until the video starts. One that cannot be
+  played says so, with Play and Open.
+- **Favorites have a heart.** On the corner of every result, in the details and in the viewer, and a Favorites filter
+  with its count. It was a circled check inside a menu.
+- **A video stops when you leave.** Another view, another tab, another chat, a closed panel or scrolling past it stops
+  it. Before, it went on playing out of sight.
+- **Nothing is stretched at full screen.** Cards stand side by side and as high as a 16:9 picture, rows go two across,
+  a video has no empty bars beside it, and the details show the picture on the left and its data on the right.
+- **Pictures stay whole over Minimal Pond.** Its wallpaper came through their dark parts. Needs Minimal Pond 0.4.3. The
+  plugin asks for the `shaders` capability for this.
+- **OpenCode's sparkle is the plugin's icon** in the panel, the composer and the settings. Each view has one of its own;
+  the old ones were those of the app's panel selector and of Minimal Pond.
+- **The running indicator is a spinner and a number.** Its words are under the pointer.
+- **The wheel scrolls everywhere at full screen**, over a picture too. OpenCode gives it to the column of its composer
+  and to nothing under it, so the lists moved only near the window's sides. In the showcase it goes from one to the next.
+- **Ready for the panel at full screen.** The grid gets more columns instead of larger pictures, and every view, the
+  details and the styles scroll clear of the chat's composer, which OpenCode floats over the foot of the panel.
+
+## 0.19.0 - 2026-12-29
+
+### Added
+
+- **Videos show in the chat** under the reply that asked for them: the first frame, and a press plays them there with sound.
+- **Full screen** for photos and videos: a button under each result and in the corner of each picture. It covers the whole
+  monitor, the arrow keys go on to the next one and Escape leaves. A video goes on where it was. Alt+Enter does the same
+  from the viewer.
+- The viewer goes through videos too.
+
+### Changed
+
+- A saved video plays from your own file, through OpenCode's server. It used the provider's link, which stops working.
+- Only one video plays at a time.
+- A video stops at its end, ready to play again. The host repeats it even when told not to.
+- The plugin asks for the `windows` capability, for the full screen.
+
+## 0.18.0 - 2026-12-29
+
+### Added
+
+- **The photos show in the chat.** Under the reply that asked for them: the card with Generate and Cancel, its progress,
+  and then every photo as a gallery. The agent has nothing to paste.
+- **The agent knows when a generation finishes.** It gets a message in the chat with the files, or the reason of a failure,
+  and goes on by itself instead of asking again and again. Several images asked for together make one message.
+- **A photo viewer with arrow keys.** Press a photo of the chat, or the large one of a detail: left and right go through all
+  of them, a press on the photo shows it at its real size, and Escape closes it. The arrow keys work in the detail too.
+- Two switches in Settings > General turn the gallery and the message off.
+
+### Changed
+
+- The plugin asks for the `server-write` capability, only to add that message to the chat.
+- What a subagent generates belongs to the chat that called it.
+
+## 0.17.1 - 2026-12-29
+
+### Fixed
+
+- **The key fields in Settings did not show what was typed or pasted.** The download folder and proxy, the search of the
+  panel, the style names and codes, and the text options of the Studio had the same fault.
+- A switch of the Studio starts as the model has it: BeatAPI's videos come with sound, and it was shown off.
+
+## 0.17.0 - 2026-12-29
+
+### Added
+
+- **BeatAPI** as a provider, with six models: Midjourney V9, Muse Image 2, Muse Video 2, Seedance 2.6 Flash, Happywan and
+  Kling 4.5 Preview. Each shows its price before generating, and a failed job shows the provider's own reason.
+- **Midjourney V9** takes your `--sref` styles, with their strength, and any of its four images can be varied.
+- Kling 4.5 Preview at 480p is a draft, and is named so. The agent can turn a draft into its 1080p final.
+
+### Changed
+
+- **Settings in four tabs:** Providers, Models, Downloads and General. Providers is a short list with the balance of each
+  one in dollars; the one you press opens below. Those without a key are apart, with a link to get one.
+- The default models offered are the ones your stored keys can run.
+
+## 0.16.0 - 2026-12-29
+
+### Added
+
+- **Midjourney styles (`--sref`):** a screen with your saved codes and the ones found in your own images, each with its
+  picture; use, rename, copy or save with one press. Random styles keep the code Midjourney chose. The Studio shows
+  them as thumbnails, with a strength slider.
+- **Continue an image:** vary, upscale, zoom, pan, re-roll or animate any of the four Midjourney images. Each one is a
+  draft with its price first.
+- **Style, character and depth references** for Midjourney, from any image of the gallery or an https link.
+- **13 more image models on reAPI:** Seedream 5.5 and 5.0 Pro, FLUX 3.1, FLUX Kontext Pro and Max, Qwen Image 3.0 and
+  Pro, Grok Imagine 2.0 (two channels), Muse Image 2, MAI Image 2.7, MiniMax H3 and Z-Image Pro.
+- **The price before generating**, with the options chosen, for every model whose price list is public.
+- **Edit in Studio:** any finished job opens with its prompt, model, options and references.
+- `nyx_media_styles` for the agent.
+- **History on disk:** each finished job keeps a small record in `.nyx-media` inside the download folder, so a rebuild
+  brings back the prompt, the model and the options, not only the file.
+
+### Changed
+
+- A new detail view: the image at full size, its four variants below, arrows to the next job, and the facts in one table.
+- A simpler panel: one **New** button, filters in a menu, less over the images, and what is seldom needed in "…".
+- The list has one line of text more, and the history keeps 200 jobs instead of 50.
+
+### Fixed
+
+- **Previews that turned into "The image could not be read":** all plugins share the memory the app gives to images,
+  and one 4K wallpaper was enough to drop every thumbnail for good. They are now small, cached on disk, and come back by
+  themselves.
+- **The Studio did not open** on current versions of OpenCode Rune.
+- Dates use your own time zone.
+
 ## 0.15.0 - 2026-12-28
 
 ### Added

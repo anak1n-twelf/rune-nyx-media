@@ -8,6 +8,8 @@
 const assert = require("assert");
 const Module = require("module");
 const watch = require("../lib/watch");
+// The limit the tests work with: the real one takes thousands of jobs.
+const CAP = 60;
 
 const SECRET = "TEST-SECRET-123";
 const CDN = "https://file.deepytb.com/media/tasks/task_abc/0.png";
@@ -68,7 +70,7 @@ function harness(options) {
       }
     },
   };
-  const watcher = watch.create(deps);
+  const watcher = watch.create(Object.assign({ historyMax: CAP }, deps));
   return {
     watcher,
     state,
@@ -94,13 +96,13 @@ function harness(options) {
 
   await test("beginRunning: a synchronous generation is visible while it runs, then becomes the finished job", async () => {
     const h = harness({ poll: () => ({ status: "processing" }) });
-    const pending = h.watcher.beginRunning({ provider: "google", kind: "image", model: "gemini-2.5-flash-image", prompt: "a fox", options: { aspect_ratio: "1:1" } });
+    const pending = h.watcher.beginRunning({ provider: "opencode", kind: "image", model: "opencode/veo", prompt: "a fox", options: { aspect_ratio: "1:1" } });
     assert.strictEqual(pending.state, "sending");
     assert.strictEqual(h.watcher.runningCount(), 1);
     assert.strictEqual(h.watcher.watchingCount(), 0, "nothing is polled");
     const startedAt = pending.createdAt;
-    const done = h.watcher.finishRunning("google", pending.jobId, {
-      provider: "google", jobId: "gen-1", kind: "image", model: "gemini-2.5-flash-image", prompt: "a fox", files: ["D:\\out\\a.png"], folder: "D:\\out",
+    const done = h.watcher.finishRunning("opencode", pending.jobId, {
+      provider: "opencode", jobId: "gen-1", kind: "image", model: "opencode/veo", prompt: "a fox", files: ["D:\\out\\a.png"], folder: "D:\\out",
     });
     assert.strictEqual(done.state, "completed");
     const list = h.stored();
@@ -112,8 +114,8 @@ function harness(options) {
 
   await test("failRunning: a synchronous generation that throws is stored as failed with its error", async () => {
     const h = harness({ poll: () => ({ status: "processing" }) });
-    const pending = h.watcher.beginRunning({ provider: "google", kind: "image", model: "gemini-2.5-flash-image", prompt: "a fox" });
-    h.watcher.failRunning("google", pending.jobId, "quota exceeded");
+    const pending = h.watcher.beginRunning({ provider: "opencode", kind: "image", model: "opencode/veo", prompt: "a fox" });
+    h.watcher.failRunning("opencode", pending.jobId, "quota exceeded");
     const list = h.stored();
     assert.strictEqual(list.length, 1);
     assert.strictEqual(list[0].state, "failed");
@@ -140,7 +142,7 @@ function harness(options) {
 
   await test("completed: polls until done, saves the files, notifies once, and stores the result", async () => {
     const h = harness({
-      poll: (n) => (n < 3 ? { status: "processing" } : { status: "completed", artifacts: [CDN], credits: 66 }),
+      poll: (n) => (n < 3 ? { status: "processing" } : { status: "completed", artifacts: [CDN], credits: 66, wirePrompt: "a --sref 42", gridUrl: CDN }),
     });
     const job = h.watcher.track({ provider: "reapi", jobId: "task_1", model: "suno-music", kind: "music" });
     assert.strictEqual(job.state, "watching");
@@ -152,6 +154,8 @@ function harness(options) {
     const stored = h.stored()[0];
     assert.strictEqual(stored.state, "completed");
     assert.strictEqual(stored.credits, 66);
+    assert.strictEqual(stored.wirePrompt, "a --sref 42");
+    assert.strictEqual(stored.gridUrl, CDN);
     assert.deepStrictEqual(stored.files, ["D:\\out\\a.png"]);
     assert.strictEqual(stored.folder, "D:\\out");
     assert.deepStrictEqual(stored.artifacts, [CDN]);
@@ -259,18 +263,18 @@ function harness(options) {
     assert.throws(() => h.watcher.track({ provider: "reapi", jobId: "../x" }), /jobId must match/);
     assert.throws(() => h.watcher.track({ provider: "reapi", jobId: "" }), /jobId must match/);
     assert.throws(() => h.watcher.track({ provider: "", jobId: "a" }), /provider/);
-    for (let i = 0; i < watch.HISTORY_MAX + 5; i++) {
+    for (let i = 0; i < CAP + 5; i++) {
       h.watcher.track({ provider: "reapi", jobId: "job" + i, kind: "image" });
     }
     await h.settle();
     const ids = h.stored().map((j) => j.jobId);
-    assert.strictEqual(ids.length, watch.HISTORY_MAX);
-    assert.strictEqual(ids[ids.length - 1], "job" + (watch.HISTORY_MAX + 4));
+    assert.strictEqual(ids.length, CAP);
+    assert.strictEqual(ids[ids.length - 1], "job" + (CAP + 4));
   });
 
   await test("history: a job still being watched is never dropped by the 50-job limit", async () => {
     const saved = [{ provider: "reapi", jobId: "slow", kind: "video", state: "watching", createdAt: 1000000 }];
-    for (let i = 0; i < watch.HISTORY_MAX; i++) {
+    for (let i = 0; i < CAP; i++) {
       saved.push({ provider: "reapi", jobId: "done" + i, state: "completed", createdAt: 1 });
     }
     // The store already holds 51 jobs, the oldest one still watching; one more makes 52, trimmed to 50.
@@ -281,7 +285,7 @@ function harness(options) {
     assert.ok(ids.includes("new"));
     assert.ok(!ids.includes("done0") && !ids.includes("done1"), "the oldest finished jobs go first");
     assert.ok(ids.includes("done2"));
-    assert.strictEqual(ids.length, watch.HISTORY_MAX);
+    assert.strictEqual(ids.length, CAP);
   });
 
   await test("resume past the budget: the job is polled once, and a ready result is saved, not dropped", async () => {
@@ -422,7 +426,7 @@ function harness(options) {
   });
 
   await test("provider cancel: no verified endpoint exists, so none is offered for any provider", () => {
-    for (const provider of ["reapi", "cometapi", "openai", "whatever"]) {
+    for (const provider of ["reapi", "cometapi", "beatapi", "opencode", "whatever"]) {
       assert.strictEqual(watch.hasVerifiedProviderCancel(provider), false, provider);
     }
   });
@@ -611,7 +615,7 @@ function harness(options) {
 
   await test("toggleFavorite: flips and persists in the store, finds by draftId, and favorites survive the trim", async () => {
     const initial = [];
-    for (let i = 0; i < watch.HISTORY_MAX + 1; i++) {
+    for (let i = 0; i < CAP + 1; i++) {
       initial.push({ provider: "reapi", jobId: "old" + i, kind: "image", model: "m", state: "completed", createdAt: i, finishedAt: i + 1 });
     }
     const h = harness({ initial: initial, poll: () => ({ status: "processing" }) });
@@ -628,7 +632,7 @@ function harness(options) {
     h.watcher.draft({ provider: "reapi", kind: "image", model: "m", prompt: "new", options: {} });
     const ids = h.stored().map((j) => j.jobId);
     assert.ok(ids.includes("old0"), "a favorite is never trimmed away");
-    assert.strictEqual(ids.length, watch.HISTORY_MAX);
+    assert.strictEqual(ids.length, CAP);
     assert.strictEqual(h.watcher.isFavorite("reapi", "old0"), true, "still favorite after the trim");
   });
 

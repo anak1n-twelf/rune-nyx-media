@@ -228,14 +228,18 @@ test("sounds: prompt capped at 500, tempo 1 to 300, version list checked", () =>
   assert.throws(() => build("suno-sounds", "wind", { version: "V6", sound_key: "H" }), /sound_key must be one of/);
 });
 
-test("cometapi and openai music are refused: they have no music models", () => {
+test("cometapi and beatapi music are refused: they have no music models", () => {
   assert.throws(
     () => buildRequest({ provider: "cometapi", kind: "music", model: "suno-music", prompt: "x" }),
     /cometapi has no music models.*reapi Suno only/,
   );
   assert.throws(
+    () => buildRequest({ provider: "beatapi", kind: "music", model: "suno-sounds", prompt: "x" }),
+    /beatapi has no music models.*reapi Suno only/,
+  );
+  assert.throws(
     () => buildRequest({ provider: "openai", kind: "music", model: "suno-sounds", prompt: "x" }),
-    /openai has no music models.*reapi Suno only/,
+    /unknown provider/,
   );
 });
 

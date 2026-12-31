@@ -1,6 +1,6 @@
 "use strict";
 
-// Node-only checks for the Settings › Nyx Media page: no Rune, no network, no real key.
+// Node-only checks for the Settings › Nyx Studio page: no Rune, no network, no real key.
 // Run with: node test/settings.test.js
 //
 // @opencode/plugin and @opencode/ui are stubbed through Module._load, the Secrets service is an
@@ -16,6 +16,7 @@ const Module = require("node:module");
 const SECRET = "TEST-SECRET-123"; // placeholder only, never sent anywhere
 const locale = require("../locales/en.json");
 const esLocale = require("../locales/es.json");
+const catalog = require("../lib/catalog");
 
 // ---------------------------------------------------------------------------------------------------------------
 // Stubs
@@ -142,6 +143,14 @@ function makeCtx(options) {
         }
         return opts.http;
       }
+      if (name === "Server") {
+        if (!opts.server) {
+          throw new Error("no Server service");
+        }
+        return opts.server;
+      }
+      if (name === "Process" && opts.process) return opts.process;
+      if (name === "App" && opts.process) return { PluginDataDir: () => "C:\\data\\nyx-media" };
       if (name === "I18n") {
         return i18n;
       }
@@ -237,6 +246,16 @@ async function main() {
   init(host.ctx);
   const pages = host.pages;
   const page = pages[0];
+  // Presses a tab, and in Providers opens one of them, as the user does.
+  const go = (p, tab, provider) => {
+    const press = (key) => {
+      const button = byKey(p.render(undefined, {}), "button", key);
+      assert.ok(button, key + " is drawn");
+      button.props.onPress();
+    };
+    press("nyx-tab-" + tab);
+    if (provider && !byKey(p.render(undefined, {}), "col", "nyx-section-" + provider)) press("nyx-open-" + provider);
+  };
 
   await test("page: registered once as nyx-media, with one section per provider", () => {
     assert.strictEqual(pages.length, 1);
@@ -245,7 +264,7 @@ async function main() {
     assert.strictEqual(typeof page.render, "function");
     assert.deepStrictEqual(
       page.entries.map((entry) => entry.id),
-      ["interface", "downloads", "generation", "reapi", "cometapi", "openai", "google"],
+      ["interface", "downloads", "generation", "defaults-image", "reapi", "cometapi", "beatapi", "opencode", "elevenlabs", "xai", "fishaudio", "custom"],
     );
   });
 
@@ -262,46 +281,57 @@ async function main() {
         "nyx_media_job_status",
         "nyx_media_download",
         "nyx_media_build_request",
+        "nyx_media_voices",
+        "nyx_media_styles",
         "nyx_media_catalog",
       ],
     );
   });
 
-  await test("render: three secure fields, one editor each, and no stored value shown", async () => {
-    const tree = page.render(undefined, 420);
+  await test("tabs: one at a time, and one provider open at a time with its own secure field", async () => {
+    let tree = page.render(undefined, {});
     await tick();
-    const all = collect(tree, "field");
-    const fields = all.filter((field) => field.props.key.startsWith("nyx-field-"));
-    assert.strictEqual(fields.length, 5);
-    assert.deepStrictEqual(
-      all.filter((field) => !field.props.key.startsWith("nyx-field-")).map((field) => [field.props.key, !!field.props.secure]),
-      [["nyx-downloads-folder", false], ["nyx-downloads-proxy", true]],
-      "the downloads section has a plain folder field and a secure proxy field",
-    );
-    assert.deepStrictEqual(
-      fields.map((field) => field.props.key),
-      ["nyx-field-reapi", "nyx-field-cometapi", "nyx-field-usage-cometapi", "nyx-field-openai", "nyx-field-google"],
-    );
-    for (const field of fields) {
-      assert.strictEqual(field.props.secure, true, "every field must be secure");
-      assert.strictEqual(typeof field.props.placeholder, "string");
-      assert.strictEqual(typeof field.props.label, "string");
-      assert.strictEqual(typeof field.props.onSubmit, "function");
-      assert.ok(host.editors.includes(field.props.editor), "each field uses an editor from CreateEditor");
+    tree = page.render(undefined, {});
+    assert.deepStrictEqual(collect(tree, "button").filter((b) => b.props.key.startsWith("nyx-tab-")).map((b) => b.props.key), ["nyx-tab-providers", "nyx-tab-models", "nyx-tab-downloads", "nyx-tab-general"]);
+    assert.strictEqual(collect(tree, "field").length, 0, "a list first, with no field");
+    assert.ok(texts(tree).includes(locale["providers.more"]), "OpenCode is ready with no key, the rest ask for a key");
+    assert.ok(texts(tree).includes(locale["provider.opencode"]), "OpenCode is listed without a key");
+    for (const provider of ["reapi", "cometapi", "beatapi"]) {
+      go(page, "providers", provider);
+      const fields = collect(page.render(undefined, {}), "field");
+      assert.deepStrictEqual(fields.map((f) => f.props.key), provider === "cometapi" ? ["nyx-field-cometapi", "nyx-field-usage-cometapi"] : ["nyx-field-" + provider]);
+      for (const field of fields) {
+        assert.strictEqual(field.props.secure, true, "every key field must be secure");
+        assert.strictEqual(typeof field.props.label, "string");
+        assert.strictEqual(typeof field.props.onSubmit, "function");
+        assert.ok(host.editors.includes(field.props.editor), "each field uses an editor from CreateEditor");
+      }
     }
-    const shown = texts(tree).join("\n");
-    assert.ok(shown.includes(locale["status.notConfigured"]), "an empty keyring reads Not configured");
+    go(page, "downloads");
+    assert.deepStrictEqual(
+      collect(page.render(undefined, {}), "field").map((f) => [f.props.key, !!f.props.secure]),
+      [["nyx-downloads-folder", false], ["nyx-downloads-proxy", true]],
+    );
+  });
+
+  await test("search: an entry opens its tab once, and the user can leave it", () => {
+    let tree = page.render(undefined, { target: "beatapi" });
+    assert.ok(byKey(tree, "field", "nyx-field-beatapi"));
+    byKey(tree, "button", "nyx-tab-general").props.onPress();
+    tree = page.render(undefined, { target: "beatapi" });
+    assert.ok(byKey(tree, "switch", "nyx-approval-switch"), "the tab chosen by hand stays");
+    page.render(undefined, {});
   });
 
   await test("generation: the approval switch is on by default and saves on/off to the approval store", async () => {
+    go(page, "general");
     let tree = page.render(undefined, 420);
     await tick();
     const shown = texts(tree).join("\n");
-    assert.ok(shown.includes("Generation"), shown);
     assert.ok(shown.includes("Approve each generation"), shown);
     assert.ok(
       shown.includes(
-        "Shows a card with Generate and Cancel before anything is charged. Turn it off to let the agent generate directly with confirmSpend.",
+        "Shows a card with Generate and Cancel before anything is charged. It applies to the composer and to the agent. Turn it off to generate at once.",
       ),
       shown,
     );
@@ -326,6 +356,7 @@ async function main() {
   });
 
   await test("composer pill: the switch is on by default and saves showComposerPill on/off", async () => {
+    go(page, "general");
     let tree = page.render(undefined, 420);
     await tick();
     const shown = texts(tree).join("\n");
@@ -352,6 +383,7 @@ async function main() {
   });
 
   await test("composer toolbar: the switch is on by default and saves showComposerToolbar on/off", async () => {
+    go(page, "general");
     let tree = page.render(undefined, 420);
     await tick();
     const shown = texts(tree).join("\n");
@@ -378,6 +410,7 @@ async function main() {
   });
 
   await test("placeholder: it never carries TEST-SECRET-123", async () => {
+    go(page, "providers", "reapi");
     const tree = page.render(undefined, 420);
     await tick();
     for (const field of collect(tree, "field")) {
@@ -386,7 +419,37 @@ async function main() {
     assert.ok(!JSON.stringify(texts(tree)).includes(SECRET));
   });
 
+  await test("own provider: saved without a key, and another address never gets the old key", async () => {
+    const custom = require("../lib/custom");
+    const name = "nyx.custom.apiKey";
+    const stored = () => host.secrets.calls.filter((call) => call.name === name && call.call !== "GetAsync").map((call) => call.call);
+    go(page, "providers", "custom");
+    const press = async (address, key, button) => {
+      const tree = page.render(undefined, 420);
+      byKey(tree, "field", "nyx-field-custom-address").props.editor.SetText(address);
+      byKey(tree, "field", "nyx-field-custom-models").props.editor.SetText("flux-dev");
+      byKey(tree, "field", "nyx-field-custom").props.editor.SetText(key);
+      await byKey(tree, "button", button || "nyx-save-custom").props.onPress();
+      await tick();
+      return texts(page.render(undefined, 420)).join("\n");
+    };
+    const refused = await press("http://api.example.com/v1", "own-key-123456");
+    assert.ok(refused.includes(locale["custom.error.http"]), refused);
+    assert.deepStrictEqual([custom.ready(), stored()], [false, []], "nothing is kept of a wrong address");
+    await press("https://one.example.com/v1", "own-key-123456");
+    assert.deepStrictEqual([custom.get().url, stored()], ["https://one.example.com/v1", ["DeleteAsync", "SetAsync"]]);
+    await press("https://one.example.com/v2", "");
+    assert.strictEqual(stored().length, 2, "the same server keeps its key");
+    await press("https://two.example.com/v1", "");
+    assert.strictEqual(stored()[2], "DeleteAsync", "another server does not get it");
+    await byKey(page.render(undefined, 420), "button", "nyx-delete-custom");
+    custom.load("");
+    host.secrets.calls.length = 0;
+    page.render(undefined, 420);
+  });
+
   await test("save: the typed text is validated, stored as nyx.<provider>.apiKey, then cleared", async () => {
+    go(page, "providers", "reapi");
     const tree = page.render(undefined, 420);
     await tick();
     const field = byKey(tree, "field", "nyx-field-reapi");
@@ -403,11 +466,12 @@ async function main() {
     assert.strictEqual(editor.Text(), "", "the field is cleared after a save");
     const after = page.render(undefined, 420);
     await tick();
-    assert.ok(texts(after).join("\n").includes(locale["status.configured"]), "the status flips to Configured");
+    assert.ok(texts(after).includes(locale["providers.yours"]), "the provider moves to the ready ones");
     assert.ok(!texts(after).join("\n").includes(typed), "the stored text is never shown");
   });
 
   await test("save: an empty field is refused before any write, with an error line", async () => {
+    go(page, "providers", "cometapi");
     const tree = page.render(undefined, 420);
     await tick();
     const field = byKey(tree, "field", "nyx-field-cometapi");
@@ -423,6 +487,7 @@ async function main() {
   });
 
   await test("delete: asks first, and the key is removed through the Secrets service and the status reloads", async () => {
+    go(page, "providers", "reapi");
     const tree = page.render(undefined, 420);
     await tick();
     host.confirm.answer = false;
@@ -439,14 +504,63 @@ async function main() {
     assert.strictEqual(deletes[0].name, "nyx.reapi.apiKey");
     const after = page.render(undefined, 420);
     await tick();
-    assert.ok(texts(after).join("\n").includes(locale["status.notConfigured"]));
+    assert.strictEqual(byKey(after, "button", "nyx-delete-reapi"), undefined, "the deleted key takes Check and Delete away");
+    assert.ok(texts(after).includes(locale["providers.more"]), "only OpenCode stays ready, so the rest are add-key rows");
   });
 
-  await test("check: not pressed here, so no GET and no fetch is made by the page", async () => {
-    const tree = page.render(undefined, 420);
+  await test("check: with no key there is nothing to check or delete, so neither is drawn", async () => {
+    go(page, "providers", "beatapi");
+    const tree = page.render(undefined, {});
     await tick();
-    const checkButton = byKey(tree, "button", "nyx-check-openai");
-    assert.strictEqual(typeof checkButton.props.onPress, "function", "the Check button exists but is not pressed");
+    assert.ok(byKey(tree, "button", "nyx-save-beatapi"));
+    assert.strictEqual(byKey(tree, "button", "nyx-check-beatapi"), undefined);
+    assert.strictEqual(byKey(tree, "button", "nyx-delete-beatapi"), undefined);
+  });
+
+  await test("voice: the key saved in Bots is used until there is one here, and cannot be deleted from here", async () => {
+    const runs = [];
+    const h = makeCtx({
+      process: { RunAsync: async (spec) => (runs.push(spec), { ok: true, code: 0, stdout: spec.program === "findstr.exe" ? "FISH_API_KEY=bots-fish\r\nELEVENLABS_API_KEY=bots-eleven\r\n" : "" }) },
+      http: { FetchAsync: async (req) => (/elevenlabs/.test(req.url) ? { ok: false, status: 401, text: "{}" } : { ok: true, status: 200, text: '{"credit":"2"}' }) },
+    });
+    require("../init.js")(h.ctx);
+    const own = h.pages[0];
+    const draw = async () => {
+      own.render(undefined, 420);
+      for (let i = 0; i < 12; i += 1) await tick();
+      return own.render(undefined, 420);
+    };
+    await draw();
+    go(own, "providers", "fishaudio");
+    let tree = await draw();
+    assert.ok(byKey(tree, "button", "nyx-check-fishaudio"), "ready with the key of Bots");
+    assert.strictEqual(byKey(tree, "button", "nyx-delete-fishaudio"), undefined);
+    assert.ok(JSON.stringify(tree).includes(locale["field.fromBots"]));
+    assert.ok(!JSON.stringify(tree).includes(locale["provider.review"]), "a key that may not see the balance has nothing to review");
+    assert.ok(!JSON.stringify(tree).includes("bots-fish"));
+    byKey(tree, "field", "nyx-field-fishaudio").props.editor.SetText("own-fish");
+    await byKey(tree, "button", "nyx-save-fishaudio").props.onPress();
+    tree = await draw();
+    assert.ok(byKey(tree, "button", "nyx-delete-fishaudio"), "one of its own can be deleted");
+    await byKey(tree, "button", "nyx-delete-fishaudio").props.onPress();
+    tree = await draw();
+    assert.ok(byKey(tree, "button", "nyx-check-fishaudio"), "back to the one of Bots");
+    assert.deepStrictEqual(h.secrets.calls.filter((c) => c.call === "SetAsync").map((c) => c.value), ["own-fish"], "the key of Bots is never copied");
+    const status = await h.tools.find((one) => one.name === "nyx_media_key_status").call({ provider: "elevenlabs" });
+    assert.deepStrictEqual({ ...status }, { provider: "elevenlabs", configured: true, from: "the Bots plugin" });
+  });
+
+  await test("voice: the list of voices is read with that key, all the way", async () => {
+    const asked = [];
+    const h = makeCtx({
+      process: { RunAsync: async () => ({ ok: true, code: 0, stdout: "XAI_API_KEY=bots-xai\r\n" }) },
+      http: { FetchAsync: async (req) => (asked.push(req), { ok: true, status: 200, text: '{"voices":[{"voice_id":"eve","name":"Eve"}]}' }) },
+    });
+    require("../init.js")(h.ctx);
+    const out = await h.tools.find((one) => one.name === "nyx_media_voices").call({ provider: "xai" });
+    assert.ok(JSON.stringify(out).includes('"eve"'), JSON.stringify(out));
+    assert.ok(JSON.stringify(asked[0]).includes("bots-xai"));
+    assert.ok(!JSON.stringify(out).includes("bots-xai"));
   });
 
   await test("check: the Check button sends its GET through the host Http service", async () => {
@@ -461,15 +575,17 @@ async function main() {
     require("../init.js")(withHttp.ctx);
     const httpPage = withHttp.pages[0];
 
-    let tree = httpPage.render(undefined, 420);
+    httpPage.render(undefined, {});
     await tick();
+    go(httpPage, "providers", "reapi");
+    let tree = httpPage.render(undefined, 420);
     byKey(tree, "field", "nyx-field-reapi").props.editor.SetText(SECRET);
     await byKey(tree, "button", "nyx-save-reapi").props.onPress();
     tree = httpPage.render(undefined, 420);
     await tick();
 
     const checkButton = byKey(tree, "button", "nyx-check-reapi");
-    assert.strictEqual(checkButton.props.disabled, false, "a stored key enables Check");
+    assert.ok(checkButton, "a stored key enables Check");
     await checkButton.props.onPress();
 
     // The Check GET plus the balance reads (on first show and after Check): all the same free GET.
@@ -486,7 +602,7 @@ async function main() {
     const after = httpPage.render(undefined, 420);
     await tick();
     const shown = texts(after).join("\n");
-    assert.ok(shown.includes("HTTP 200"), shown);
+    assert.ok(shown.includes(locale["check.good"]), shown);
     assert.ok(!shown.includes(SECRET), "the key is never drawn");
   });
 
@@ -502,24 +618,26 @@ async function main() {
     const h = makeCtx({ http: httpStub });
     require("../init.js")(h.ctx);
     const p = h.pages[0];
-    let tree = p.render(undefined, 420);
+    p.render(undefined, {});
     await tick();
+    go(p, "providers", "reapi");
+    let tree = p.render(undefined, 420);
     byKey(tree, "field", "nyx-field-reapi").props.editor.SetText(SECRET);
     await byKey(tree, "button", "nyx-save-reapi").props.onPress();
     p.render(undefined, 420); // the first show of a configured provider asks for its balance
     await tick();
     await tick();
     let shown = texts(p.render(undefined, 420)).join("\n");
-    assert.ok(shown.includes("Balance: 1,234.5"), shown);
+    assert.ok(shown.includes("1,234.5 credits"), shown);
     balance = 1224.5; // a job spent 10 credits
     const before = calls.length;
     await byKey(p.render(undefined, 420), "button", "nyx-balance-refresh-reapi").props.onPress();
     shown = texts(p.render(undefined, 420)).join("\n");
-    assert.ok(shown.includes("Balance: 1,224.5"), shown);
+    assert.ok(shown.includes("1,224.5 credits"), shown);
     assert.strictEqual(calls.length, before + 1, "one GET per refresh");
     assert.ok(!shown.includes(SECRET));
-    // OpenAI has no balance endpoint, so no balance row.
-    assert.strictEqual(collect(p.render(undefined, 420), "button").filter((b) => b.props.key === "nyx-balance-refresh-openai").length, 0);
+    // OpenCode has no balance endpoint, so no balance row.
+    assert.strictEqual(collect(p.render(undefined, 420), "button").filter((b) => b.props.key === "nyx-balance-refresh-opencode").length, 0);
   });
 
   await test("balance: CometAPI reads data.balance with its usage token, raw, not the API key", async () => {
@@ -534,8 +652,10 @@ async function main() {
     const h = makeCtx({ http: httpStub });
     require("../init.js")(h.ctx);
     const p = h.pages[0];
-    let tree = p.render(undefined, 420);
+    p.render(undefined, {});
     await tick();
+    go(p, "providers", "cometapi");
+    let tree = p.render(undefined, 420);
     byKey(tree, "field", "nyx-field-cometapi").props.editor.SetText(SECRET);
     await byKey(tree, "button", "nyx-save-cometapi").props.onPress();
     // No usage token yet: the row says so, and nothing is sent.
@@ -551,7 +671,7 @@ async function main() {
     await tick();
     await tick();
     shown = texts(p.render(undefined, 420)).join("\n");
-    assert.ok(shown.includes("Balance: 5.42"), shown);
+    assert.ok(shown.includes("$5.42"), shown);
     const sent = calls[calls.length - 1];
     assert.strictEqual(sent.url, "https://api.cometapi.com/api/user/self/stats");
     assert.strictEqual(sent.headers.Authorization, USAGE, "raw token, no Bearer");
@@ -566,8 +686,10 @@ async function main() {
     const h = makeCtx({ http: httpStub });
     require("../init.js")(h.ctx);
     const p = h.pages[0];
-    let tree = p.render(undefined, 420);
+    p.render(undefined, {});
     await tick();
+    go(p, "providers", "reapi");
+    let tree = p.render(undefined, 420);
     byKey(tree, "field", "nyx-field-reapi").props.editor.SetText(SECRET);
     await byKey(tree, "button", "nyx-save-reapi").props.onPress();
     tree = p.render(undefined, 420);
@@ -584,12 +706,58 @@ async function main() {
     await tick();
     await tick();
     let shown = texts(p.render(undefined, 420)).join("\n");
-    assert.ok(shown.includes("Balance: 222"), shown);
+    assert.ok(shown.includes("222 credits"), shown);
     resolvers[0]({ ok: true, status: 200, text: JSON.stringify({ balance: 111 }) });
     await tick();
     await tick();
     shown = texts(p.render(undefined, 420)).join("\n");
-    assert.ok(shown.includes("Balance: 222") && !shown.includes("Balance: 111"), "the old answer is ignored: " + shown);
+    assert.ok(shown.includes("222 credits") && !shown.includes("111 credits"), "the old answer is ignored: " + shown);
+  });
+
+  await test("BeatAPI: its balance is dollars, read with the API key and a named client", async () => {
+    const calls = [];
+    const h = makeCtx({ http: { FetchAsync: async (req) => (calls.push(req), { ok: true, status: 200, text: JSON.stringify({ data: { credit_balance: 1234.5 } }) }) } });
+    require("../init.js")(h.ctx);
+    const p = h.pages[0];
+    p.render(undefined, {});
+    await tick();
+    go(p, "providers", "beatapi");
+    byKey(p.render(undefined, {}), "field", "nyx-field-beatapi").props.editor.SetText(SECRET);
+    await byKey(p.render(undefined, {}), "button", "nyx-save-beatapi").props.onPress();
+    p.render(undefined, {});
+    await tick();
+    await tick();
+    const shown = texts(p.render(undefined, {}));
+    assert.ok(shown.includes("$1,234.50"), shown.join("\n"));
+    assert.ok(shown.includes(locale["providers.yours"]));
+    assert.strictEqual(calls[0].url, "https://api.beatapi.io/v1/usage");
+    assert.strictEqual(calls[0].headers.Authorization, "Bearer " + SECRET);
+    assert.strictEqual(calls[0].headers["User-Agent"], "nyx-media");
+  });
+
+  await test("typing: a change in any field redraws the page, as the host's memo asks", async () => {
+    // The host keeps a memo's drawing until its version changes, and the field with it.
+    let version;
+    let builds = 0;
+    let kept;
+    const view = { Memo: (key, next, build) => (next === version ? kept : ((version = next), (builds += 1), (kept = build()))) };
+    const h = makeCtx();
+    require("../init.js")(h.ctx);
+    const p = h.pages[0];
+    p.render(view, {});
+    await tick();
+    go(p, "providers", "beatapi");
+    for (const target of [["providers", "cometapi"], ["providers", "beatapi"], ["downloads"]]) {
+      go(p, target[0], target[1]);
+      for (const field of collect(p.render(view, {}), "field")) {
+        const before = builds;
+        p.render(view, {});
+        assert.strictEqual(builds, before, "nothing changed, nothing redrawn");
+        field.props.editor.SetText("typed");
+        p.render(view, {});
+        assert.strictEqual(builds, before + 1, field.props.key + " shows what is typed");
+      }
+    }
   });
 
   await test("no keyring: the interface switches and one text line, and no key field at all", async () => {
@@ -609,6 +777,77 @@ async function main() {
     assert.ok(shown.includes(locale["page.unavailable"]));
   });
 
+  await test("opencode: no key field, uses line, models grouped by providerID from the fake Server, and Refresh", async () => {
+    const calls = [];
+    const server = {
+      RequestAsync: async (method, path, body, options) => {
+        calls.push({ method: method, path: path, body: body, options: options });
+        if (path === "/api/model?types=image") {
+          return {
+            ok: true,
+            status: 200,
+            json: {
+              data: [
+                { id: "gpt-image-2.5-sunburst", providerID: "opencode", name: "Sunburst", type: "image", enabled: true, capabilities: { input: ["text", "image/png"], output: ["image/png"] }, variants: [] },
+                { id: "seedream-5.5", providerID: "opencode", name: "Seedream", type: "image", enabled: true, capabilities: { input: ["text"], output: ["image/png"] }, variants: [] },
+              ],
+            },
+          };
+        }
+        if (path === "/api/model?types=video") {
+          return {
+            ok: true,
+            status: 200,
+            json: {
+              data: [
+                { id: "veo-3.1", providerID: "opencode", name: "Veo", type: "video", enabled: true, capabilities: { input: ["text", "image/png"], output: ["video/mp4"] }, variants: [] },
+                { id: "gemini-omni-1.2-flash", providerID: "google", name: "Omni", type: "video", enabled: true, capabilities: { input: ["text", "image/png"], output: ["video/mp4"] }, variants: [] },
+              ],
+            },
+          };
+        }
+        return { ok: false, status: 404, text: "no route" };
+      },
+    };
+    const h = makeCtx({ server: server });
+    require("../init.js")(h.ctx);
+    const p = h.pages[0];
+    p.render(undefined, {});
+    await tick();
+    await tick();
+    go(p, "providers", "opencode");
+    const tree = p.render(undefined, {});
+    await tick();
+    assert.strictEqual(byKey(tree, "field", "nyx-field-opencode"), undefined, "OpenCode has no key field");
+    const shown = texts(p.render(undefined, {}));
+    const joined = shown.join("\n");
+    assert.ok(joined.includes(locale["opencode.uses"]), joined);
+    assert.ok(/Gemini/.test(joined) && /OpenAI/.test(joined) && /Settings > Providers|Ajustes > Proveedores/.test(joined), joined);
+    assert.ok(joined.includes("opencode") && joined.includes("google"), "grouped by providerID");
+    assert.ok(joined.includes("Video: veo-3.1") && joined.includes("Video: gemini-omni-1.2-flash"), joined);
+    assert.ok(joined.includes("Image: gpt-image-2.5-sunburst, seedream-5.5"), joined);
+    const before = calls.length;
+    const refresh = byKey(p.render(undefined, {}), "button", "nyx-opencode-refresh");
+    assert.ok(refresh, "the Refresh button is drawn");
+    await refresh.props.onPress();
+    await tick();
+    await tick();
+    assert.strictEqual(calls.length, before + 2, "Refresh reads the image and video lists again");
+    assert.ok(calls.every((c) => c.method === "GET"), "only free GETs");
+    // Tools: no key is needed or read for OpenCode.
+    const keyStatus = h.tools.find((t) => t.name === "nyx_media_key_status");
+    assert.deepStrictEqual(await keyStatus.call({ provider: "opencode" }), { provider: "opencode", configured: true, mode: "opencode" });
+    const checkTool = h.tools.find((t) => t.name === "nyx_media_check_key");
+    const checked = await checkTool.call({ provider: "opencode" });
+    assert.strictEqual(checked.ok, true);
+    assert.strictEqual(checked.mode, "opencode");
+    const deleted = await h.tools.find((t) => t.name === "nyx_media_delete_key").call({ provider: "opencode" });
+    assert.strictEqual(deleted.deleted, false);
+    assert.ok(/needs no key/.test(deleted.note), deleted.note);
+    assert.ok(!h.secrets.calls.some((call) => call.name === "nyx.opencode.apiKey"), "OpenCode never touches a key slot");
+    catalog.setOpenCodeModels([]);
+  });
+
   await test("locales: es.json has every key of en.json", () => {
     assert.deepStrictEqual(Object.keys(esLocale).sort(), Object.keys(locale).sort());
   });
@@ -617,6 +856,7 @@ async function main() {
     const bad = makeCtx({ storeThrows: "showComposerPill" });
     require("../init.js")(bad.ctx);
     const badPage = bad.pages[0];
+    go(badPage, "general");
     let tree = badPage.render(undefined, 420);
     await tick();
     byKey(tree, "switch", "nyx-composer-pill-switch").props.onChange({ checked: false });

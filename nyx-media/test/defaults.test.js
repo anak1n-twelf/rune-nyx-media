@@ -31,6 +31,7 @@ const raw = {
     },
     cometapi: { video: "bogus-video-model", music: "suno-music" },
     openai: { image: "gpt-image-1" },
+    google: { image: "gemini-nano-banana-3" },
     unknown: { image: "x" },
   },
 };
@@ -58,11 +59,17 @@ assert.notStrictEqual(emptyA.global, emptyB.global);
 
 // normalize: valid byProvider entry for a non-default provider survives
 const withProvider = defaults.normalize({
-  byProvider: { google: { image: "gemini-nano-banana-3", video: "gemini-omni-1.2-flash" } },
+  byProvider: { beatapi: { image: "mj-v9", video: "muse-video-2" } },
 });
 assert.deepEqual(withProvider.byProvider, {
-  google: { image: "gemini-nano-banana-3", video: "gemini-omni-1.2-flash" },
+  beatapi: { image: "mj-v9", video: "muse-video-2" },
 });
+// normalize: saved defaults naming the retired providers openai or google are ignored without error
+const retiredDefaults = defaults.normalize({
+  global: { image: { provider: "openai", model: "gpt-image-2" } },
+  byProvider: { openai: { image: "gpt-image-2" }, google: { image: "gemini-nano-banana-3", video: "gemini-omni-1.2-flash" } },
+});
+assert.deepEqual(retiredDefaults, { global: {}, byProvider: {} });
 
 // resolveGlobal: configured valid default
 assert.deepEqual(
@@ -97,13 +104,18 @@ assert.equal(
   "seedance-2-6-flash"
 );
 assert.equal(
+  defaults.resolveForProvider({ global: {}, byProvider: { cometapi: { image: "gpt-image-2" } } }, "cometapi", "image"),
+  "gpt-image-2"
+);
+// A saved default naming a retired provider is ignored without error.
+assert.equal(
   defaults.resolveForProvider({ global: {}, byProvider: { google: { image: "gemini-2.5-flash-image" } } }, "google", "image"),
-  "gemini-2.5-flash-image"
+  ""
 );
 
 // resolveForProvider: fallback to examples[0], or ""
 assert.equal(defaults.resolveForProvider(defaults.EMPTY_DEFAULTS, "reapi", "image"), "midjourney");
-assert.equal(defaults.resolveForProvider(defaults.EMPTY_DEFAULTS, "google", "image"), "gemini-nano-banana-3");
+assert.equal(defaults.resolveForProvider(defaults.EMPTY_DEFAULTS, "google", "image"), "");
 assert.equal(defaults.resolveForProvider(defaults.EMPTY_DEFAULTS, "reapi", "music"), "suno-music");
 assert.equal(defaults.resolveForProvider(defaults.EMPTY_DEFAULTS, "openai", "video"), "");
 assert.equal(defaults.resolveForProvider(defaults.EMPTY_DEFAULTS, "unknown", "image"), "");
@@ -123,8 +135,8 @@ assert.notStrictEqual(setImage.global, base.global);
 assert.deepEqual(base.global.video, { provider: "reapi", model: "seedance-2-6" });
 
 // setGlobal: overwrite existing kind
-const overwritten = defaults.setGlobal(setImage, "image", "google", "gemini-3-pro-image-preview");
-assert.deepEqual(overwritten.global.image, { provider: "google", model: "gemini-3-pro-image-preview" });
+const overwritten = defaults.setGlobal(setImage, "image", "cometapi", "gpt-image-2");
+assert.deepEqual(overwritten.global.image, { provider: "cometapi", model: "gpt-image-2" });
 assert.deepEqual(setImage.global.image, { provider: "reapi", model: "midjourney" });
 
 // setGlobal: invalid entries leave a copy unchanged
@@ -146,29 +158,30 @@ assert.deepEqual(base.global.video, { provider: "reapi", model: "seedance-2-6" }
 
 // setForProvider: sets on a new copy, never mutates the source
 const providerBase = defaults.normalize({ global: {}, byProvider: { reapi: { image: "midjourney" } } });
-const setModel = defaults.setForProvider(providerBase, "google", "image", "gemini-2.5-flash-image");
-assert.deepEqual(setModel.byProvider.google, { image: "gemini-2.5-flash-image" });
-assert.equal(providerBase.byProvider.google, undefined);
+const setModel = defaults.setForProvider(providerBase, "beatapi", "image", "mj-v9");
+assert.deepEqual(setModel.byProvider.beatapi, { image: "mj-v9" });
+assert.equal(providerBase.byProvider.beatapi, undefined);
 assert.notStrictEqual(setModel, providerBase);
 assert.notStrictEqual(setModel.byProvider, providerBase.byProvider);
 assert.deepEqual(providerBase.byProvider.reapi, { image: "midjourney" });
 
 // setForProvider: overwrite existing model
-const overwriteModel = defaults.setForProvider(setModel, "google", "image", "gemini-nano-banana-3");
-assert.equal(overwriteModel.byProvider.google.image, "gemini-nano-banana-3");
-assert.equal(setModel.byProvider.google.image, "gemini-2.5-flash-image");
+const overwriteModel = defaults.setForProvider(setModel, "beatapi", "image", "muse-image-2");
+assert.equal(overwriteModel.byProvider.beatapi.image, "muse-image-2");
+assert.equal(setModel.byProvider.beatapi.image, "mj-v9");
 
 // setForProvider: invalid entries leave a copy unchanged
 const invalidProvider = defaults.setForProvider(providerBase, "reapi", "video", "bogus");
 assert.deepEqual(invalidProvider, providerBase);
 assert.notStrictEqual(invalidProvider, providerBase);
 assert.deepEqual(defaults.setForProvider(providerBase, "openai", "image", "gpt-image-1").byProvider, providerBase.byProvider);
+assert.deepEqual(defaults.setForProvider(providerBase, "google", "image", "gemini-nano-banana-3").byProvider, providerBase.byProvider);
 assert.deepEqual(defaults.setForProvider(providerBase, "unknown", "image", "x").byProvider, providerBase.byProvider);
 
 // setForProvider: delete with empty model
-const deleteModel = defaults.setForProvider(setModel, "google", "image", "");
-assert.equal(deleteModel.byProvider.google, undefined);
-assert.equal(setModel.byProvider.google.image, "gemini-2.5-flash-image");
+const deleteModel = defaults.setForProvider(setModel, "beatapi", "image", "");
+assert.equal(deleteModel.byProvider.beatapi, undefined);
+assert.equal(setModel.byProvider.beatapi.image, "mj-v9");
 const deleteOneKind = defaults.setForProvider(
   defaults.setForProvider(providerBase, "reapi", "video", "seedance-2-6"),
   "reapi",
@@ -209,13 +222,8 @@ assert.ok(defaults.globalChoices("image").some((c) => c.value === "reapi::gemini
 assert.ok(defaults.globalChoices("image").some((c) => c.value === "cometapi::gemini-nano-banana-3"));
 
 // providerChoices: expands every example for that provider and kind, no duplicates
-const googleImages = defaults.providerChoices("google", "image");
-assert.deepEqual(googleImages, [
-  { value: "gemini-nano-banana-3", label: "gemini-nano-banana-3" },
-  { value: "gemini-3.1-flash-lite-image", label: "gemini-3.1-flash-lite-image" },
-  { value: "gemini-3-pro-image-preview", label: "gemini-3-pro-image-preview" },
-  { value: "gemini-2.5-flash-image", label: "gemini-2.5-flash-image" },
-]);
+assert.deepEqual(defaults.providerChoices("google", "image"), []);
+assert.deepEqual(defaults.providerChoices("openai", "image"), []);
 const reapiImages = defaults.providerChoices("reapi", "image");
 const reapiImageSet = new Set();
 for (const entry of catalog.listCatalog({ provider: "reapi", kind: "image" })) {

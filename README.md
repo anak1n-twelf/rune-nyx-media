@@ -2,8 +2,8 @@
 
 # Nyx Media for OpenCode Rune
 
-**Generate images, video and music from your OpenCode chat, with reAPI, CometAPI, Google Gemini and OpenAI, and approve every
-generation with one click before anything is charged.**
+**Generate images, video, music and voice from your OpenCode chat, with reAPI, CometAPI, BeatAPI or the providers you already
+connected in OpenCode, and approve every generation with one click before anything is charged.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/anak1n-twelf/rune-nyx-media?label=release)](https://github.com/anak1n-twelf/rune-nyx-media/releases/latest)
@@ -18,6 +18,11 @@ generation with one click before anything is charged.**
 
 </div>
 
+> **Coming from 0.15 or earlier?** The plugin's own OpenAI (API key and Codex) and Google Gemini providers are gone. Connect
+> them in OpenCode's **Settings › Providers** and choose them here under **OpenCode**. Old jobs still open, and your stored
+> keys are not touched. The app shows the plugin as **Nyx Studio**; its id is still `nyx-media`. Some screenshots below are
+> from an earlier version.
+
 ![Nyx Media: four Midjourney variants in the chat and the job panel beside it](nyx-media/docs/images/hero.jpg)
 
 Nyx Media gives the agent in OpenCode Rune a set of `nyx_media_*` tools for paid media APIs. Ask for a poster, a
@@ -29,7 +34,8 @@ choose and shows the result in the chat and in its own side panel.
 - **Keys never touch the chat.** They are pasted once in Settings and kept in the OS keyring.
 - **Jobs survive the chat.** The plugin watches each job on its own, saves the files and notifies you, even if
   the agent's turn has ended.
-- **One panel for everything you made**, across sessions, with cards, grid and list views.
+- **One panel for everything you made**, across sessions, in five views.
+- **Or make it yourself.** A sparkle in OpenCode's composer turns it into a creation bar, with the price before you send.
 
 ## Feature tour
 
@@ -54,8 +60,9 @@ pass an explicit `confirmSpend: true`, and a call without it is refused before a
 
 ![Midjourney variants shown in the chat](nyx-media/docs/images/chat-gallery.jpg)
 
-When the job finishes, the agent reads the saved files and Rune shows them right in the conversation. A Midjourney
-job brings its four variants; image, video and music files all land in your generations folder.
+The approval, the progress and the finished files show under the reply that asked for them, and what you make in the
+composer shows there too. Videos play in place, and photos and videos open at full screen. The agent gets a message when its
+generation finishes, so it can go on by itself. **Settings › General** has six designs for a generation and turns all this off.
 
 ### A panel for every generation
 
@@ -67,8 +74,8 @@ with it; a `~` marks an estimate, for providers that report no progress (Midjour
 Hover a card to show the file in its folder, copy the job id, move the files to the Recycle Bin or remove the
 card.
 
-Switch between **This session** and **All sessions**, and filter by **Images**, **Video** or **Music**. Three
-views, remembered between restarts:
+Switch between **This session** and **All sessions**, and filter by **Images**, **Video** or **Music**. Five
+views (cards, grid, list, mosaic and showcase), remembered between restarts:
 
 | Grid | List |
 | --- | --- |
@@ -76,6 +83,11 @@ views, remembered between restarts:
 
 Grid and list load one preview per matching job. Cards load up to four. If Rune cannot load an image
 directly, the panel may use a smaller preview even when enlarged. Open the saved file for full resolution.
+
+### Midjourney styles and follow-ups
+
+Save your `--sref` codes with a picture of each, use any image as a style, and vary, upscale, zoom, pan, re-roll or animate one
+of the four images. Each follow-up is a draft with its price first.
 
 ### Music with Suno
 
@@ -90,8 +102,8 @@ show-in-folder buttons; custom lyrics, styles, instrumental mode, vocal gender a
 
 - **Where generations are saved**: the folder every finished job is downloaded to, with **Open folder**.
 - **Generation**: the **Approve each generation** switch.
-- **One section per provider**: paste a key once (it goes to the OS keyring and the field is cleared), **Check**
-  it with one free read-only request, **Delete** it, and see the account balance where the provider reports one.
+- **Providers**: paste a key once (it goes to the OS keyring and the field is cleared), **Check** it with one free
+  read-only request, **Delete** it, and see the account balance where the provider reports one.
 
 ### Downloads that get through
 
@@ -105,10 +117,12 @@ and only needed on networks that block that server. See [nyx-fetch](nyx-media/RE
 | --- | --- |
 | [reAPI](https://reapi.ai) | Images, video and music (Suno). Balance shown in Settings. |
 | [CometAPI](https://www.cometapi.com) | Images and video. Balance shown in Settings with a usage token. |
-| [OpenAI](https://platform.openai.com) | Images, with an API key or your ChatGPT subscription through Codex CLI. |
-| [Google Gemini](https://ai.google.dev) | Images and video. |
+| [BeatAPI](https://beatapi.io) | Images and video. Balance shown in Settings. |
+| OpenCode | Images and video from the providers you connected in OpenCode (Gemini, OpenAI, OpenRouter…). No key here. |
+| ElevenLabs, Grok and Fish Audio | Voice: a text read aloud word for word. Keys saved in the Bots plugin work here too. |
+| Your own | Images from any server that works like OpenAI's: a service, a gateway or a program on this computer. |
 
-Models the plugin knows today, by provider and kind:
+The main models by provider and kind; the [plugin guide](nyx-media/README.md#image-models-on-reapi) has the rest:
 
 | Provider | Kind | Models | Highlights |
 | --- | --- | --- | --- |
@@ -128,16 +142,19 @@ Models the plugin knows today, by provider and kind:
 | CometAPI | Video | `veo3.1`, `veo3.1-fast` | Duration and size |
 | CometAPI | Video | `minimax-h3`, `minimax-h3-max` | Duration and size |
 | CometAPI | Video | `kling-*` | Aspect ratio, duration, standard / pro, sound |
-| OpenAI | Image | `gpt-image-2` and newer | API key or Codex CLI |
-| Google | Image | `gemini-*-image*` | Local or public reference images |
-| Google | Video | `gemini-omni-1.2-flash`, `veo-*` | Local or public reference images |
+| reAPI | Image | `midjourney-v9` | HD, thinking, `--sref`, then upscale, variation, reroll and describe |
+| reAPI | Image | Seedream 5.5 and 5.0 Pro, FLUX 3.1, FLUX Kontext, Qwen Image 3.0, Grok Imagine 2.0, Muse Image 2 and more | Each with its own documented options |
+| BeatAPI | Image | `mj-v9`, `muse-image-2` | Midjourney V9 with your styles |
+| BeatAPI | Video | `muse-video-2`, `seedance-2.6-flash`, `happywan`, `kling-v4.5-preview` | Price shown first; Kling at 480p is a draft |
+| OpenCode | Image and video | The enabled models of your connected providers | Only the options each model reports |
+| Voice | Speech | `eleven_v4`, `grok-tts`, `s3-pro` and others | Voice list with samples, price by length |
 
 **This list keeps growing.** New models and providers are added as they launch; watch the
 [releases](https://github.com/anak1n-twelf/rune-nyx-media/releases) or open an issue to ask for one.
 
 Options are checked against each model before anything is sent: an option the model does not take, or a value
 outside its range, is refused with the list of valid values, so a typo never costs credits. Models that answer
-in the same request (OpenAI, Gemini images, CometAPI's GPT Image family and Nano Banana 3) are saved as soon as they answer.
+in the same request (OpenCode's image models, voices, CometAPI's GPT Image family and Nano Banana 3) are saved as soon as they answer.
 
 ## Install
 
@@ -156,7 +173,7 @@ are not used until that copy is removed.
 
 - **Windows 10 or 11.** Downloads use `curl.exe` (built into Windows) and deleting uses the Recycle Bin.
 - **OpenCode Rune** with JavaScript plugins (contract 1.22 or later).
-- An API key for at least one provider.
+- An API key for at least one provider, or an image or video provider connected in OpenCode.
 
 ### After installing
 
@@ -232,7 +249,9 @@ Plugins › Nyx Media › Reload**.
 | `nyx-media/lib/download.js` | Downloads to the generations folder with `curl.exe` or `nyx-fetch` |
 | `nyx-media/lib/panel.js` | The side panel: cards, grid, list, filters and the approval card |
 | `nyx-media/lib/reveal.js` | The cell field that shows a running job's progress |
-| `nyx-media/lib/studio.js` | The Studio dialog |
+| `nyx-media/lib/studio.js` | The creation bar in the composer |
+| `nyx-media/lib/opencode.js` | Images and video through OpenCode's own providers |
+| `nyx-media/lib/speech.js` | Voice: ElevenLabs, Grok and Fish Audio |
 | `nyx-media/lib/previews.js` | Batched Windows image previews |
 | `nyx-media/lib/settings.js` | Settings › Nyx Media |
 | `nyx-media/tools/nyx-fetch/` | The optional Rust ECH downloader and its installer |
@@ -258,5 +277,5 @@ To try a change in Rune, junction the `nyx-media` folder into `%APPDATA%\rune-op
 
 ## License
 
-[MIT](LICENSE). Nyx Media is an independent plugin and is not affiliated with reAPI, CometAPI, Google, OpenAI,
-Midjourney, Suno or the OpenCode project. Each provider's own terms and prices apply to what you generate.
+[MIT](LICENSE). Nyx Media is an independent plugin and is not affiliated with reAPI, CometAPI, BeatAPI, Google, OpenAI,
+ElevenLabs, xAI, Fish Audio, Midjourney, Suno or the OpenCode project. Each provider's own terms and prices apply to what you generate.

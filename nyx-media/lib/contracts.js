@@ -6,6 +6,11 @@ const providers = require("./providers");
 
 const NUM_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
 
+const SINGLE_ROLES = { style: "sref", character: "cref", depth: "dref" };
+
+// Options that only mean something for a job already made: the panel fills them in, nobody types them.
+const FOLLOWUP_ONLY = ["action", "task_id", "index", "custom_id", "zoom_ratio", "direction", "dimensions", "own_prompt"];
+
 function requireEntry(entry) {
   if (!entry || typeof entry !== "object" || Array.isArray(entry) || !entry.controls || typeof entry.controls !== "object" || Array.isArray(entry.controls)) {
     throw new Error("entry must be a catalog entry from catalog.catalogEntry(...)");
@@ -25,14 +30,19 @@ function uiKindOf(control) {
   return "text";
 }
 
+function isFollowupOnly(entry, key) {
+  return Boolean(entry.controls.task_id) && FOLLOWUP_ONLY.includes(key);
+}
+
 function controlsFor(entry) {
   requireEntry(entry);
   const out = [];
   for (const key of Object.keys(entry.controls)) {
     const c = entry.controls[key];
     if (!c || typeof c !== "object") continue;
-    if (c.type === "url-list" || c.type === "url" || c.aliasFor) continue;
+    if (c.type === "url-list" || c.type === "url" || c.aliasFor || isFollowupOnly(entry, key)) continue;
     out.push({
+      ...(c.default === undefined ? {} : { default: c.default }),
       key: key,
       type: c.type,
       values: Array.isArray(c.values) ? c.values.slice() : undefined,
@@ -57,6 +67,10 @@ function referenceSlotsFor(entry) {
   if (c.video_urls) slots.push({ role: "video", field: "video_urls", mediaKind: "video", max: c.video_urls.max || 10, isArray: true });
   if (c.audio_urls) slots.push({ role: "audio", field: "audio_urls", mediaKind: "audio", max: c.audio_urls.max || 10, isArray: true });
   if (c.mask_url) slots.push({ role: "mask", field: "mask_url", mediaKind: "image", max: 1, isArray: false });
+  // Midjourney's own references: each one is a field with a single picture.
+  for (const role of Object.keys(SINGLE_ROLES)) {
+    if (c[SINGLE_ROLES[role]]) slots.push({ role: role, field: SINGLE_ROLES[role], mediaKind: "image", max: 1, isArray: false });
+  }
   const modes = c.first_frame_image && c.image_urls
     ? [{ id: "frames", roles: ["first_frame", "last_frame"] }, { id: "guidance", roles: ["reference"] }]
     : [];
@@ -78,7 +92,10 @@ function validateReferences(entry, refs) {
     const role = ref.role;
     const url = ref.url;
     if (typeof role !== "string" || !byRole.has(role)) throw new Error('unsupported reference role "' + role + '" for ' + labelOf(entry));
-    const allowLocal = entry.provider === "google" && typeof providers.isLocalImagePath === "function" && providers.isLocalImagePath(url);
+    const allowLocal =
+      entry.provider === "opencode" &&
+      typeof providers.isLocalImagePath === "function" &&
+      providers.isLocalImagePath(url);
     if (!allowLocal && (typeof url !== "string" || url.indexOf("https://") !== 0 || !providers.isPublicHttpsUrl(url))) {
       throw new Error("reference " + (i + 1) + " (" + role + ") url must be a public HTTPS URL");
     }
@@ -164,6 +181,11 @@ function buildOptions(entry, draftValues, refs) {
     if (c.type === "url" || c.type === "url-list") throw new Error('control "' + key + '" is a reference control; pass it through refs');
     options[key] = coerceValue(key, raw, c);
   }
+  // What the provider insists on and has an obvious answer ("custom mode": no) is not a question for the user.
+  for (const key of entry.required || []) {
+    const c = entry.controls[key];
+    if (options[key] === undefined && c && (c.type === "enum" || c.type === "boolean")) options[key] = c.example;
+  }
   for (const ref of normalizedRefs) {
     if (ref.role === "first_frame") options.first_frame_image = ref.url;
     else if (ref.role === "last_frame") options.last_frame_image = ref.url;
@@ -173,11 +195,34 @@ function buildOptions(entry, draftValues, refs) {
     } else if (ref.role === "video") (options.video_urls || (options.video_urls = [])).push(ref.url);
     else if (ref.role === "audio") (options.audio_urls || (options.audio_urls = [])).push(ref.url);
     else if (ref.role === "mask") options.mask_url = ref.url;
+    else if (SINGLE_ROLES[ref.role]) options[SINGLE_ROLES[ref.role]] = ref.url;
   }
   return options;
 }
 
+// The way back: the options of a finished job as the values and the references of the dialog. What this model does not
+// know (a preset id, another provider's field) is left out.
+function splitOptions(entry, options) {
+  requireEntry(entry);
+  const values = {};
+  const refs = [];
+  const slots = referenceSlotsFor(entry).slots;
+  for (const key of Object.keys(options && typeof options === "object" && !Array.isArray(options) ? options : {})) {
+    const value = options[key];
+    const slot = slots.find((one) => one.field === key);
+    if (slot) {
+      for (const url of (Array.isArray(value) ? value : [value]).slice(0, slot.max)) {
+        if (typeof url === "string" && url !== "") refs.push({ role: slot.role, url: url });
+      }
+    } else if (entry.controls[key] && !entry.controls[key].aliasFor && !isFollowupOnly(entry, key) && ["string", "number", "boolean"].includes(typeof value)) {
+      values[key] = value;
+    }
+  }
+  return { values: values, refs: refs };
+}
+
 module.exports = {
+  splitOptions: splitOptions,
   controlsFor: controlsFor,
   referenceSlotsFor: referenceSlotsFor,
   validateReferences: validateReferences,

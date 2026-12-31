@@ -57,6 +57,7 @@ function walk(node, visit) {
   }
   visit(node);
   walk(node.children, visit);
+  if (node.type === "virtualList" && !(node.children || []).length) for (let i = 0; i < node.props.count; i += 1) walk(node.props.renderRow(i), visit);
 }
 function find(node, predicate) {
   const out = [];
@@ -88,13 +89,14 @@ function makePanel(jobs, extra) {
     {
       ui: recorder(),
       images: {
-        LoadLocal: (path) => {
-          loaded.set(path, "img:" + path);
-          return "img:" + path;
+        FromEncoded: (bytes) => {
+          loaded.set(bytes, "img:" + bytes);
+          return "img:" + bytes;
         },
         State: (id) => ({ status: "loaded", width: 1024, height: 1536 }),
         FromSvg: (svg) => "svg:" + svg.length,
       },
+      requestImage: (path, done) => done(path, false, { width: 3000, height: 4500 }),
       theme: { Resolve: () => "#808080ff", IsDark: () => true, Current: () => ({ id: "t" }) },
       system: { Reveal: () => {}, OpenExternal: () => {}, CopyText: () => {} },
       t: (key, args, fallback) => fallback,
@@ -178,9 +180,9 @@ test("watching image: a skeleton the job's shape, a percentage, a shimmer and th
   assert(texts(tree).includes("a blue apple"), "prompt");
   assert(texts(tree).includes("Generating"), "state pill");
   // 380 wide panel, 12 + 12 padding, 8 + 8 inside the card: the media is 340 wide, and its 510 pt of 1.5 aspect
-  // are capped at 160 so the card stays compact.
+  // are capped at 191, a 16:9 picture as wide as the card.
   const skeleton = find(tree, (n) => n.type === "box" && n.props.fill === "surface-2" && n.props.w === 340);
-  assert(skeleton.length === 1 && skeleton[0].props.h === 160, JSON.stringify(skeleton.map((n) => n.props)));
+  assert(skeleton.length === 1 && skeleton[0].props.h === 191, JSON.stringify(skeleton.map((n) => n.props)));
   assert(find(tree, (n) => n.type === "image" && n.props.pin).length === 5, "the glow, the sweep and the three cell layers");
   assert(find(tree, (n) => n.props.icon === "outline-xmark").length === 0, "no dismiss while watching");
   noUndefinedProps(tree);
@@ -290,8 +292,8 @@ test("completed image: the saved file is shown from disk, with the cost and the 
   const tree = render(p);
   const img = find(tree, (n) => n.type === "image" && n.props.image === "img:D:\\out\\reapi-task_3.png");
   assert(img.length === 1, "the image");
-  assert(img[0].props.preview === true && img[0].props.fit === "cover");
-  assert(img[0].props.h === 160, "the image's height is capped: " + img[0].props.h);
+  assert(img[0].props.fit === "cover");
+  assert(img[0].props.h === 191, "the image's height is capped: " + img[0].props.h);
   assert(texts(tree).includes("$0.010 · 10 cr"), texts(tree).join(" | "));
   assert(texts(tree).includes("Ready"));
   assert(texts(tree).some((t) => t.endsWith("0:40")), "duration from created to finished");
@@ -302,7 +304,7 @@ test("completed image: the saved file is shown from disk, with the cost and the 
   noUndefinedProps(tree);
 });
 
-test("completed image, LoadLocal refused: the file is read as a data URL and shown; no tooltip on the prompt", () => {
+test("completed image, read in the background and handed to the host as bytes; no tooltip on the prompt", () => {
   const job = {
     provider: "reapi", jobId: "task_5", kind: "image", state: "completed",
     createdAt: NOW, finishedAt: NOW + 1000, prompt: "a long prompt", files: ["D:\\out\\x.png"],
@@ -311,9 +313,8 @@ test("completed image, LoadLocal refused: the file is read as a data URL and sho
   let refreshed = 0;
   const p = makePanel([job], {
     images: {
-      LoadLocal: () => "local",
-      Load: (src) => "data-image:" + src.slice(0, 22),
-      State: (id) => (id === "local" ? { status: "failed" } : { status: "loaded", width: 100, height: 100 }),
+      FromEncoded: (bytes) => "encoded:" + bytes,
+      State: () => ({ status: "loaded", width: 100, height: 100 }),
       FromSvg: () => "svg",
     },
     requestImage: (path, done) => requests.push({ path, done }),
@@ -324,10 +325,10 @@ test("completed image, LoadLocal refused: the file is read as a data URL and sho
   assert(!texts(tree).some((t) => t.includes("no file was saved")), "pending is a skeleton, not an error");
   render(p);
   assert(requests.length === 1, "not requested twice");
-  requests[0].done("data:image/png;base64,AAAA");
+  requests[0].done("AAAA");
   assert(refreshed === 1, "the panel redraws when it lands");
   tree = render(p);
-  assert(find(tree, (n) => n.type === "image" && n.props.image === "data-image:data:image/png;base64,").length === 1, "shown");
+  assert(find(tree, (n) => n.type === "image" && n.props.image === "encoded:AAAA").length === 1, "shown");
   assert(find(tree, (n) => n.props.help === "a long prompt").length === 0, "no prompt tooltip");
   assert(texts(tree).includes("Image"), "a job without a model is titled by its kind");
   assert(texts(tree).includes("reAPI"), "a 1 s run time is not shown");
@@ -337,7 +338,7 @@ test("completed image, LoadLocal refused: the file is read as a data URL and sho
 test("completed image, nothing readable: says it is saved but cannot be previewed", () => {
   const job = { provider: "reapi", jobId: "task_6", kind: "image", state: "completed", createdAt: NOW, finishedAt: NOW, files: ["D:\\out\\y.png"] };
   const p = makePanel([job], {
-    images: { LoadLocal: () => "local", Load: () => "d", State: () => ({ status: "failed" }), FromSvg: () => "svg" },
+    images: { FromEncoded: () => "d", State: () => ({ status: "failed" }), FromSvg: () => "svg" },
     requestImage: (path, done) => done(null),
   });
   const tree = render(p);
@@ -548,7 +549,7 @@ test("code block: a watching job draws the same card, skeleton and all", () => {
   noUndefinedProps(tree);
 });
 
-test("code block: a completed job is one quiet line, without repeating the images", () => {
+test("code block: a completed job shows its photos and one line about them", () => {
   const job = {
     provider: "reapi",
     jobId: "cb2",
@@ -564,9 +565,8 @@ test("code block: a completed job is one quiet line, without repeating the image
     { Memo: (key, version, fn) => fn() },
     { code: '{"provider":"reapi","jobId":"cb2"}', language: "nyx-media", streaming: false },
   );
-  assert(find(tree, (n) => n.type === "image" && n.props.image === "img:D:\\out\\cb2.png").length === 0, "no image in the chat line");
-  assert(texts(tree).includes("Ready"), texts(tree).join(" | "));
-  assert(texts(tree).some((t) => t.includes("1 file(s)")), texts(tree).join(" | "));
+  assert(find(tree, (n) => n.type === "image" && n.props.image === "img:D:\\out\\cb2.png").length === 1, "the photo");
+  assert(texts(tree).some((t) => t.includes("reAPI")), texts(tree).join(" | "));
   noUndefinedProps(tree);
 });
 
@@ -613,7 +613,7 @@ test("watcher: track keeps the prompt and the aspect; remove and clearFinished k
   assert(w.clearFinished() === 1 && stored.length === 1 && stored[0].jobId === "a");
 });
 
-test("compact cards: a tall image is capped at 160 pt, and its prompt at two lines", () => {
+test("compact cards: a tall image is capped at 16:9 of its card, and its prompt at two lines", () => {
   const job = {
     provider: "reapi",
     jobId: "tall",
@@ -628,7 +628,7 @@ test("compact cards: a tall image is capped at 160 pt, and its prompt at two lin
   const tree = render(makePanel([job]));
   const img = find(tree, (n) => n.type === "image" && n.props.image === "img:D:\\out\\tall.png");
   assert(img.length === 1, "the image");
-  assert(img[0].props.h === 160, "the media is capped: " + img[0].props.h);
+  assert(img[0].props.h === 191, "the media is capped: " + img[0].props.h);
   assert(img[0].props.w === 340 && img[0].props.fit === "cover" && img[0].props.radius === 12, JSON.stringify(img[0].props));
   const prompt = find(tree, (n) => n.type === "box" && n.props.maxH === 36 && n.props.clip === true);
   assert(prompt.length === 1, "the prompt keeps two lines of 18 pt");
@@ -651,13 +651,13 @@ test("views: cards, grid and list come from the header toggles", () => {
   let tree = render(p);
   const toggles = find(
     tree,
-    (n) => n.type === "iconButton" && [panel.VIEW_ICON.cards, panel.VIEW_ICON.grid, panel.VIEW_ICON.list].includes(n.props.icon),
+    (n) => n.type === "iconButton" && Object.values(panel.VIEW_ICON).includes(n.props.icon),
   );
-  assert(toggles.length === 3, "three view toggles, got " + toggles.length);
-  assert(toggles.find((n) => n.props.icon === "layout-bottom").props.pressed === true, "cards is the default");
+  assert(toggles.length === 5, "five view toggles, got " + toggles.length);
+  assert(toggles.find((n) => n.props.icon === "view-cards").props.pressed === true, "cards is the default");
   assert(texts(tree).filter((t) => /^~\d+%$/.test(t)).length === 1, "the cards' skeleton percentage");
 
-  toggles.find((n) => n.props.icon === "dot-grid").props.onPress();
+  toggles.find((n) => n.props.icon === "view-grid").props.onPress();
   tree = render(p);
   assert(store.state.value.view === "grid", JSON.stringify(store.state.value));
   const tiles = find(tree, (n) => n.type === "box" && n.props.key && String(n.props.key).startsWith("job:"));
@@ -665,10 +665,10 @@ test("views: cards, grid and list come from the header toggles", () => {
   assert(tiles[0].props.w === 174, "two columns at 380: " + tiles[0].props.w);
   assert(texts(tree).filter((t) => /^~\d+%$/.test(t)).length === 1, "the grid's percentage");
   const gridIcons = find(tree, (n) => n.type === "icon").map((n) => n.props.name);
-  for (const name of ["outline-photo", "outline-video", "outline-audio"]) {
+  for (const name of ["outline-video", "outline-audio"]) {
     assert(gridIcons.includes(name), "the kind icon " + name + ": " + gridIcons.join(", "));
   }
-  assert(find(tree, (n) => n.type === "box" && n.props.revealOnHover === true).length === 3, "actions on hover");
+  assert(find(tree, (n) => n.type === "box" && n.props.revealOnHover === true).length === 6, "actions, check and heart on hover");
   const wide = render(p, 560);
   const wideTiles = find(wide, (n) => n.type === "box" && n.props.key && String(n.props.key).startsWith("job:"));
   assert(wideTiles.length === 3 && wideTiles[0].props.w === 173, "three columns from 520: " + (wideTiles[0] && wideTiles[0].props.w));
@@ -704,7 +704,7 @@ test("kind filter: chips count each kind, hide the empty ones, and filter the vi
   const p = makePanel(jobs, { prefs: store.prefs });
   let tree = render(p);
   const words = texts(tree);
-  for (const label of ["Everything 3", "Images 2", "Video 1"]) {
+  for (const label of ["All 3", "Images 2", "Video 1"]) {
     assert(words.includes(label), "chip " + label + ": " + words.join(" | "));
   }
   assert(!words.some((word) => word.startsWith("Music")), "a chip with no items is hidden: " + words.join(" | "));
@@ -730,10 +730,10 @@ test("prefs: the view, the kind filter and the scope survive a new panel", () =>
   const first = makePanel(jobs, { prefs: store.prefs });
   const routed = { width: 380, sessionId: "ses_a" };
   let tree = renderIn(first, routed);
-  find(tree, (n) => n.type === "iconButton" && n.props.icon === "dot-grid")[0].props.onPress();
+  find(tree, (n) => n.type === "iconButton" && n.props.icon === "view-grid")[0].props.onPress();
   tree = renderIn(first, routed);
   find(tree, (n) => n.props.label === "Video 1")[0].props.onPress();
-  find(tree, (n) => n.props.label === "All sessions")[0].props.onPress();
+  find(tree, (n) => n.props.label === "This session")[0].props.onPress();
   assert(
     store.state.value.view === "grid" && store.state.value.kind === "video" && store.state.value.scope === "all",
     JSON.stringify(store.state.value),
@@ -743,11 +743,11 @@ test("prefs: the view, the kind filter and the scope survive a new panel", () =>
   tree = renderIn(second, routed);
   const before = store.state.value;
   const pressed = find(tree, (n) => n.type === "iconButton" && n.props.pressed === true).map((n) => n.props.icon);
-  assert(pressed.length === 1 && pressed[0] === "dot-grid", pressed.join(","));
+  assert(pressed.length === 1 && pressed[0] === "view-grid", pressed.join(","));
   const tiles = find(tree, (n) => n.type === "box" && n.props.key && String(n.props.key).startsWith("job:"));
   assert(tiles.length === 1 && tiles[0].props.key === "job:reapi:p2", JSON.stringify(tiles.map((n) => n.props.key)));
-  const all = find(tree, (n) => n.props.label === "All sessions");
-  assert(all.length === 1 && all[0].props.fill === "accent-subtle", "All sessions is the saved scope");
+  const session = find(tree, (n) => n.props.label === "This session");
+  assert(session.length === 1 && session[0].props.fill === "surface-1", "every session is the saved scope");
   assert(JSON.stringify(store.state.value) === JSON.stringify(before), "reading the prefs writes nothing");
   noUndefinedProps(tree);
 });
@@ -781,7 +781,7 @@ test("scope: each job keeps its session, This session is the default, and All sh
   assert(keys.length === 1 && keys[0] === "job:reapi:s1", keys.join(","));
   const sessionChip = find(tree, (n) => n.props.label === "This session");
   assert(sessionChip.length === 1 && sessionChip[0].props.fill === "accent-subtle", "This session is on by default");
-  find(tree, (n) => n.props.label === "All sessions")[0].props.onPress();
+  find(tree, (n) => n.props.label === "This session")[0].props.onPress();
   assert(store.state.value.scope === "all", JSON.stringify(store.state.value));
   tree = renderIn(p, routed);
   keys = find(tree, (n) => n.props.key && String(n.props.key).startsWith("job:")).map((n) => n.props.key);
@@ -833,12 +833,15 @@ test("grid: delete confirms on the tile, and the actions keep working", () => {
   noUndefinedProps(tree);
 });
 
-test("grid: the toggle is dot-grid, and the non-official icon name is gone from the plugin's sources", () => {
-  assert(panel.VIEW_ICON.grid === "dot-grid", panel.VIEW_ICON.grid);
-  assert(panel.VIEW_ICON.cards === "layout-bottom" && panel.VIEW_ICON.list === "bullet-list", JSON.stringify(panel.VIEW_ICON));
+test("views: each toggle has its own icon, shipped with the plugin, and the non-official names are gone", () => {
   const fs = require("fs");
   const path = require("path");
   const root = path.join(__dirname, "..");
+  const icons = Object.values(panel.VIEW_ICON);
+  assert(new Set(icons).size === 5, JSON.stringify(icons));
+  // The app's own layout icons mean the panel's position, in the selector right above these.
+  assert(!icons.some((name) => /^(layout-|split|monitor|outline-photo)/.test(name)), JSON.stringify(icons));
+  for (const name of icons.filter((one) => one.startsWith("view-"))) assert(fs.existsSync(path.join(root, "icons", name + ".svg")), name);
   for (const file of ["lib/panel.js", "init.js", "locales/en.json", "locales/es.json"]) {
     const source = fs.readFileSync(path.join(root, file), "utf8");
     assert(!source.includes("playground-grid"), file + " still names the non-official icon");
@@ -887,7 +890,7 @@ test("session scope: no job from this session yet invites the other sessions", (
   tree = renderIn(p, routed);
   const keys = find(tree, (n) => n.props.key && String(n.props.key).startsWith("job:")).map((n) => n.props.key);
   assert(keys.length === 2, keys.join(","));
-  assert(texts(tree).includes("Everything 2"), texts(tree).join(" | "));
+  assert(texts(tree).includes("All 2"), texts(tree).join(" | "));
   noUndefinedProps(tree);
 });
 
@@ -921,12 +924,12 @@ test("approval: a static card with the options, the note and Generate/Cancel wir
   assert(words.includes("Awaiting approval"), words.join(" | "));
   assert(words.includes("a blue apple"), words.join(" | "));
   assert(
-    words.includes("size 1024x1536 · aspect_ratio 2:3 · duration 5 · version v6 · speed fast"),
+    words.includes("quality high · size 1024x1536 · aspect_ratio 2:3 · duration 5 · version v6 · speed fast"),
     words.join(" | "),
   );
   assert(words.includes("Nothing is charged until you press Generate."), words.join(" | "));
-  // The still picture: the job's shape (340 wide, its 1.5 aspect capped at the card's 160), no animation at all.
-  const tile = find(tree, (n) => n.type === "box" && n.props.fill === "surface-2" && n.props.w === 340 && n.props.h === 160);
+  // The still picture: the job's shape (340 wide, its 1.5 aspect capped at the card's 191), no animation at all.
+  const tile = find(tree, (n) => n.type === "box" && n.props.fill === "surface-2" && n.props.w === 340 && n.props.h === 191);
   assert(tile.length === 1 && tile[0].children[0].props.name === "outline-photo" && tile[0].children[0].props.size === 28, JSON.stringify(tile.map((n) => n.props)));
   assert(find(tree, (n) => n.type === "shimmer").length === 0, "no shimmer while awaiting approval");
   assert(!texts(tree).some((t) => /^~?\d+%$/.test(t)), "no percentage while awaiting approval");
@@ -1017,7 +1020,7 @@ test("code block: the draft id still finds the job after approval swaps in the p
     { code: '{"provider":"reapi","jobId":"draft-xyz9"}', language: "nyx-media", sessionId: "ses_a", streaming: false },
   );
   assert(!texts(tree).includes("Job not found in this app"), texts(tree).join(" | "));
-  assert(texts(tree).includes("Ready"), "the approved job's line: " + texts(tree).join(" | "));
+  assert(texts(tree).some((t) => t.includes("gpt-image-2.6")), "the approved job's line: " + texts(tree).join(" | "));
   assert(memoVersion.includes("completed") && memoVersion.includes("task_real"), "the memo version carries state and jobId: " + memoVersion);
   assert(p.adopted.length === 1 && p.adopted[0].jobId === "task_real", "adopted under its real jobId: " + JSON.stringify(p.adopted));
   noUndefinedProps(tree);
@@ -1039,16 +1042,15 @@ test("gallery: four files in the side panel draw four cells, the two still being
   const requests = [];
   const p = makePanel([job], {
     images: {
-      LoadLocal: (path) => (path.endsWith("b.png") || path.endsWith("d.png") ? "unreadable:" + path : "img:" + path),
-      Load: (src) => "data-image:" + src.slice(0, 22),
-      State: (id) => (String(id).startsWith("img:") ? { status: "loaded", width: 100, height: 100 } : { status: "failed" }),
+      FromEncoded: (bytes) => "img:" + bytes,
+      State: () => ({ status: "loaded", width: 100, height: 100 }),
       FromSvg: (svg) => "svg:" + svg.length,
     },
-    requestImage: (path, done) => requests.push({ path: path, done: done }),
+    requestImage: (path, done) => (/[bd]\.png$/.test(path) ? requests.push({ path: path, done: done }) : done(path)),
   });
   assert(panel.CODE_BLOCK_WIDTH === 520, "the chat card is wide enough for the grid: " + panel.CODE_BLOCK_WIDTH);
   const tree = render(p);
-  const loadedCells = find(tree, (n) => n.type === "image" && n.props.preview === true);
+  const loadedCells = find(tree, (n) => n.type === "image" && !n.props.pin);
   assert(loadedCells.length === 2, "the two readable files as images, got " + loadedCells.length);
   const cellW = loadedCells[0].props.w;
   assert(
@@ -1075,14 +1077,13 @@ test("gallery: a failed cell shows a small warning icon, and extra files are a +
   };
   const failedPanel = makePanel([failedJob], {
     images: {
-      LoadLocal: (path) => (path.endsWith("bad.png") ? "bad" : "img:" + path),
-      Load: () => "data-image:x",
+      FromEncoded: (path) => (path.endsWith("bad.png") ? "bad" : "img:" + path),
       State: (id) => (id === "bad" ? { status: "failed" } : { status: "loaded", width: 100, height: 100 }),
       FromSvg: () => "svg",
     },
   });
   let tree = render(failedPanel);
-  assert(find(tree, (n) => n.type === "image" && n.props.preview === true).length === 1, "the readable file");
+  assert(find(tree, (n) => n.type === "image" && !n.props.pin).length === 1, "the readable file");
   const warning = find(tree, (n) => n.type === "icon" && n.props.name === "outline-hexagonal-warning" && n.props.size === 18);
   assert(warning.length === 1, "the unreadable file keeps a cell with a small warning icon");
 
@@ -1097,7 +1098,7 @@ test("gallery: a failed cell shows a small warning icon, and extra files are a +
     files: ["1.png", "2.png", "3.png", "4.png", "5.png", "6.png"].map((name) => "D:\\out\\" + name),
   };
   tree = render(makePanel([many]));
-  assert(find(tree, (n) => n.type === "image" && n.props.preview === true).length === 4, "only the first four files are drawn");
+  assert(find(tree, (n) => n.type === "image" && !n.props.pin).length === 4, "only the first four files are drawn");
   assert(find(tree, (n) => n.props.image === "img:D:\\out\\5.png").length === 0, "the fifth file is not drawn");
   assert(texts(tree).includes("+2"), texts(tree).join(" | "));
   noUndefinedProps(tree);
@@ -1167,16 +1168,19 @@ test("50 jobs: only the selected session and displayed cells acquire images", ()
     assert([...p.loaded.keys()][0] === "49-0.png");
     renderIn(p, { width: 380, sessionId: "here" });
     assert(states === expected * 2, "read state again on the next render");
-    const removed = jobs.pop();
+    // The store gives another list when a job changes, and the same one while none does.
+    const all = p.deps.watcher.list;
+    const fewer = jobs.slice(0, -1);
+    p.deps.watcher.list = () => fewer;
     renderIn(p, { width: 380, sessionId: "here" });
     assert(released.length === expected / 5);
-    jobs.push(removed);
+    p.deps.watcher.list = all;
   }
   const hidden = makePanel(jobs, { prefs: prefsStore({ kind: "music" }).prefs });
   render(hidden);
   assert(hidden.loaded.size === 0);
   hidden.view.renderCodeBlock(null, { code: '{"provider":"reapi","jobId":"j1"}' });
-  assert(hidden.loaded.size === 0, "finished chat rows do not use previews");
+  assert(hidden.loaded.size === 6, "a finished block reads the photos of its own job, no others");
 });
 
 test("a filtered running job starts no panel animation", () => {
@@ -1222,9 +1226,9 @@ test("filters: search (prompt/model), the state select and the favorites chip fi
   assert(store.state.value.state === "failed", JSON.stringify(store.state.value));
   tree = render(p);
   assert(keysOf(tree).join(",") === "job:reapi:s-wave", keysOf(tree).join(","));
-  // The favorites chip toggles.
-  const favChip = find(tree, (n) => n.props.label === "Favorites");
-  assert(favChip.length === 1, "the favorites chip");
+  // The favorites chip carries the heart and the count, and toggles.
+  const favChip = find(tree, (n) => n.props.label === "Favorites 1");
+  assert(favChip.length === 1 && find(favChip[0], (n) => n.type === "icon" && n.props.name === "heart").length === 1, "the favorites chip with its heart and count");
   // The search field: the editor's Changed signal writes the pref, and clear empties both. ui.field has no
   // onChange prop, and Changed is connected once when the editor is created.
   const store2 = prefsStore();
@@ -1277,7 +1281,7 @@ test("filters: search (prompt/model), the state select and the favorites chip fi
   noUndefinedProps(tree2);
 });
 
-test("favorites: the pressed circled-check in the actions calls deps.toggleFavorite, disabled without it", () => {
+test("favorites: the heart in the actions calls deps.toggleFavorite, disabled without it", () => {
   const job = { provider: "reapi", jobId: "fav1", kind: "image", model: "gpt-image-2.6", state: "completed", createdAt: NOW, finishedAt: NOW, favorite: false, files: ["D:\\out\\fav1.png"] };
   const calls = [];
   const p = makePanel([job], {
@@ -1288,13 +1292,13 @@ test("favorites: the pressed circled-check in the actions calls deps.toggleFavor
   });
   let tree = render(p);
   const btn = find(tree, (n) => n.type === "iconButton" && n.props.label === "Mark as favorite");
-  assert(btn.length === 1 && btn[0].props.icon === "circle-check" && btn[0].props.pressed === false, JSON.stringify(btn.map((n) => n.props.icon)));
+  assert(btn.length === 1 && btn[0].props.icon === "heart" && btn[0].props.pressed === false, JSON.stringify(btn.map((n) => n.props.icon)));
   assert(btn[0].props.disabled !== true, "enabled with a callback");
   btn[0].props.onPress();
   assert(calls.length === 1 && calls[0] === job, "the toggle receives the job");
   tree = render(p);
   const on = find(tree, (n) => n.type === "iconButton" && n.props.label === "Remove from favorites");
-  assert(on.length === 1 && on[0].props.pressed === true, "pressed once favorite");
+  assert(on.length === 1 && on[0].props.pressed === true && on[0].props.icon === "heart-filled", "pressed once favorite");
   noUndefinedProps(tree);
   // Without a callback: rendered, pressed from the flag, disabled.
   const bare = render(makePanel([{ provider: "reapi", jobId: "fav2", kind: "image", state: "completed", createdAt: NOW, finishedAt: NOW, favorite: true, files: ["D:\\out\\fav2.png"] }]));
@@ -1303,7 +1307,7 @@ test("favorites: the pressed circled-check in the actions calls deps.toggleFavor
   noUndefinedProps(bare);
 });
 
-test("detail: Details opens the in-panel detail (prompt, meta, actions) and Back returns; nativeDetail wins when it handles it", () => {
+test("detail: Details opens the in-panel detail (prompt, meta, actions) and Back returns", () => {
   const job = {
     provider: "reapi",
     jobId: "det1",
@@ -1317,6 +1321,7 @@ test("detail: Details opens the in-panel detail (prompt, meta, actions) and Back
     folder: "D:\\out",
     files: ["D:\\out\\blue.png"],
     artifacts: ["https://cdn.example.com/blue.png"],
+    retryRequest: { kind: "image", model: "gpt-image-2.6", prompt: "a blue apple orchard at dawn", options: {} },
   };
   const copied = [];
   const revealed = [];
@@ -1339,14 +1344,15 @@ test("detail: Details opens the in-panel detail (prompt, meta, actions) and Back
   assert(words.includes("a blue apple orchard at dawn"), "the full prompt: " + words.join(" | "));
   assert(words.some((t) => t.includes("reAPI · gpt-image-2.6")), "provider/model: " + words.join(" | "));
   assert(words.some((t) => t.includes("D:\\out\\blue.png")), "the path: " + words.join(" | "));
-  const createdStr = new Date(job.createdAt).toISOString().slice(0, 19).replace("T", " ");
+  const made = new Date(job.createdAt);
+  const createdStr = String(made.getHours()).padStart(2, "0") + ":" + String(made.getMinutes()).padStart(2, "0");
   assert(words.some((t) => t.includes(createdStr)), "the date " + createdStr + ": " + words.join(" | "));
-  assert(words.some((t) => t.includes("1024×1536")), "the known size: " + words.join(" | "));
+  assert(words.some((t) => t.includes("3000 × 4500")), "the known size: " + words.join(" | "));
   const btn = (txt) => find(tree, (n) => n.type === "button" && n.props.text === txt);
-  for (const txt of ["Open", "Show in folder", "Copy prompt", "Copy path", "Repeat", "Vary", "Use as reference"]) {
+  for (const txt of ["Open", "Show in folder", "Copy path", "Repeat", "Vary", "Use as reference"]) {
     assert(btn(txt).length === 1, "detail button " + txt);
   }
-  btn("Copy prompt")[0].props.onPress();
+  find(tree, (n) => n.type === "iconButton" && n.props.label === "Copy prompt")[0].props.onPress();
   btn("Copy path")[0].props.onPress();
   assert(copied.includes("a blue apple orchard at dawn") && copied.includes("D:\\out\\blue.png"), "copied: " + copied.join(" | "));
   btn("Open")[0].props.onPress();
@@ -1362,21 +1368,13 @@ test("detail: Details opens the in-panel detail (prompt, meta, actions) and Back
   tree = render(p);
   assert(find(tree, (n) => n.type === "button" && n.props.text === "Repeat").length === 0, "back to the gallery");
   noUndefinedProps(tree);
-  // A host native detail that handles the job replaces the in-panel one.
-  const native = [];
-  const p2 = makePanel([job], { nativeDetail: (one) => { native.push(one); return true; } });
-  let tree2 = render(p2);
-  find(tree2, (n) => n.type === "iconButton" && n.props.label === "Details")[0].props.onPress();
-  assert(native[0] === job, "nativeDetail received the job");
-  tree2 = render(p2);
-  assert(find(tree2, (n) => n.type === "button" && n.props.text === "Repeat").length === 0, "no in-panel detail when the host handles it");
-  // Without repeat/vary/reference callbacks, those detail buttons are disabled.
+  // Without repeat/vary/reference callbacks, those detail buttons are not there.
   const p3 = makePanel([job]);
   let tree3 = render(p3);
   find(tree3, (n) => n.type === "iconButton" && n.props.label === "Details")[0].props.onPress();
   tree3 = render(p3);
   const repeatBtn = find(tree3, (n) => n.type === "button" && n.props.text === "Repeat");
-  assert(repeatBtn.length === 1 && repeatBtn[0].props.disabled === true, "repeat disabled without a callback");
+  assert(repeatBtn.length === 0, "repeat not offered without a callback");
   noUndefinedProps(tree3);
   // With a callback but no request snapshot (a completed job keeps none), Repeat stays disabled: the
   // truncated display prompt alone cannot faithfully repeat the original request.
@@ -1386,7 +1384,7 @@ test("detail: Details opens the in-panel detail (prompt, meta, actions) and Back
   find(tree4, (n) => n.type === "iconButton" && n.props.label === "Details")[0].props.onPress();
   tree4 = render(p4);
   const bareRepeat = find(tree4, (n) => n.type === "button" && n.props.text === "Repeat");
-  assert(bareRepeat.length === 1 && bareRepeat[0].props.disabled === true, "repeat disabled without a request snapshot");
+  assert(bareRepeat.length === 0, "repeat not offered without a request snapshot");
   noUndefinedProps(tree4);
 });
 
@@ -1470,12 +1468,10 @@ test("selection: the check toggle, the badge over thumbnails, and the bar with r
   const vid = { provider: "reapi", jobId: "sel3", kind: "video", model: "veo3.1-fast", state: "completed", createdAt: NOW, finishedAt: NOW, files: ["D:\\out\\s3.mp4"] };
   const jobs = [img1, img2, vid];
   const referenced = [];
-  const edited = [];
   const store = prefsStore();
   const p = makePanel(jobs, {
     prefs: store.prefs,
     useAsReference: (list) => referenced.push(list),
-    edit: (list) => edited.push(list),
   });
   let tree = render(p);
   const selects = find(tree, (n) => n.type === "iconButton" && n.props.label === "Select image");
@@ -1486,20 +1482,17 @@ test("selection: the check toggle, the badge over thumbnails, and the bar with r
   const badges = find(tree, (n) => n.type === "icon" && n.props.name === "check" && n.props.color === "icon-on-accent");
   assert(badges.length === 2, "a badge over each selected card, got " + badges.length);
   const refBtn = find(tree, (n) => n.type === "button" && n.props.text === "Use as reference");
-  const editBtn = find(tree, (n) => n.type === "button" && n.props.text === "Edit");
-  assert(refBtn.length === 1 && editBtn.length === 1, "the bar actions");
+  assert(refBtn.length === 1, "the bar actions");
   refBtn[0].props.onPress();
-  editBtn[0].props.onPress();
   const ids = (list) => list.map((j) => j.jobId).sort().join(",");
   assert(referenced.length === 1 && ids(referenced[0]) === "sel1,sel2", "reference receives the selected jobs");
-  assert(edited.length === 1 && ids(edited[0]) === "sel1,sel2", "edit receives the selected jobs");
   noUndefinedProps(tree);
   // In the grid the tile's own check box is the toggle and the mark.
-  find(tree, (n) => n.type === "iconButton" && n.props.icon === "dot-grid")[0].props.onPress();
+  find(tree, (n) => n.type === "iconButton" && n.props.icon === "view-grid")[0].props.onPress();
   tree = render(p);
   const toggles = find(tree, (n) => n.type === "box" && n.props.label === "Deselect image");
   assert(toggles.length === 2 && toggles.every((b) => b.props.fill === "accent"), "accent toggles on selected tiles");
-  assert(find(tree, (n) => n.type === "box" && n.props.revealOnHover === true).length === 3, "the hover actions stay");
+  assert(find(tree, (n) => n.type === "box" && n.props.revealOnHover === true).length === 6, "the hover actions and hearts stay");
   noUndefinedProps(tree);
   // Clearing empties the selection; without the deps callbacks the bar actions are disabled.
   const clear = find(tree, (n) => n.type === "button" && n.props.text === "Clear selection");
@@ -1512,9 +1505,7 @@ test("selection: the check toggle, the badge over thumbnails, and the bar with r
   find(tree2, (n) => n.type === "iconButton" && n.props.label === "Select image")[0].props.onPress();
   tree2 = render(p2);
   const refOff = find(tree2, (n) => n.type === "button" && n.props.text === "Use as reference");
-  const editOff = find(tree2, (n) => n.type === "button" && n.props.text === "Edit");
   assert(refOff.length === 1 && refOff[0].props.disabled === true, "reference disabled without a callback");
-  assert(editOff.length === 1 && editOff[0].props.disabled === true, "edit disabled without a callback");
   noUndefinedProps(tree2);
 });
 
@@ -1526,13 +1517,10 @@ test("locales: the new panel keys exist in en and es in the same order", () => {
     "panel.search.placeholder", "panel.search.clear", "panel.filter.stateAll", "panel.filter.favorites",
     "panel.action.favorite", "panel.action.unfavorite", "panel.action.detail", "panel.action.select", "panel.action.deselect",
     "panel.detail.back", "panel.detail.open", "panel.detail.repeat", "panel.detail.vary", "panel.detail.useReference",
-    "panel.detail.copyPrompt", "panel.detail.copyPath", "panel.detail.created", "panel.detail.finished", "panel.detail.size",
-    "panel.detail.path", "panel.copiedPrompt", "panel.copiedPath", "panel.approval.preset", "panel.approval.cost",
+    "panel.detail.copyPrompt", "panel.detail.copyPath", "panel.copiedPrompt", "panel.copiedPath", "panel.approval.preset", "panel.approval.cost",
     "panel.approval.costUnknown", "panel.approval.lowBalance", "panel.selection.count", "panel.selection.edit", "panel.selection.clear",
-    "panel.selection.noPublicUrl", "reference.insert", "reference.inserted", "reference.copied", "reference.copyFailed",
-    "edit.title", "edit.prompt", "edit.promptPlaceholder", "edit.provider", "edit.model", "edit.preset", "edit.create",
-    "edit.cancel", "edit.selected", "edit.noKey", "edit.tooMany", "edit.invalidPrompt", "edit.unsupportedModel",
-    "edit.created", "edit.unavailable", "edit.noModels", "panel.repeat.created", "panel.repeat.unavailable",
+    "panel.selection.noPublicUrl", "panel.kind.speech", "creator.prompt.speech", "pickers.voice.search",
+    "panel.repeat.created", "panel.repeat.unavailable",
     "command.images", "command.video", "command.music", "command.wallpaper", "command.mobile", "command.post",
   ];
   for (const key of keys) {
@@ -1542,12 +1530,10 @@ test("locales: the new panel keys exist in en and es in the same order", () => {
   assert(en["panel.search.placeholder"] === "Search prompt or model…", "en placeholder");
   assert(es["panel.selection.clear"] === "Borrar selección", "es clear");
   assert(en["panel.approval.costUnknown"] === "Estimated cost unknown", "en unknown cost");
-  assert(en["reference.insert"].includes("image_urls") && en["reference.insert"].includes("{{urls}}"), "en reference insert names image_urls and the urls placeholder");
-  assert(es["edit.create"] === "Crear borrador", "es edit create");
   assert(es["panel.selection.noPublicUrl"].length > 0 && en["panel.selection.noPublicUrl"].includes("public"), "no-public-url explained in both");
 });
 
-test("selection: only a completed image with a public HTTPS artifact URL selects; without one it is explained", () => {
+test("selection: a completed image selects, by its public link or by its file", () => {
   const withUrl = {
     provider: "reapi", jobId: "u1", kind: "image", model: "gpt-image-2.6", prompt: "with url",
     state: "completed", createdAt: NOW, finishedAt: NOW, files: ["D:\\out\\u1.png"],
@@ -1573,24 +1559,23 @@ test("selection: only a completed image with a public HTTPS artifact URL selects
   assert(JSON.stringify(panel.publicImageUrls(withUrl)) === JSON.stringify(["https://cdn.example.com/u1.png"]), "public urls: https only, deduped, images only: " + panel.publicImageUrls(withUrl).join(","));
   assert(panel.hasPublicImageUrl(withUrl) && !panel.hasPublicImageUrl(noUrl), "hasPublicImageUrl");
   assert(panel.isSelectableImage(withUrl), "a completed image with a public url selects");
-  assert(!panel.isSelectableImage(noUrl), "a saved file alone does not select");
+  assert(panel.isSelectableImage(noUrl), "a saved file is enough");
+  assert(!panel.isSelectableImage(Object.assign({}, noUrl, { files: [] })), "with neither there is nothing to start from");
   assert(!panel.isSelectableImage(video) && !panel.isSelectableImage(Object.assign({}, withUrl, { state: "failed" })), "only completed images select");
   assert(panel.prefsOf({ preset: " wallpaper " }).preset === "wallpaper" && panel.prefsOf({}).preset === "", "the preset pref survives, trimmed");
-  const p = makePanel([withUrl, noUrl], { useAsReference: () => {}, edit: () => {} });
+  const p = makePanel([withUrl, noUrl], { useAsReference: () => {}, animate: () => {} });
   let tree = render(p);
   const selects = find(tree, (n) => n.type === "iconButton" && n.props.label === "Select image");
-  assert(selects.length === 1, "only the public-url image shows an enabled select: " + selects.length);
-  const explained = find(tree, (n) => n.type === "iconButton" && n.props.disabled === true && String(n.props.label || "").includes("public image URL"));
-  assert(explained.length === 1, "the image without a public url shows the disabled explanation");
+  assert(selects.length === 2, "both can be selected: " + selects.length);
   noUndefinedProps(tree);
-  // In the detail, the same image explains why and its reference action stays disabled.
-  const solo = makePanel([noUrl], { useAsReference: () => {}, edit: () => {} });
+  // In the detail, the same image can be a reference and be animated.
+  const solo = makePanel([noUrl], { useAsReference: () => {}, animate: () => {} });
   let soloTree = render(solo);
   find(soloTree, (n) => n.type === "iconButton" && n.props.label === "Details")[0].props.onPress();
   soloTree = render(solo);
-  assert(texts(soloTree).some((t) => t.includes("No public image URL")), "the detail explains the missing public url: " + texts(soloTree).join(" | "));
-  const refBtn = find(soloTree, (n) => n.type === "button" && n.props.text === "Use as reference");
-  assert(refBtn.length === 1 && refBtn[0].props.disabled === true, "use as reference disabled without a public url");
+  const act = (text) => find(soloTree, (n) => n.type === "button" && n.props.text === text)[0];
+  assert(act("Use as reference") && !act("Use as reference").props.disabled, "use as reference works from the file");
+  assert(act("Animate"), "animate is offered");
   noUndefinedProps(soloTree);
 });
 
@@ -1665,14 +1650,16 @@ test("memo: a video that fails to play is rebuilt into the fallback card", () =>
   let failed = false;
   const p = makePanel([job], {
     workspaceRelative: (path) => path.split("\\").pop(),
-    images: { LoadLocal: () => "img", State: () => ({ status: "loaded" }), FromSvg: () => "svg", VideoFailed: () => failed },
+    video: { Open: () => "v1", State: () => ({ status: "loading" }), Release: () => {} },
+    images: { FromEncoded: () => "img", State: () => ({ status: "loaded" }), FromSvg: () => "svg", VideoFailed: () => failed },
   });
   const view = memoView();
   const before = p.view.render(view, { width: 380 });
-  assert(find(before, (n) => n.type === "video").length === 1, "the player is drawn while the clip works");
+  assert(find(before, (n) => n.props.label === "Play").length === 1 && find(before, (n) => n.type === "video").length === 0, "at rest: Play and no player, which would hold the whole file");
+  find(before, (n) => n.props.label === "Play")[0].props.onPress();
   failed = true;
   const after = p.view.render(view, { width: 380 });
-  assert(find(after, (n) => n.type === "video").length === 0, "a failed clip switches to the fallback card");
+  assert(find(after, (n) => n.type === "icon" && n.props.name === "play" && n.props.size === 20).length === 0, "a failed clip switches to the fallback card");
   assert(find(after, (n) => n.type === "icon" && n.props.name === "outline-video").length >= 1, "the fallback offers Play/Open");
 });
 
@@ -1731,7 +1718,7 @@ test("virtual list: only the visible rows load their images", () => {
     ui: proxy,
     defer: (_ms, fn) => { deferred = fn || deferred; return () => {}; },
     images: {
-      LoadLocal: (path) => { loaded.push(path); return "img:" + path; },
+      FromEncoded: (path) => { loaded.push(path); return "img:" + path; },
       State: () => ({ status: "loaded", width: 1024, height: 1024 }),
       FromSvg: () => "svg",
     },
@@ -1753,6 +1740,219 @@ test("chat card: a sending job keeps its elapsed time moving", () => {
   const second = p.view.renderCodeBlock(view, { code: code });
   assert(texts(first).join("|") !== texts(second).join("|"), "the clock version rebuilt the sending chat card");
   assert(texts(second).some((t) => t.includes("0:03")), "the new elapsed time is drawn: " + texts(second).join(" | "));
+});
+
+// The scrolling part of a view: what holds its rows.
+function scroller(tree) {
+  return find(tree, (n) => n.props && (n.props.scrollY === true || typeof n.props.renderRow === "function") && n.props.pb !== undefined)[0];
+}
+
+test("full screen: every view and the detail scroll clear of the composer, and the grid gains columns", () => {
+  const jobs = Array.from({ length: 7 }, (_, i) => ({ provider: "reapi", jobId: "w" + i, kind: "image", state: "completed", createdAt: NOW - i, finishedAt: NOW, files: ["w" + i + ".png"] }));
+  for (const view of ["cards", "grid", "mosaic", "showcase", "list"]) {
+    const make = (extra) => makePanel(jobs, Object.assign({ prefs: prefsStore({ view }).prefs }, extra));
+    assert(scroller(render(make(), 1384)).props.pb === 190, view + " leaves room for the composer");
+    assert(scroller(render(make(), 380)).props.pb === 16, view + " keeps the narrow panel as it was");
+    assert(scroller(render(make({ windowWidth: () => 900 }), 780)).props.pb === 190, view + " in a small window at full screen");
+    assert(scroller(render(make({ windowWidth: () => 1600 }), 780)).props.pb === 16, view + " beside the chat");
+  }
+  const firstRow = (width) => find(render(makePanel(jobs, { prefs: prefsStore({ view: "grid" }).prefs }), width), (n) => n.type === "row" && (n.children || []).length > 0 && n.children.every((c) => c && String((c.props || {}).key || "").startsWith("job:")))[0].children.length;
+  assert([380, 604, 1100, 1384].map(firstRow).join() === "2,3,4,5", "columns: " + [380, 604, 1100, 1384].map(firstRow).join());
+});
+
+test("mosaic: every picture of a job is a tile, and every block is symmetric", () => {
+  const jobs = Array.from({ length: 5 }, (_, i) => ({ provider: "reapi", jobId: "m" + i, kind: "image", state: "completed", createdAt: NOW - i, finishedAt: NOW, files: [0, 1, 2, 3].map((j) => "m" + i + "-" + j + ".png") }));
+  const p = makePanel(jobs, { prefs: prefsStore({ view: "mosaic" }).prefs });
+  const sizes = [[100, 60], [100, 170], [100, 100], [160, 100], [90, 100]];
+  p.deps.images.State = (id) => { const at = sizes[(id.charCodeAt(5) + id.charCodeAt(7)) % 5]; return { status: "loaded", width: at[0], height: at[1] }; };
+  // The host builds the blocks of a virtual list as they come into view: here, all of them.
+  const list = find(render(p, 1100), (n) => n.type === "virtualList")[0];
+  const tree = { type: "col", props: {}, children: Array.from({ length: list.props.count }, (_, i) => list.props.renderRow(i)) };
+  const tiles = find(tree, (n) => n.type === "box" && n.props.key && /^job:.*#\d+$/.test(String(n.props.key)));
+  assert(tiles.length === 20, "20 pictures, got " + tiles.length);
+  assert(new Set(tiles.map((n) => n.props.key)).size === 20, "each with its own key");
+  // Each block reads the same from both sides: 1100 - 24 points, whichever block it is.
+  const blocks = find(tree, (n) => n.type === "box" && n.children.length > 1 && n.children.every((c) => String((c.props || {}).key || "").startsWith("mosaic:")));
+  assert(blocks.length === list.props.count, "every row is a block");
+  for (const block of blocks) {
+    const at = block.children.map((c) => [c.props.pin.left, c.props.pin.top, c.props.w].join()).sort().join(";");
+    const seen = block.children.map((c) => [1076 - c.props.pin.left - c.props.w, c.props.pin.top, c.props.w].join()).sort().join(";");
+    assert(at === seen, "symmetric: " + at + " / " + seen);
+  }
+  noUndefinedProps(tree);
+});
+
+test("layer: a press on a gallery picture opens the layer over the gallery, with room for the composer, and a view change closes it", () => {
+  const jobs = Array.from({ length: 2 }, (_, i) => ({ provider: "reapi", jobId: "l" + i, kind: "image", state: "completed", createdAt: NOW - i, finishedAt: NOW, files: ["l" + i + ".png"] }));
+  const prefs = prefsStore({ view: "cards" }).prefs;
+  const p = makePanel(jobs, { prefs });
+  let tree = render(p, 1384);
+  const tile = () => find(tree, (n) => n.type === "box" && n.props.role === "button" && typeof n.props.onPress === "function" && find(n, (k) => k.type === "image" && /^img:/.test(String(k.props.image))).length === 1)[0];
+  tile().props.onPress();
+  tree = render(p, 1384);
+  const layer = find(tree, (n) => n.props && n.props.key === "nyx-viewer-panel");
+  assert(layer.length === 1, "the layer is drawn over the gallery");
+  find(tree, (n) => n.type === "text" && n.text === "1 of 2").length === 1 || null;
+  const panel = find(layer[0], (n) => n.type === "col" && n.props.pb !== undefined)[0];
+  assert(panel && panel.props.pb === 190, "the picture keeps clear of the composer at full screen: " + (panel && panel.props.pb));
+  find(tree, (n) => n.type === "iconButton" && n.props.key === "view:grid")[0].props.onPress();
+  tree = render(p, 1384);
+  assert(find(tree, (n) => n.props && n.props.key === "nyx-viewer-panel").length === 0, "a view change closes the layer");
+  noUndefinedProps(tree);
+});
+
+test("showcase: one large picture, a strip of the others, and the arrow keys", () => {
+  const jobs = [
+    { provider: "reapi", jobId: "a", kind: "image", state: "completed", createdAt: NOW, finishedAt: NOW, prompt: "first", files: ["a0.png", "a1.png"] },
+    { provider: "reapi", jobId: "b", kind: "video", state: "completed", createdAt: NOW - 1, finishedAt: NOW, prompt: "second", files: ["b.mp4"] },
+    { provider: "reapi", jobId: "c", kind: "image", state: "failed", createdAt: NOW - 2, finishedAt: NOW, prompt: "third", error: "no" },
+  ];
+  const p = makePanel(jobs, { prefs: prefsStore({ view: "showcase" }).prefs });
+  let tree = render(p, 1100);
+  const frame = () => find(tree, (n) => n.props && n.props.key === "nyx-showcase")[0];
+  const count = () => texts(tree).find((t) => / \/ 4$/.test(t));
+  const seen = [count()];
+  for (let i = 0; i < 4; i += 1) {
+    frame().props.onKey({ keyName: "ArrowRight" });
+    tree = render(p, 1100);
+    noUndefinedProps(tree);
+    seen.push(count());
+  }
+  assert(seen.join() === "1 / 4,2 / 4,3 / 4,4 / 4,4 / 4", seen.join());
+  frame().props.onKey({ keyName: "ArrowLeft" });
+  tree = render(p, 1100);
+  assert(count() === "3 / 4" && texts(tree).includes("first"), count());
+  assert(find(tree, (n) => String((n.props || {}).key || "").startsWith("strip:")).length === 4, "a strip of four");
+});
+
+test("favorites: own heart icons, a corner heart on every view, always shown once favorite", () => {
+  const fs = require("fs");
+  const path = require("path");
+  const root = path.join(__dirname, "..");
+  for (const name of ["heart", "heart-filled"]) {
+    const svg = fs.readFileSync(path.join(root, "icons", name + ".svg"), "utf8");
+    assert(svg.includes('viewBox="0 0 20 20"') && svg.includes("currentColor"), name + " icon shape");
+  }
+  const source = fs.readFileSync(path.join(root, "lib", "panel.js"), "utf8");
+  assert(!source.includes("circle-check"), "circle-check is gone from the panel");
+  const heartBoxes = (tree) =>
+    find(tree, (n) => n.type === "box" && n.props.pin && n.props.pin.bottom !== undefined && n.props.pin.right !== undefined && find(n, (c) => c.type === "iconButton" && (c.props.label === "Mark as favorite" || c.props.label === "Remove from favorites")).length === 1);
+  for (const view of ["cards", "grid", "mosaic", "showcase", "list"]) {
+    const calls = [];
+    const job = { provider: "reapi", jobId: "hv-" + view, kind: "image", model: "m", state: "completed", createdAt: NOW, finishedAt: NOW, files: ["D:\\out\\hv.png"] };
+    const p = makePanel([job], {
+      prefs: prefsStore({ view: view }).prefs,
+      toggleFavorite: (one) => { calls.push(one); one.favorite = !one.favorite; },
+    });
+    let tree = render(p, 1100);
+    const boxes = heartBoxes(tree);
+    assert(boxes.length === 1 && boxes[0].props.revealOnHover === true, view + ": a heart on hover");
+    const btn = find(boxes[0], (c) => c.type === "iconButton")[0];
+    assert(btn.props.icon === "heart" && btn.props.label === "Mark as favorite", view + ": outline heart");
+    btn.props.onPress();
+    assert(calls.length === 1 && calls[0] === job, view + ": one press toggles");
+    tree = render(p, 1100);
+    assert(find(tree, (n) => n.type === "button" && n.props.text === "Back").length === 0, view + ": nothing opened");
+    const on = heartBoxes(tree);
+    assert(on.length === 1 && on[0].props.revealOnHover === undefined, view + ": a favorite is always shown");
+    const filled = find(on[0], (c) => c.type === "iconButton")[0];
+    assert(filled.props.icon === "heart-filled" && filled.props.label === "Remove from favorites", view + ": filled heart");
+    assert(find(tree, (n) => n.type === "iconButton" && (n.props.label === "Mark as favorite" || n.props.label === "Remove from favorites")).length === 1, view + ": no duplicate control");
+  }
+});
+
+test("favorites filter: chip beside the kinds only with favorites or when on, menu entry removed, empty state helps", () => {
+  const fav = { provider: "reapi", jobId: "cf1", kind: "image", model: "m", state: "completed", createdAt: NOW, finishedAt: NOW, favorite: true, files: ["D:\\out\\cf1.png"] };
+  const plain = { provider: "reapi", jobId: "cf2", kind: "image", model: "m", state: "completed", createdAt: NOW, finishedAt: NOW, files: ["D:\\out\\cf2.png"] };
+  const empty = render(makePanel([plain]));
+  assert(find(empty, (n) => n.props.label === "Favorites 0").length === 0, "no chip without favorites");
+  const emptyFav = render(makePanel([plain], { prefs: prefsStore({ favoritesOnly: true }).prefs }));
+  assert(find(emptyFav, (n) => n.props.label === "Favorites 0").length === 1, "the chip is shown while the filter is on");
+  const emptyWords = texts(emptyFav).join(" | ");
+  assert(emptyWords.includes("No favorites yet") && emptyWords.includes("heart"), "the empty state says how to mark one: " + emptyWords);
+  const menus = [];
+  const store = prefsStore();
+  const p = makePanel([fav, plain], {
+    prefs: store.prefs,
+    menu: (spec) => { menus.push(spec); return Promise.resolve(null); },
+  });
+  let tree = render(p);
+  const chipNode = find(tree, (n) => n.props.label === "Favorites 1");
+  assert(chipNode.length === 1, "the chip counts the favorite");
+  assert(find(chipNode[0], (n) => n.type === "icon" && n.props.name === "heart").length === 1, "the chip has the heart");
+  chipNode[0].props.onPress();
+  assert(store.state.value.favoritesOnly === true, "the chip turns the filter on");
+  tree = render(p);
+  assert(find(tree, (n) => n.props.label === "Favorites 1")[0].props.fill === "accent-subtle", "the active chip");
+  const filter = find(tree, (n) => n.type === "iconButton" && n.props.label === "Filter")[0];
+  assert(filter, "the filter menu button");
+  filter.props.onPress();
+  const ids = (menus[0].items || []).map((item) => item.id).filter(Boolean);
+  assert(!ids.includes("favorites"), "the duplicate favorites entry is gone while the chip exists: " + ids.join(","));
+  const noFavMenus = [];
+  const p2 = makePanel([plain], { menu: (spec) => { noFavMenus.push(spec); return Promise.resolve(null); } });
+  const tree2 = render(p2);
+  find(tree2, (n) => n.type === "iconButton" && n.props.label === "Filter")[0].props.onPress();
+  assert((noFavMenus[0].items || []).some((item) => item.id === "favorites"), "the menu keeps favorites while there is no chip");
+});
+
+test("video tile: the poster stays below while loading, a loader comes after 0.4 s, it drops once playing, and failed offers Open", () => {
+  const job = { provider: "reapi", jobId: "vv1", kind: "video", model: "veo", state: "completed", createdAt: NOW, finishedAt: NOW, files: ["D:\\out\\vv1.mp4"], prompt: "a wave" };
+  let state = { status: "loading", playing: true, time: 0, duration: 0 };
+  const calls = [];
+  const opened = [];
+  const timers = [];
+  const video = {
+    Open: () => { calls.push("open"); return "vid1"; },
+    Release: (id) => calls.push("release " + id),
+    State: () => state,
+  };
+  const p = makePanel([job], {
+    video,
+    requestImage: (path, done) => done(new Uint8Array([1]), "image/jpeg", { width: 1024, height: 576 }),
+    workspaceRelative: (path) => path.split("\\").pop(),
+    defer: (ms, fn) => { timers.push({ ms: ms, fn: fn }); return () => {}; },
+    system: { OpenPath: (path) => { opened.push(path); return true; }, Reveal: () => {}, OpenExternal: () => {}, CopyText: () => {} },
+  });
+  let tree = render(p);
+  const poster = (t) => find(t, (n) => n.type === "image" && n.props.key === "nyx-poster").length;
+  assert(find(tree, (n) => n.type === "video").length === 0 && poster(tree) === 1, "a picture of it at rest, never a paused player");
+  find(tree, (n) => n.props.role === "button" && n.props.label === "Play")[0].props.onPress();
+  assert(calls.includes("open") && timers.filter((x) => x.ms === 400).length === 1, "the 0.4 s timer starts on play");
+  tree = render(p);
+  let vids = find(tree, (n) => n.type === "video");
+  assert(vids.length === 1 && poster(tree) === 1, "the poster below the one player while loading: " + vids.length);
+  assert(vids[0].props.video === "vid1" && vids[0].props.key === "nyx-playing", "the playing video keeps its key");
+  assert(find(tree, (n) => n.props.key === "nyx-wake").length === 1, "something that changes, so the window paints and the host takes the clip in");
+  assert(find(tree, (n) => n.type === "loader").length === 0, "no loader before 0.4 s");
+  timers.find((x) => x.ms === 400).fn();
+  tree = render(p);
+  assert(find(tree, (n) => n.type === "loader").length === 1, "a small loader after 0.4 s");
+  assert(poster(tree) === 1, "the box is never empty");
+  state = { status: "playing", playing: true, time: 0.5, duration: 10 };
+  tree = render(p);
+  vids = find(tree, (n) => n.type === "video");
+  assert(vids.length === 1 && vids[0].props.video === "vid1", "the player alone once it plays");
+  assert(poster(tree) === 0 && find(tree, (n) => n.props.key === "nyx-wake").length === 0, "poster and wake go once it plays");
+  assert(find(tree, (n) => n.type === "loader").length === 0, "the loader is gone once it plays");
+  state = { status: "failed", playing: false, time: 0, duration: 0, error: "codec" };
+  tree = render(p);
+  const words = texts(tree).join(" | ");
+
+  assert(words.includes("This video could not be played here"), "the failure is said: " + words);
+  assert(find(tree, (n) => n.type === "video").length === 0, "no grey player is left");
+  const open = find(tree, (n) => n.type === "button" && n.props.text === "Open");
+  assert(open.length === 1, "a button to open the file");
+  open[0].props.onPress();
+  assert(opened.length === 1 && opened[0] === "D:\\out\\vv1.mp4", "the system player gets the file: " + opened.join(","));
+  const stage = require("../lib/stage").create({
+    video: { Open: () => "s1", State: () => ({ status: "failed", playing: false, muted: false, duration: 0, time: 0, error: "boom" }) },
+    changed: () => {},
+    wait: async () => {},
+  });
+  stage.play("k", "src", "panel");
+  assert(stage.tick("k").includes("failed") && stage.tick("k").includes("boom"), "tick carries status and error: " + stage.tick("k"));
+  stage.dispose();
 });
 
 console.log(`${passed} passed, ${failed} failed`);

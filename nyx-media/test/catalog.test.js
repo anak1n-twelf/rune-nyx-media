@@ -47,17 +47,18 @@ const REF = "https://example.com/reference.png";
 
 console.log("catalog: lib/catalog.js + lib/presets.js\n");
 
-test("listCatalog covers every provider/kind branch the builders have, music only on reapi", () => {
+test("listCatalog covers every provider/kind branch the builders have, music only on reapi, speech on its own three", () => {
   const all = catalog.listCatalog();
-  assert.strictEqual(all.length, 28);
+  assert.strictEqual(all.length, 54);
+  assert.deepStrictEqual(Array.from(new Set(all.filter((e) => e.kind === "speech").map((e) => e.provider))), ["elevenlabs", "xai", "fishaudio"]);
   assert.deepStrictEqual(
     all.filter((e) => e.kind === "music").map((e) => e.provider),
     ["reapi", "reapi"],
   );
-  assert.ok(all.filter((e) => e.provider === "openai").every((e) => e.kind === "image"));
-  assert.strictEqual(catalog.listCatalog("reapi").length, 14);
+  assert.strictEqual(catalog.listCatalog("reapi").length, 29);
   assert.strictEqual(catalog.listCatalog({ provider: "cometapi", kind: "image" }).length, 5);
-  assert.strictEqual(catalog.entriesFor("openai", "image").length, 1);
+  assert.strictEqual(catalog.listCatalog("openai").length, 0);
+  assert.strictEqual(catalog.listCatalog("google").length, 0);
   for (const e of all) {
     assert.ok(e.provider && e.kind && e.family && e.model, JSON.stringify(e));
     assert.deepStrictEqual(e.controlNames, Object.keys(e.controls));
@@ -78,8 +79,9 @@ test("catalogEntry matches builder branches, aliases and prefixes, and refuses t
   assert.strictEqual(fixed.family, "gpt-image-2.6");
   assert.strictEqual(fixed.fixedAspectRatio, "1:1");
   assert.ok(!fixed.controlNames.includes("size"));
-  assert.strictEqual(catalog.catalogEntry("openai", "image", "gpt-image-1"), null);
-  assert.strictEqual(catalog.catalogEntry("openai", "video", "sora"), null);
+  assert.strictEqual(catalog.catalogEntry("openai", "image", "gpt-image-2"), null);
+  assert.strictEqual(catalog.catalogEntry("google", "image", "gemini-nano-banana-3"), null);
+  assert.strictEqual(catalog.catalogEntry("google", "video", "gemini-omni-1.2-flash"), null);
   assert.strictEqual(catalog.catalogEntry("cometapi", "music", "suno-music"), null);
   assert.strictEqual(catalog.catalogEntry("reapi", "image", "not-a-model"), null);
   assert.strictEqual(catalog.catalogEntry("dalle", "image", "x"), null);
@@ -92,17 +94,31 @@ test("catalogEntry matches builder branches, aliases and prefixes, and refuses t
 
 test("image control lists match each builder allow list exactly", () => {
   const expected = {
-    "reapi|midjourney": ["version", "aspect_ratio", "size", "speed", "quality", "stylize", "chaos", "weird", "seed", "negative_prompt", "style", "stop", "raw", "draft", "hd", "tile", "niji", "content_filter", "image_urls"],
+    "reapi|midjourney-v9": ["action", "aspect_ratio", "size", "speed", "hd", "thinking", "image_urls", "negative_prompt", "stylize", "chaos", "weird", "seed", "raw", "tile", "iw", "sref", "sw", "profile", "extra", "content_filter", "parent_task_id", "task_id", "index", "mode"],
+    "reapi|midjourney": ["version", "aspect_ratio", "size", "speed", "quality", "stylize", "chaos", "weird", "seed", "negative_prompt", "style", "stop", "raw", "draft", "hd", "tile", "niji", "content_filter", "image_urls", "action", "task_id", "index", "custom_id", "zoom_ratio", "direction", "dimensions", "sref", "sw", "cref", "cw", "dref", "dw", "iw", "extra", "own_prompt"],
     "reapi|nano-banana-2.1": ["aspect_ratio", "resolution", "thinking_level", "google_search", "image_urls"],
     "reapi|nano-banana-3": ["task", "aspect_ratio", "resolution", "image_urls", "background", "output_format", "mask_url", "video_urls", "google_search", "google_image_search", "thinking_level"],
     "reapi|gpt-image": ["size", "quality", "complexity", "background", "output_format", "image_urls", "mask_url"],
+    "reapi|muse-image-2": ["aspect_ratio", "resolution", "content_filter", "image_urls"],
+    "reapi|doubao-seedream-5-5": ["resolution", "background", "output_format", "content_filter", "image_urls"],
+    "reapi|doubao-seedream-5-0-pro": ["aspect_ratio", "resolution", "background", "output_format", "content_filter", "image_urls"],
+    "reapi|flux-3.1-image": ["mode", "resolution", "aspect_ratio", "image_urls", "mask_url", "output_format", "safety_tolerance", "content_filter", "width", "height"],
+    "reapi|qwen-image-3.0": ["aspect_ratio", "resolution", "negative_prompt", "prompt_extend", "prompt_extend_mode", "content_filter", "image_urls"],
+    "reapi|qwen-image-3.0-pro": ["aspect_ratio", "resolution", "negative_prompt", "prompt_extend", "prompt_extend_mode", "content_filter", "image_urls"],
+    "reapi|grok-imagine-image-2-0": ["aspect_ratio", "resolution", "quality", "image_urls"],
+    "reapi|grok-imagine-image-2.0-official": ["aspect_ratio", "resolution", "quality", "image_urls"],
+    "reapi|mai-image-2.7": ["aspect_ratio", "resolution", "width", "height", "background", "image_urls"],
+    "reapi|z-image-pro": ["width", "height", "seed", "prompt_extend"],
+    "reapi|flux-kontext-pro": ["aspect_ratio", "output_format", "safety_tolerance", "prompt_upsampling", "seed", "image_urls"],
+    "reapi|flux-kontext-max": ["aspect_ratio", "output_format", "safety_tolerance", "prompt_upsampling", "seed", "image_urls"],
+    "reapi|minimax-h3-image": ["aspect_ratio", "resolution", "disable_prompt_enhanced", "output_format", "output_compression", "image_urls"],
+    "beatapi|mj-v9": ["aspect_ratio", "quality", "image_urls", "action", "task_id", "index"],
+    "beatapi|muse-image-2": ["aspect_ratio", "image_urls"],
     "cometapi|nano-banana-3": ["aspect_ratio", "resolution", "image_urls", "background", "output_format"],
     "cometapi|seedream": ["size", "output_format", "watermark"],
     "cometapi|flux": [],
     "cometapi|gpt-image-2.6": ["quality", "output_format", "background"],
     "cometapi|gpt-image": ["size", "quality", "output_format", "background"],
-    "openai|gpt-image": ["size", "quality", "output_format"],
-    "google|gemini-image": ["aspect_ratio", "resolution", "image_urls"],
   };
   const images = catalog.listCatalog({ kind: "image" });
   assert.strictEqual(images.length, Object.keys(expected).length);
@@ -119,6 +135,48 @@ test("every catalogued image control example is accepted by buildRequest for its
       // reapi gpt-image: a mask needs a reference image next to it.
       if (name === "mask_url" && e.provider === "reapi" && e.family === "gpt-image") {
         options.image_urls = [REF];
+      }
+      if (e.provider === "beatapi" && (name === "task_id" || name === "index")) {
+        Object.assign(options, { action: "variation", task_id: "task_123", index: 1 });
+      }
+      // reapi midjourney-v9: follow-up controls need their action context.
+      if (e.provider === "reapi" && e.family === "midjourney-v9") {
+        if (name === "parent_task_id" || name === "task_id") {
+          options.action = "upscale";
+          options.index = 1;
+        } else if (name === "index") {
+          options.action = "upscale";
+          options.parent_task_id = "task_123";
+        } else if (name === "mode") {
+          options.action = "upscale";
+          options.parent_task_id = "task_123";
+          options.index = 1;
+        }
+      }
+      // reapi midjourney: action-dependent controls need their action context.
+      if (e.provider === "reapi" && e.family === "midjourney") {
+        if (name === "task_id") {
+          options.action = "upscale";
+          options.index = 1;
+        } else if (name === "index" || name === "custom_id") {
+          options.action = "upscale";
+          options.task_id = "task_123";
+        } else if (name === "zoom_ratio") {
+          options.action = "zoom";
+          options.task_id = "task_123";
+          options.index = 1;
+        } else if (name === "direction") {
+          options.action = "pan";
+          options.task_id = "task_123";
+          options.index = 1;
+        } else if (name === "dimensions") {
+          options.action = "blend";
+          options.image_urls = [REF, REF];
+        } else if (name === "own_prompt") {
+          options.action = "remix_subtle";
+          options.task_id = "task_123";
+          options.index = 1;
+        }
       }
       options[name] = JSON.parse(JSON.stringify(e.controls[name].example));
       assert.doesNotThrow(
@@ -163,7 +221,7 @@ test("references and editing: caps 16/14, mask and video urls only where the bui
   );
   for (const pair of [
     ["cometapi", "seedream-5-0-pro-260628"], ["cometapi", "flux-1.1-pro"],
-    ["cometapi", "gpt-image-2"], ["cometapi", "gpt-image-2.6-fast"], ["openai", "gpt-image-2"],
+    ["cometapi", "gpt-image-2"], ["cometapi", "gpt-image-2.6-fast"],
   ]) {
     const e = entry(pair[0], "image", pair[1]);
     assert.strictEqual(e.references.imageUrls, false, pair[1]);
@@ -177,7 +235,7 @@ test("references and editing: caps 16/14, mask and video urls only where the bui
     assert.doesNotThrow(() => build(e.provider, "image", e.model, { image_urls: Array(max).fill(REF) }), e.model);
     assert.throws(
       () => build(e.provider, "image", e.model, { image_urls: Array(max + 1).fill(REF) }),
-      new RegExp("1 to " + max),
+      e.model === "mj-v9" ? /takes one image/ : new RegExp("1 to " + max),
       e.model,
     );
   }
@@ -196,7 +254,14 @@ test("reference helpers: supports, limits and the reference-model list", () => {
   const withRefs = catalog.listImageModelsWithReferences();
   assert.deepStrictEqual(
     withRefs.map((e) => e.provider + "|" + e.family).sort(),
-    ["cometapi|nano-banana-3", "google|gemini-image", "reapi|gpt-image", "reapi|midjourney", "reapi|nano-banana-2.1", "reapi|nano-banana-3"],
+    [
+      "beatapi|mj-v9", "beatapi|muse-image-2", "cometapi|nano-banana-3", "reapi|doubao-seedream-5-0-pro",
+      "reapi|doubao-seedream-5-5", "reapi|flux-3.1-image", "reapi|flux-kontext-max",
+      "reapi|flux-kontext-pro", "reapi|gpt-image", "reapi|grok-imagine-image-2-0",
+      "reapi|grok-imagine-image-2.0-official", "reapi|mai-image-2.7", "reapi|midjourney",
+      "reapi|midjourney-v9", "reapi|minimax-h3-image", "reapi|muse-image-2", "reapi|nano-banana-2.1",
+      "reapi|nano-banana-3", "reapi|qwen-image-3.0", "reapi|qwen-image-3.0-pro",
+    ],
   );
   assert.ok(withRefs.every((e) => e.kind === "image" && e.references.imageUrls));
   assert.strictEqual(catalog.listImageModelsWithReferences("cometapi").length, 1);
@@ -209,7 +274,8 @@ test("hasPoll mirrors pollUrlFor per family", () => {
   assert.strictEqual(entry("cometapi", "image", "gemini-nano-banana-3").hasPoll, false);
   assert.strictEqual(entry("cometapi", "image", "seedream-5-0-pro-260628").hasPoll, true);
   assert.strictEqual(entry("cometapi", "image", "flux-1.1-pro").hasPoll, true);
-  assert.strictEqual(entry("openai", "image", "gpt-image-2").hasPoll, false);
+  assert.strictEqual(catalog.catalogEntry("openai", "image", "gpt-image-2"), null);
+  assert.strictEqual(catalog.catalogEntry("google", "video", "gemini-omni-1.2-flash"), null);
 });
 
 test("video and music entries mirror their builders", () => {
@@ -362,7 +428,6 @@ test("cost: audited Suno rates are known, everything else stays unknown", () => 
     ["reapi", "image", "gpt-image-2.4"],
     ["reapi", "image", "nano-banana-3-official"],
     ["cometapi", "image", "seedream-5-0-pro-260628"],
-    ["openai", "image", "gpt-image-2"],
     ["reapi", "video", "veo3.1-fast-official"],
   ];
   for (const c of unknownCases) {
@@ -424,7 +489,7 @@ test("presetsFor translates each shape into the vocabulary of the model family",
   assert.deepStrictEqual(byId(gpt, "post").options, { size: "1024x1024" });
   assert.deepStrictEqual(byId(gpt, "custom").options, {});
   assert.deepStrictEqual(byId(presets.presetsFor("cometapi", "gpt-image-2"), "wallpaper").options, { size: "2048x1152" });
-  assert.deepStrictEqual(byId(presets.presetsFor("openai", "gpt-image-2"), "mobile").options, { size: "2160x3840" });
+  assert.deepStrictEqual(presets.presetsFor("openai", "gpt-image-2"), []);
   const mj = presets.presetsFor("reapi", "midjourney");
   assert.deepStrictEqual(byId(mj, "wallpaper").options, { aspect_ratio: "16:9" });
   assert.deepStrictEqual(byId(mj, "mobile").options, { aspect_ratio: "9:16" });
@@ -465,7 +530,7 @@ test("every available preset builds, for every representative image model", () =
     ["reapi", "nano-banana-2.1"], ["reapi", "nano-banana-3"], ["reapi", "nano-banana-3-official"],
     ["reapi", "gemini-nano-banana-3"], ["cometapi", "gpt-image-2"], ["cometapi", "gpt-image-2.6-fast"],
     ["cometapi", "gemini-nano-banana-3"], ["cometapi", "seedream-5-0-pro-260628"],
-    ["cometapi", "flux-1.1-pro"], ["openai", "gpt-image-2"],
+    ["cometapi", "flux-1.1-pro"],
   ];
   for (const pair of models) {
     const list = presets.presetsFor(pair[0], pair[1]);

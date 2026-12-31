@@ -80,7 +80,7 @@ function parseListing(stdout) {
 // The folder must be a valid download folder on one line (the listing is one path per line).
 function checkFolderForListing(folder) {
   if (typeof folder !== "string" || folder.trim() === "") {
-    throw new Error("the download folder is empty; set one in Settings › Nyx Media");
+    throw new Error("the download folder is empty; set one in Settings › Nyx Studio");
   }
   if (/[\r\n]/.test(folder.trim())) {
     throw new Error("the download folder contains a newline and cannot be listed");

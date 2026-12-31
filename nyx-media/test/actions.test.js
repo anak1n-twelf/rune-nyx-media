@@ -326,105 +326,22 @@ function imageJob(jobId, url) {
 }
 
 (async () => {
-  console.log("actions: init.js gallery wiring (reference, edit dialog, commands)\n");
+  console.log("actions: init.js gallery wiring (reference, commands)\n");
 
-  await test("use as reference: with a Composer service the text lands in the composer, focused, and nothing is generated", async () => {
+  await test("use as reference: the composer opens with the pictures in a model that takes them; nothing is sent", async () => {
     const h = host({ composer: true, clipboard: true, jobs: [imageJob("task_a", URL_A), imageJob("task_b", URL_B)] });
+    await settle();
     selectJob(h, "task_a");
-    let tree = selectJob(h, "task_b");
+    const tree = selectJob(h, "task_b");
     pressButton(tree, "Use as reference");
     await settle();
-    assert.strictEqual(h.composer.inserts.length, 1, "one insert");
-    const text = h.composer.inserts[0];
-    assert.ok(text.includes("nyx_media_generate") && text.includes("image_urls"), "the text names the tool and image_urls: " + text);
-    assert.ok(text.includes(URL_A) && text.includes(URL_B), "both selected urls are in the text");
-    assert.strictEqual(h.composer.focuses.length, 1, "the composer is focused after inserting");
-    assert.strictEqual(h.clipboard.copies.length, 0, "the clipboard is not used when the composer worked");
-    assert.ok(h.toasts.some((t) => t[0] === "success"), "a success toast: " + JSON.stringify(h.toasts));
+    const shown = JSON.stringify(h.dialogs.studio.render(view, {}));
+    assert.strictEqual(h.dialogRec.opens[0].id, "studio", "the composer opened");
+    assert.strictEqual(find(h.dialogs.studio.render(view, {}), (n) => n.props && n.props.label === "Remove").length, 2, "both pictures are in it: " + shown.slice(0, 200));
+    assert.strictEqual(h.composer.inserts.length, 0, "nothing is written in the chat");
+    assert.strictEqual(h.clipboard.copies.length, 0);
     assert.strictEqual(h.http.calls.length, 0, "nothing was sent to a provider");
     assert.strictEqual(storedJobs(h).length, 2, "no draft or job was created");
-  });
-
-  await test("use as reference: without a Composer the urls are copied to the clipboard with a toast", async () => {
-    const h = host({ clipboard: true, jobs: [imageJob("task_a", URL_A)] });
-    const tree = selectJob(h, "task_a");
-    pressButton(tree, "Use as reference");
-    await settle();
-    assert.deepStrictEqual(h.clipboard.copies, [URL_A], "the selected urls were copied");
-    assert.ok(h.toasts.some((t) => t[0] === "success"), "a success toast: " + JSON.stringify(h.toasts));
-    assert.strictEqual(h.http.calls.length, 0);
-  });
-
-  await test("use as reference: more than 16 urls is refused with the limit, nothing inserted or copied", async () => {
-    const many = imageJob("task_many", URL_A);
-    many.artifacts = Array.from({ length: 17 }, (_, i) => "https://cdn.example.com/m" + i + ".png");
-    const h = host({ composer: true, clipboard: true, jobs: [many] });
-    const tree = selectJob(h, "task_many");
-    pressButton(tree, "Use as reference");
-    await settle();
-    assert.strictEqual(h.composer.inserts.length, 0, "nothing was inserted into the composer");
-    assert.strictEqual(h.clipboard.copies.length, 0, "nothing was copied either");
-    assert.ok(
-      h.toasts.some((t) => t[0] === "error" && /16/.test(t[2] || "")),
-      "an error toast naming the limit: " + JSON.stringify(h.toasts),
-    );
-    assert.strictEqual(h.http.calls.length, 0, "nothing was generated or sent");
-  });
-
-  await test("edit: the dialog creates an approval draft with image_urls and the validated preset, sends nothing, and closes", async () => {
-    const h = host({ jobs: [imageJob("task_a", URL_A)] });
-    const tree = selectJob(h, "task_a");
-    pressButton(tree, "Edit");
-    assert.strictEqual(h.dialogRec.opens.length, 1, "the edit dialog opened");
-    assert.strictEqual(h.dialogRec.opens[0].id, "edit");
-    assert.deepStrictEqual(h.dialogRec.opens[0].props.urls, [URL_A]);
-    assert.ok(h.dialogs.edit, "the edit dialog was registered with AddDialog");
-    const renderDialog = () => h.dialogs.edit.render(view, { data: h.dialogRec.opens[0].props });
-    let dlg = renderDialog();
-    const field = find(dlg, (n) => n.type === "field" && n.props.key === "nyx-edit-prompt");
-    assert.strictEqual(field.length, 1, "the prompt field");
-    field[0].props.editor.SetText("make it blue at dawn");
-    const modelSelect = find(dlg, (n) => n.type === "select" && n.props.key === "nyx-edit-model");
-    assert.strictEqual(modelSelect.length, 1, "the model select");
-    assert.ok(modelSelect[0].props.options.some((o) => o.value === "gpt-image-2.4"), "a reference-capable poll model is offered: " + modelSelect[0].props.options.map((o) => o.value).join(","));
-    modelSelect[0].props.onChange({ value: "gpt-image-2.4" });
-    dlg = renderDialog();
-    const presetSelect = find(dlg, (n) => n.type === "select" && n.props.key === "nyx-edit-preset");
-    assert.strictEqual(presetSelect.length, 1, "the preset select");
-    presetSelect[0].props.onChange({ value: "wallpaper" });
-    dlg = renderDialog();
-    pressButton(dlg, "Create draft");
-    await settle();
-    const stored = storedJobs(h);
-    assert.strictEqual(stored.length, 2, "one new draft next to the seeded job");
-    const draft = stored.find((j) => j.state === "approval");
-    assert.ok(draft, "the new entry waits for the approval click: " + JSON.stringify(stored.map((j) => j.state)));
-    assert.strictEqual(draft.kind, "image");
-    assert.strictEqual(draft.model, "gpt-image-2.4");
-    assert.deepStrictEqual(draft.request.options.image_urls, [URL_A], "the selected image is the reference");
-    assert.strictEqual(draft.request.options.size, "2048x1152", "the wallpaper preset was applied and validated");
-    assert.strictEqual(draft.preset, "wallpaper", "the preset id rides on the draft for the approval card");
-    assert.strictEqual(draft.sessionId, "ses_test", "the draft belongs to the session the panel was drawn for");
-    assert.strictEqual(h.http.calls.length, 0, "no POST and no GET: a draft spends nothing");
-    assert.strictEqual(h.dialogRec.closed, 1, "the dialog closed after creating the draft");
-    assert.ok(h.layout.opens.some((o) => o[0] === "jobs"), "the panel was brought to the front");
-    assert.ok(h.toasts.some((t) => t[0] === "success"), "a success toast: " + JSON.stringify(h.toasts));
-    assert.ok(!JSON.stringify(stored).includes(SECRET), "no key material in the store");
-  });
-
-  await test("edit: with no stored key the create is refused with an explanation and no draft", async () => {
-    const h = host({ noKey: true, jobs: [imageJob("task_a", URL_A)] });
-    const tree = selectJob(h, "task_a");
-    pressButton(tree, "Edit");
-    const renderDialog = () => h.dialogs.edit.render(view, { data: h.dialogRec.opens[0].props });
-    let dlg = renderDialog();
-    find(dlg, (n) => n.type === "field" && n.props.key === "nyx-edit-prompt")[0].props.editor.SetText("make it blue");
-    pressButton(dlg, "Create draft");
-    await settle();
-    assert.strictEqual(storedJobs(h).length, 1, "no draft without a key: " + JSON.stringify(storedJobs(h).map((j) => j.state)));
-    assert.strictEqual(h.http.calls.length, 0, "nothing was sent");
-    assert.strictEqual(h.dialogRec.closed, 0, "the dialog stays open so the user can fix it");
-    assert.ok(h.toasts.some((t) => t[0] === "error" && /key/i.test(t[2] || "")), "an error toast naming the missing key: " + JSON.stringify(h.toasts));
   });
 
   await test("entries: commands, pill and open-panel command filter the panel and open it, without routing any text", async () => {
@@ -434,12 +351,12 @@ function imageJob(jobId, url) {
     assert.ok(h.commands["open-panel"], "the open-panel command stays registered");
     h.commands["open-panel"].run();
     assert.deepStrictEqual(h.layout.opens[h.layout.opens.length - 1][0], "jobs", "open-panel opens the panel");
+    const panels = h.layout.opens.length;
     h.commands["open-video"].run();
-    assert.strictEqual(storedPrefs(h).kind, "video");
-    assert.strictEqual(storedPrefs(h).preset, "");
+    h.commands["open-speech"].run();
     h.commands["open-preset-wallpaper"].run();
-    assert.strictEqual(storedPrefs(h).kind, "image");
-    assert.strictEqual(storedPrefs(h).preset, "wallpaper");
+    assert.strictEqual(h.dialogRec.opens.length, 3, "each kind and each shape opens the composer");
+    assert.strictEqual(h.layout.opens.length, panels, "and leaves the panel alone");
     const pill = h.pill();
     assert.ok(pill, "the composer pill was registered");
     const shown = pill.show({});
@@ -447,22 +364,22 @@ function imageJob(jobId, url) {
     pill.run();
     const panelItems = h.menuItems.filter((item) => item.menu === "session.panel");
     assert.strictEqual(panelItems.length, 0, "no session.panel menu item duplicates the panel launcher");
-    assert.ok(h.layout.opens.length >= 4 && h.layout.opens.every((o) => o[0] === "jobs"), "every entry point opened the panel: " + JSON.stringify(h.layout.opens));
+    assert.ok(h.layout.opens.length >= 2 && h.layout.opens.every((o) => o[0] === "jobs"), "every entry point opened the panel: " + JSON.stringify(h.layout.opens));
     assert.strictEqual(h.composer.inserts.length, 0, "no text was routed into the composer");
     assert.strictEqual(h.http.calls.length, 0, "nothing was generated or sent");
     assert.strictEqual(storedJobs(h).length, 1, "no draft was created");
   });
 
-  await test("new tab launcher: one entry with its description and the photo icon, and no session.panel duplicate", async () => {
+  await test("new tab launcher: one entry with its name alone and its own icon, and no session.panel duplicate", async () => {
     const h = host({ i18n: true, jobs: [imageJob("task_a", URL_A)] });
     assert.strictEqual(h.panels.length, 1, "one panel registered");
     const launcher = h.panels[0];
     assert.strictEqual(launcher.id, "jobs");
-    assert.strictEqual(launcher.title, "Nyx Media");
-    assert.strictEqual(launcher.description, "Your generated images, videos and songs", "the launcher card keeps its description");
-    assert.strictEqual(launcher.icon, "outline-photo", "the launcher uses the plugin's photo icon, not window-analytics");
+    assert.strictEqual(launcher.title, "Nyx Studio");
+    assert.strictEqual(launcher.description, undefined, "the launcher card shows the name alone, as the others");
+    assert.strictEqual(launcher.icon, "models", "the launcher uses the app's sparkle");
     assert.strictEqual(launcher.launcher, undefined, "offered in the + menu and the New tab view by default");
-    assert.ok(launcher.mobile && launcher.mobile.icon === "outline-photo", "the narrow view uses the same icon");
+    assert.ok(launcher.mobile && launcher.mobile.icon === "models", "the narrow view uses the same icon");
     const panelItems = h.menuItems.filter((item) => item.menu === "session.panel");
     assert.strictEqual(panelItems.length, 0, "no second New tab entry through session.panel");
     assert.ok(
@@ -486,37 +403,58 @@ function imageJob(jobId, url) {
     assert.strictEqual(storedJobs(h)[0].favorite, false, "unfavorite persists too");
   });
 
-  await test("route: App.Route().sessionId wins over the last drawn panel session for new drafts", async () => {
-    const routedJob = imageJob("task_a", URL_A);
-    routedJob.sessionId = "ses_route";
-    const h = host({ routeSessionId: "ses_route", jobs: [routedJob] });
-    const tree = selectJob(h, "task_a");
-    pressButton(tree, "Edit");
-    const dlg = h.dialogs.edit.render(view, { data: h.dialogRec.opens[0].props });
-    find(dlg, (n) => n.type === "field" && n.props.key === "nyx-edit-prompt")[0].props.editor.SetText("make it green");
-    pressButton(dlg, "Create draft");
+  // The composer with a line written in it: ask() presses Generate in a fresh drawing.
+  async function written(approval) {
+    const h = host({});
+    h.values.set("approval", approval);
     await settle();
-    const draft = storedJobs(h).find((job) => job.state === "approval");
-    assert.ok(draft, "a draft was created");
-    assert.strictEqual(draft.sessionId, "ses_route", "the routed session from App.Route() wins");
+    h.menuItems.find((item) => item.id === "nyx-composer-image").run();
+    const draw = () => h.dialogs.studio.render(view, {});
+    h.write = () => find(draw(), (n) => n.type === "field" && n.props.editor && n.props.label === "Prompt")[0].props.editor.SetText("a line meant for the chat");
+    h.write();
+    h.posts = () => h.http.calls.filter((c) => c.method === "POST").length;
+    h.ask = async () => {
+      pressButton(draw(), "Generate");
+      await settle();
+    };
+    return h;
+  }
+
+  await test("composer: with approval on, Generate leaves one approval card and sends nothing", async () => {
+    const h = await written("on");
+    await h.ask();
+    await h.ask();
+    const jobs = storedJobs(h);
+    assert.strictEqual(jobs.length, 1, "a second press asks for nothing more");
+    assert.strictEqual(jobs[0].state, "approval");
+    assert.ok(jobs[0].chatAt > 0 && !jobs[0].askedAt, "it is drawn in the chat, and no agent is told");
+    assert.strictEqual(jobs[0].request.prompt, "a line meant for the chat");
+    assert.strictEqual(h.posts(), 0, "nothing was sent");
+    assert.ok(h.layout.opens.length > 0, "the panel with the card is shown");
   });
 
-  await test("composer.add menu: Image, Video and Music open the panel filtered to that kind", async () => {
+  await test("composer: with approval off, Generate sends at once, and a double press only once", async () => {
+    const h = await written("off");
+    // The watch loop's waits move the simulated clock: held, so both presses fall in the same moment.
+    const wait = global.task.wait;
+    global.task.wait = () => new Promise(() => {});
+    await h.ask();
+    await h.ask();
+    assert.strictEqual(h.posts(), 1);
+    clock += 5000;
+    h.write();
+    await h.ask();
+    assert.strictEqual(h.posts(), 2, "pressing again later is a new generation");
+    global.task.wait = wait;
+  });
+
+  await test("composer.add menu: each kind opens the composer", async () => {
     const h = host({ jobs: [imageJob("task_a", URL_A)] });
     const items = h.menuItems.filter((item) => item.menu === "composer.add");
-    assert.strictEqual(items.length, 3, "three composer.add items");
-    const image = items.find((item) => item.id === "nyx-composer-image");
-    const video = items.find((item) => item.id === "nyx-composer-video");
-    const music = items.find((item) => item.id === "nyx-composer-music");
-    assert.ok(image && video && music, "Image, Video and Music are registered");
-    image.run();
-    assert.strictEqual(storedPrefs(h).kind, "image");
-    assert.strictEqual(storedPrefs(h).preset, "");
-    video.run();
-    assert.strictEqual(storedPrefs(h).kind, "video");
-    music.run();
-    assert.strictEqual(storedPrefs(h).kind, "music");
-    assert.ok(h.layout.opens.length >= 3 && h.layout.opens.every((open) => open[0] === "jobs"), "the panel opened");
+    assert.deepStrictEqual(items.map((item) => item.id), ["nyx-composer-image", "nyx-composer-video", "nyx-composer-music", "nyx-composer-speech"]);
+    items.forEach((item) => item.run());
+    assert.strictEqual(h.dialogRec.opens.length, 4);
+    assert.ok(h.dialogRec.opens.every((one) => one.id === "studio"));
     assert.strictEqual(h.http.calls.length, 0, "nothing was generated or sent");
   });
 
@@ -558,7 +496,7 @@ function imageJob(jobId, url) {
     assert.deepStrictEqual(filtered.map((item) => item.text), ["https://cdn.example.com/v.mp4"]);
   });
 
-  await test("composer toolbar slot: hidden with nothing running, count opens the panel, icon only when compact", async () => {
+  await test("composer toolbar slot: hidden with nothing running, a spinner and a number that open the panel", async () => {
     const h = host({ jobs: [imageJob("task_a", URL_A)] });
     const slot = h.slots.find((entry) => entry.id === "nyx-composer-toolbar");
     assert.ok(slot, "slot registered");
@@ -572,16 +510,10 @@ function imageJob(jobId, url) {
       ]),
     );
     const full = slot.render(view, { compact: false });
-    const buttons = find(full, (n) => n.type === "button");
-    assert.strictEqual(buttons.length, 1, "one full button");
-    assert.strictEqual(buttons[0].props.text, "Nyx: 1 running");
-    assert.strictEqual(find(full, (n) => n.type === "progressBar").length, 1, "a progress bar in the full slot");
-    buttons[0].props.onPress();
+    assert.strictEqual(full.props.help, "Nyx: 1 running", "its words are under the pointer");
+    assert.deepStrictEqual(find(full, (n) => n.type === "text").map((n) => n.text), ["1"]);
+    full.props.onPress();
     assert.ok(h.layout.opens.some((open) => open[0] === "jobs"), "pressing it opens the panel");
-    const compact = slot.render(view, { compact: true });
-    assert.strictEqual(find(compact, (n) => n.type === "iconButton").length, 1, "one icon button when compact");
-    assert.strictEqual(find(compact, (n) => n.type === "button").length, 0, "no text button when compact");
-    assert.strictEqual(find(compact, (n) => n.type === "text").length, 0, "icon only when compact");
   });
 
   await test("composer pill: hidden when showComposerPill is off, and the settings switch refreshes it live", async () => {
@@ -594,6 +526,7 @@ function imageJob(jobId, url) {
     assert.strictEqual(off.pill().show({}), null, "off returns null from show");
 
     const page = h.pages[0];
+    find(page.render(undefined, {}), (n) => n.type === "button" && n.props.key === "nyx-tab-general")[0].props.onPress();
     let tree = page.render(undefined, 420);
     let toggle = find(tree, (n) => n.type === "switch" && n.props.key === "nyx-composer-pill-switch");
     assert.strictEqual(toggle.length, 1, "the settings switch is drawn");
@@ -622,7 +555,7 @@ function imageJob(jobId, url) {
     );
     let tree = slot.render(view, { compact: false });
     assert.ok(tree, "shown by default with no stored key");
-    assert.strictEqual(find(tree, (n) => n.type === "button").length, 1, "running count is rendered");
+    assert.strictEqual(find(tree, (n) => n.type === "text" && n.text === "1").length, 1, "running count is rendered");
 
     const off = host({ showComposerToolbar: "off" });
     const offSlot = off.slots.find((entry) => entry.id === "nyx-composer-toolbar");
@@ -636,6 +569,7 @@ function imageJob(jobId, url) {
     assert.strictEqual(offSlot.render(view, { compact: false }), null, "off returns null from render");
 
     const page = off.pages[0];
+    find(page.render(undefined, {}), (n) => n.type === "button" && n.props.key === "nyx-tab-general")[0].props.onPress();
     tree = page.render(undefined, 420);
     let toggle = find(tree, (n) => n.type === "switch" && n.props.key === "nyx-composer-toolbar-switch");
     assert.strictEqual(toggle.length, 1, "the settings switch is drawn");
@@ -655,6 +589,7 @@ function imageJob(jobId, url) {
       ]),
     );
     const onPage = on.pages[0];
+    find(onPage.render(undefined, {}), (n) => n.type === "button" && n.props.key === "nyx-tab-general")[0].props.onPress();
     tree = onPage.render(undefined, 420);
     toggle = find(tree, (n) => n.type === "switch" && n.props.key === "nyx-composer-toolbar-switch");
     assert.strictEqual(toggle[0].props.checked, true, "on by default");

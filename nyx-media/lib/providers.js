@@ -1,11 +1,16 @@
 "use strict";
 
+const beat = require("./beat-models");
+const mjops = require("./mjops");
+const custom = require("./custom");
+const speech = require("./speech");
+
 // Pure request builders for nyx-media: no network, no clock, no randomness, no key material.
 // Source: the reAPI and CometAPI API references, checked against their documentation.
 // A claim the reference does not settle is marked UNVERIFIED, and no value is guessed for it.
 
-const PROVIDERS = ["reapi", "cometapi", "openai", "google"];
-const KINDS = ["image", "video", "music"];
+const PROVIDERS = ["reapi", "cometapi", "beatapi", "opencode"].concat(speech.NAMES, custom.NAME);
+const KINDS = ["image", "video", "music", speech.KIND];
 // What every builder shows in place of the key: a builder never sees or returns one.
 const REDACTED = "Bearer <redacted>";
 
@@ -13,11 +18,10 @@ const REDACTED = "Bearer <redacted>";
 const DEFAULTS = {
   reapi: "https://reapi.ai/api/v1",
   cometapi: "https://api.cometapi.com",
-  openai: "https://api.openai.com/v1",
-  google: "https://generativelanguage.googleapis.com/v1beta",
+  beatapi: "https://api.beatapi.io",
 };
 
-// Test-only overrides: NYX_BASE_REAPI, NYX_BASE_COMETAPI, NYX_BASE_OPENAI point a check run at a local mock
+// Test-only overrides: NYX_BASE_REAPI, NYX_BASE_COMETAPI, NYX_BASE_BEATAPI point a check run at a local mock
 // (http://127.0.0.1, localhost or [::1] only; any other value is ignored).
 // A real run has none set and uses DEFAULTS. UNVERIFIED: whether the Rune runtime exposes `process`; when it
 // does not, the defaults are simply used.
@@ -42,13 +46,11 @@ function baseUrl(name) {
 const BASE_URLS = {
   reapi: baseUrl("reapi"),
   cometapi: baseUrl("cometapi"),
-  openai: baseUrl("openai"),
-  google: baseUrl("google"),
+  beatapi: baseUrl("beatapi"),
 };
 const REAPI = BASE_URLS.reapi;
 const COMET = BASE_URLS.cometapi;
-const OPENAI = BASE_URLS.openai;
-const GOOGLE = BASE_URLS.google;
+const BEAT = BASE_URLS.beatapi;
 // Fresh for every body, and checked against the values: with a fixed one a prompt could close its own part and add a
 // field (a longer video than the one approved).
 function freshBoundary(values) {
@@ -250,95 +252,11 @@ const MJ_VERSIONS = ["8.2", "8.1", "7", "6.1", "6", "5.2", "5.1"];
 const MJ_NIJI_VERSIONS = ["6", "6.1", "7"];
 
 function reapiMidjourney(prompt, options) {
-  const where = "reapi midjourney";
-  allow(
-    options,
-    ["version", "aspect_ratio", "size", "speed", "quality", "stylize", "chaos", "weird", "seed",
-      "negative_prompt", "style", "stop", "raw", "draft", "hd", "tile", "niji", "content_filter", "image_urls"],
-    where,
-  );
-  const body = { model: "midjourney", prompt };
-  if (options.version !== undefined) {
-    str("version", options.version, where);
-    oneOf("version", options.version, MJ_VERSIONS, where);
-    body.version = options.version;
-  }
-  // The reference says the default version is 8.1 and a v3 correction says 8.2: UNVERIFIED, so none is sent.
-  const ratio = options.aspect_ratio !== undefined ? options.aspect_ratio : options.size;
-  if (ratio !== undefined) {
-    str("aspect_ratio", ratio, where);
-    if (/^\d+x\d+$/i.test(ratio)) {
-      fail(`option aspect_ratio takes a ratio such as "16:9", not pixels, for ${where}`);
-    }
-    // `aspect_ratio` travels to Midjourney as `size`.
-    body.size = ratio;
-  }
-  if (options.speed !== undefined) {
-    oneOf("speed", options.speed, ["relax", "fast", "turbo"], where);
-    body.speed = options.speed;
-  }
-  if (options.quality !== undefined) {
-    oneOf("quality", options.quality, [0.25, 0.5, 1, 2], where);
-    body.quality = options.quality;
-  }
-  if (options.stylize !== undefined) {
-    int("stylize", options.stylize, 0, 1000, where);
-    body.stylize = options.stylize;
-  }
-  if (options.chaos !== undefined) {
-    int("chaos", options.chaos, 0, 100, where);
-    body.chaos = options.chaos;
-  }
-  if (options.weird !== undefined) {
-    int("weird", options.weird, 0, 3000, where);
-    body.weird = options.weird;
-  }
-  if (options.seed !== undefined) {
-    int("seed", options.seed, 0, 4294967295, where);
-    body.seed = options.seed;
-  }
-  if (options.stop !== undefined) {
-    int("stop", options.stop, 10, 100, where);
-    body.stop = options.stop;
-  }
-  if (options.negative_prompt !== undefined) {
-    str("negative_prompt", options.negative_prompt, where);
-    body.negative_prompt = options.negative_prompt;
-  }
-  if (options.style !== undefined) {
-    str("style", options.style, where);
-    body.style = options.style;
-  }
-  for (const flag of ["raw", "draft", "hd", "tile", "niji", "content_filter"]) {
-    if (options[flag] !== undefined) {
-      bool(flag, options[flag], where);
-      body[flag] = options[flag];
-    }
-  }
-  if (options.image_urls !== undefined) {
-    urls("image_urls", options.image_urls, 14, where);
-    body.image_urls = options.image_urls;
-  }
-  // Rules the reference checks before sending (§2.1). They need an explicit version: the default is not settled.
-  if (body.niji === true) {
-    if (body.version === undefined) {
-      fail(`option niji needs an explicit version for ${where}: one of ${MJ_NIJI_VERSIONS.join(", ")}`);
-    }
-    oneOf("version", body.version, MJ_NIJI_VERSIONS, where + " with niji");
-  }
-  if (body.hd === true) {
-    if (body.version === undefined) {
-      fail(`option hd needs an explicit version for ${where}: 8.1 or 8.2`);
-    }
-    oneOf("version", body.version, ["8.1", "8.2"], where + " with hd");
-  }
-  if (body.draft === true) {
-    if (body.version === undefined) {
-      fail(`option draft needs an explicit version for ${where}: 7 or later`);
-    }
-    oneOf("version", body.version, ["7", "8.1", "8.2"], where + " with draft");
-  }
-  return body;
+  return mjops.build(prompt, options, { model: "midjourney" });
+}
+
+function reapiMidjourneyV9(prompt, options) {
+  return mjops.buildV9(prompt, options);
 }
 
 function reapiNanoBanana(prompt, options) {
@@ -433,7 +351,10 @@ function reapiImageBody(model, prompt, options) {
   if (!REAPI_IMAGE_MODEL.test(model)) {
     fail(
       `unsupported reapi image model ${JSON.stringify(model)}; known: the gpt-image family ` +
-        "(such as gpt-image-2.4, gpt-image-2.6-flare), midjourney, nano-banana-2.1, nano-banana-3",
+        "(such as gpt-image-2.4, gpt-image-2.6-flare), midjourney, nano-banana-2.1, nano-banana-3, " +
+        "muse-image-2, doubao-seedream-5-5, doubao-seedream-5-0-pro, flux-3.1-image, " +
+        "qwen-image-3.0, qwen-image-3.0-pro, grok-imagine-image-2-0, grok-imagine-image-2.0-official, " +
+        "mai-image-2.7, z-image-pro, flux-kontext-pro, flux-kontext-max, minimax-h3-image",
     );
   }
   allow(options, ["size", "quality", "complexity", "background", "output_format", "image_urls", "mask_url"], where);
@@ -479,6 +400,10 @@ function reapiImageBody(model, prompt, options) {
 
 function reapiVideoBody(model, prompt, options) {
   const where = "reapi video " + model;
+
+  if (model === "midjourney-video") {
+    return mjops.buildVideo(prompt, options);
+  }
 
   if (model === "doubao-seedance-2.5-face") {
     allow(options, ["size", "resolution", "duration", "generate_audio", "output_format", "image_urls"], where);
@@ -701,7 +626,7 @@ function reapiVideoBody(model, prompt, options) {
   fail(
     `unsupported reapi video model ${JSON.stringify(model)}; known: doubao-seedance-2.5-face, ` +
       "seedance-2-6, seedance-2-6-flash, muse-video-2, veo3.1-fast, veo3.1-fast-official, " +
-      "veo3.1-quality-official, kling-4-5-preview, kling-3-0",
+      "veo3.1-quality-official, kling-4-5-preview, kling-3-0, midjourney-video",
   );
 }
 
@@ -1108,32 +1033,6 @@ function cometVideoForm(model, prompt, options) {
   return multipart(fields);
 }
 
-// ---------------------------------------------------------------------------- OpenAI
-
-function openaiImageBody(model, prompt, options) {
-  const where = "openai image " + model;
-  if (model === "gpt-image-1") {
-    fail(`model gpt-image-1 closed on 2026-10-23; use gpt-image-2 for ${where}`);
-  }
-  allow(options, ["size", "quality", "output_format"], where);
-  const body = { model, prompt };
-  if (options.size !== undefined) {
-    oneOf("size", options.size, GPT_IMAGE_SIZES, where);
-    body.size = options.size;
-  }
-  if (options.quality !== undefined) {
-    oneOf("quality", options.quality, ["auto", "low", "medium", "high"], where);
-    body.quality = options.quality;
-  }
-  if (options.output_format !== undefined) {
-    oneOf("output_format", options.output_format, ["png", "jpeg", "webp"], where);
-    body.output_format = options.output_format;
-  }
-  // `response_format` is never sent: GPT Image models return b64_json and do not accept it.
-  // UNVERIFIED: the reference documents this shape through CometAPI, not api.openai.com itself.
-  return body;
-}
-
 const LOCAL_IMAGE_EXT = /\.(png|jpe?g|webp|gif)$/i;
 
 function isLocalImagePath(value) {
@@ -1146,145 +1045,25 @@ function isLocalImagePath(value) {
   return /^[A-Za-z]:[\\/]/.test(trimmed) || trimmed.startsWith("/");
 }
 
-function googleImageList(name, value, where, max) {
-  if (!Array.isArray(value) || value.length < 1 || value.length > max) {
-    fail(`option ${name} must be an array of 1 to ${max} items for ${where}`);
-  }
-  return value.map((item) => {
-    if (
-      item &&
-      typeof item === "object" &&
-      !Array.isArray(item) &&
-      typeof item.mime_type === "string" &&
-      typeof item.data === "string" &&
-      item.data.length > 0
-    ) {
-      return { mime_type: item.mime_type, data: item.data };
-    }
-    if (isLocalImagePath(item)) {
-      return item.trim();
-    }
-    if (!isPublicHttpsUrl(item)) {
-      fail(`option ${name} entries must be public HTTPS URLs or local image paths for ${where}`);
-    }
-    return item;
-  });
-}
-
-function googleImageBody(model, prompt, options) {
-  const where = "google image " + model;
-  allow(options, ["aspect_ratio", "resolution", "image_urls"], where);
-  const imageConfig = {};
-  if (options.aspect_ratio !== undefined) {
-    oneOf(
-      "aspect_ratio",
-      options.aspect_ratio,
-      ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9", "1:4", "4:1", "1:8", "8:1"],
-      where,
-    );
-    imageConfig.aspectRatio = options.aspect_ratio;
-  }
-  if (options.resolution !== undefined) {
-    const raw = typeof options.resolution === "string" ? options.resolution.trim().toUpperCase() : options.resolution;
-    oneOf("resolution", raw, ["512", "1K", "2K", "4K", "8K"], where);
-    imageConfig.imageSize = raw;
-  }
-  const parts = [];
-  if (options.image_urls !== undefined) {
-    const imgs = googleImageList("image_urls", options.image_urls, where, 6);
-    for (const item of imgs) {
-      if (item && typeof item === "object") {
-        parts.push({ inlineData: { mimeType: item.mime_type, data: item.data } });
-      } else if (isLocalImagePath(item)) {
-        parts.push({ local_path: item });
-      } else {
-        parts.push({ fileData: { fileUri: item } });
-      }
-    }
-  }
-  parts.push({ text: prompt });
-  const generationConfig = { responseModalities: ["TEXT", "IMAGE"] };
-  if (Object.keys(imageConfig).length > 0) {
-    generationConfig.imageConfig = imageConfig;
-  }
-  return {
-    contents: [{ role: "user", parts: parts }],
-    generationConfig: generationConfig,
-  };
-}
-
-function googleOmniVideoBody(model, prompt, options) {
-  const where = "google video " + model;
-  allow(options, ["aspect_ratio", "duration", "resolution", "image_urls"], where);
-  const videoConfig = {};
-  if (options.aspect_ratio !== undefined) {
-    oneOf("aspect_ratio", options.aspect_ratio, ["16:9", "9:16"], where);
-    videoConfig.aspect_ratio = options.aspect_ratio;
-  }
-  if (options.duration !== undefined) {
-    int("duration", options.duration, 3, 15, where);
-    videoConfig.duration = options.duration;
-  }
-  if (options.resolution !== undefined) {
-    oneOf("resolution", options.resolution, ["360p", "720p", "1080p", "4k"], where);
-    videoConfig.resolution = options.resolution;
-  }
-  let input = prompt;
-  if (options.image_urls !== undefined) {
-    const imgs = googleImageList("image_urls", options.image_urls, where, 6);
-    input = imgs
-      .map((item) => {
-        if (item && typeof item === "object") {
-          return { type: "image", mime_type: item.mime_type, data: item.data };
-        }
-        if (isLocalImagePath(item)) {
-          return { type: "image", local_path: item };
-        }
-        return { type: "image", uri: item };
-      })
-      .concat([{ type: "text", text: prompt }]);
-  }
-  const body = {
-    model: model,
-    input: input,
-    background: true,
-  };
-  if (Object.keys(videoConfig).length > 0) {
-    body.generation_config = videoConfig;
-  }
-  return body;
-}
-
-function googleVideoBody(model, prompt, options) {
-  const where = "google video " + model;
-  allow(options, ["aspect_ratio", "duration", "resolution"], where);
-  const parameters = { sampleCount: 1 };
-  if (options.aspect_ratio !== undefined) {
-    oneOf("aspect_ratio", options.aspect_ratio, ["16:9", "9:16"], where);
-    parameters.aspectRatio = options.aspect_ratio;
-  }
-  if (options.duration !== undefined) {
-    int("duration", options.duration, 4, 8, where);
-    parameters.durationSeconds = options.duration;
-  }
-  if (options.resolution !== undefined) {
-    oneOf("resolution", options.resolution, ["720p", "1080p"], where);
-    parameters.resolution = options.resolution;
-  }
-  return {
-    instances: [{ prompt: prompt }],
-    parameters: parameters,
-  };
-}
-
 // ---------------------------------------------------------------------------- entry point
 
 // The poll URL a job is checked with, without needing a body or a key. buildRequest uses it, and
 // nyx_media_job_status asks for it by provider, kind and model, so there is one source of truth.
 // UNVERIFIED: the CometAPI poll URL of each model family (the reference gives them, the live API was not called).
 function pollUrlFor(provider, kind, model) {
+  if (provider === custom.NAME) return null; // the picture is in the answer
+  if (provider === "opencode") {
+    // Video jobs are polled through the host Server service; the URL names the route the provider uses.
+    if (kind === "video") {
+      return { method: "GET", url: "/api/experimental/generate/video/{id}" };
+    }
+    return null;
+  }
   if (provider === "reapi") {
     return { method: "GET", url: REAPI + "/tasks/{id}" };
+  }
+  if (provider === "beatapi") {
+    return { method: "GET", url: BEAT + "/v1/tasks/{id}" };
   }
   if (provider === "cometapi") {
     if (kind === "image") {
@@ -1309,17 +1088,6 @@ function pollUrlFor(provider, kind, model) {
     }
     return null;
   }
-  // OpenAI answers in the POST.
-  if (provider === "google") {
-    if (kind === "video") {
-      if (typeof model === "string" && /^veo-/i.test(model.trim())) {
-        // The operation's full name is models/{model}/operations/{id}; the job keeps its last part only.
-        return { method: "GET", url: GOOGLE + "/models/" + encodeURIComponent(model.trim()) + "/operations/{id}" };
-      }
-      return { method: "GET", url: GOOGLE + "/interactions/{id}" };
-    }
-    return null;
-  }
   return null;
 }
 
@@ -1341,11 +1109,18 @@ function buildRequest(input) {
   }
   const kind = input.kind;
   if (!KINDS.includes(kind)) {
-    fail(`unknown kind ${JSON.stringify(kind)}; use image, video or music`);
+    fail(`unknown kind ${JSON.stringify(kind)}; use ${KINDS.join(", ")}`);
   }
   let model = input.model;
   if (typeof model !== "string" || model.trim() === "") {
     fail("model must be a non-empty string");
+  }
+  if (kind === speech.KIND || speech.has(provider)) {
+    if (kind !== speech.KIND || !speech.has(provider)) {
+      fail(`speech is made by ${speech.NAMES.join(", ")}, and they make nothing else; got ${provider} ${kind}`);
+    }
+    const made = speech.build(provider, model.trim(), input.prompt, input.options);
+    return { provider: provider, kind: kind, model: model.trim(), method: "POST", url: made.url, headers: made.headers, body: made.body, poll: null };
   }
   // A reAPI catalog id carries the provider prefix (reapi-gpt-image-2.6-flare, reapi-suno-music), and the
   // vendor name is what the body's `model` field takes, so the prefix is dropped here. A bare vendor name is
@@ -1356,11 +1131,27 @@ function buildRequest(input) {
       fail("model must be a non-empty string after the reapi- catalog prefix");
     }
   }
-  // Music is the one kind whose prompt may be absent: an instrumental custom song needs none.
-  const prompt = kind === "music" ? input.prompt : promptOf(input.prompt);
   const options = optionsOf(input.options);
-  if (provider === "openai" && kind === "video") {
-    fail("openai supports images only in nyx-media");
+  // Music is the one kind whose prompt may be absent: an instrumental custom song needs none.
+  // midjourney-video with task_id sends no prompt unless own_prompt is true, so it may be absent here;
+  // buildVideo still requires a prompt whenever one is sent.
+  let prompt;
+  if (kind === "music" || provider === "beatapi") {
+    // A Midjourney variation or blend on BeatAPI has no words; its builder says when a prompt is missing.
+    prompt = input.prompt;
+  } else if (
+    provider === "reapi" &&
+    ((kind === "image" && model === "midjourney-v9") ||
+      (kind === "video" &&
+        model === "midjourney-video" &&
+        options.task_id !== undefined &&
+        options.image_urls === undefined &&
+        options.own_prompt !== true))
+  ) {
+    // midjourney-v9 needs a prompt only for imagine; buildV9 says which actions need it.
+    prompt = input.prompt;
+  } else {
+    prompt = promptOf(input.prompt);
   }
   if (kind === "music" && provider !== "reapi") {
     fail(`${provider} has no music models in nyx-media: music is reapi Suno only (suno-music, suno-sounds)`);
@@ -1374,7 +1165,10 @@ function buildRequest(input) {
   if (provider === "reapi") {
     if (kind === "image") {
       url = REAPI + "/images/generations";
-      if (model === "midjourney") {
+      const reapiModels = require("./reapi-models");
+      if (model === "midjourney-v9") {
+        body = reapiMidjourneyV9(prompt, options);
+      } else if (model === "midjourney") {
         body = reapiMidjourney(prompt, options);
       } else if (model === "nano-banana-2.1") {
         body = reapiNanoBanana(prompt, options);
@@ -1383,6 +1177,8 @@ function buildRequest(input) {
         body = reapiNanoBanana3(prompt, options, "nano-banana-3");
       } else if (model === "nano-banana-3" || model === "nano-banana-3-official") {
         body = reapiNanoBanana3(prompt, options, model);
+      } else if (reapiModels.has(model)) {
+        body = reapiModels.build(model, prompt, options);
       } else {
         body = reapiImageBody(model, prompt, options);
       }
@@ -1404,6 +1200,14 @@ function buildRequest(input) {
         );
       }
     }
+  } else if (provider === custom.NAME) {
+    if (kind !== "image") fail("your own provider makes images only");
+    const made = custom.build(model.trim(), prompt, options);
+    url = made.url;
+    body = made.body;
+  } else if (provider === "beatapi") {
+    url = BEAT + beat.PATHS[kind];
+    body = beat.build(kind, model, prompt, options);
   } else if (provider === "cometapi") {
     if (kind === "image") {
       url = COMET + "/v1/images/generations";
@@ -1453,32 +1257,22 @@ function buildRequest(input) {
           "minimax-h3, minimax-h3-max, veo3.1, veo3.1-fast, kling-4.5, kling-*",
       );
     }
-  } else if (provider === "google") {
-    if (kind === "image") {
-      if (!/^gemini-[a-z0-9.-]+$/i.test(model)) {
-        fail(`unsupported google image model ${JSON.stringify(model)}; known: gemini-3.1-flash-image-preview, gemini-3-pro-image-preview, gemini-2.5-flash-image`);
-      }
-      url = GOOGLE + "/models/" + model + ":generateContent";
-      body = googleImageBody(model, prompt, options);
-      headers = { "Content-Type": "application/json", "x-goog-api-key": "<redacted>" };
-    } else if (kind === "video") {
-      if (/^gemini-omni-[a-z0-9.-]+$/i.test(model)) {
-        url = GOOGLE + "/interactions";
-        body = googleOmniVideoBody(model, prompt, options);
-        headers = { "Content-Type": "application/json", "x-goog-api-key": "<redacted>" };
-      } else if (/^veo-[a-z0-9.-]+$/i.test(model)) {
-        url = GOOGLE + "/models/" + model + ":predictLongRunning";
-        body = googleVideoBody(model, prompt, options);
-        headers = { "Content-Type": "application/json", "x-goog-api-key": "<redacted>" };
-      } else {
-        fail(`unsupported google video model ${JSON.stringify(model)}; known: gemini-omni-1.2-flash`);
-      }
-    } else {
-      fail("google does not have a music model in nyx-media; music is reapi only");
-    }
   } else {
-    url = OPENAI + "/images/generations";
-    body = openaiImageBody(model, prompt, options);
+    // OpenCode uses the providers the user already connected there: no key, no Authorization header. The
+    // request builders in lib/opencode.js validate the options and shape the server's own route bodies.
+    const opencode = require("./opencode");
+    if (kind === "image") {
+      const built = opencode.buildImageRequest({ model: model, prompt: prompt, options: options });
+      url = built.path;
+      body = built.body;
+    } else if (kind === "video") {
+      const built = opencode.buildVideoRequest({ model: model, prompt: prompt, options: options });
+      url = built.path;
+      body = built.body;
+    } else {
+      fail("opencode has no music model in nyx-media; music is reapi only");
+    }
+    headers = { "Content-Type": "application/json" };
   }
 
   const poll = pollUrlFor(provider, kind, model);
