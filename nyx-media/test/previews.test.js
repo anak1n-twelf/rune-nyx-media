@@ -178,7 +178,10 @@ test("a GIF and a WebP are light stills in the gallery and go whole to the detai
     assert.equal(String(colour), "True", "the first picture of the animation, which is red; the last is blue");
     assert.notEqual(still.toString("latin1", 0, 3), "GIF");
     assert.deepEqual([thumbs[0].original.width, thumbs[0].original.height], [1600, 800]);
-    assert.notEqual(Buffer.from(thumbs[1].bytes).toString("latin1", 0, 4), "RIFF", "decoded by Windows");
+    // Windows Server has no WebP decoder: there the file goes as it is.
+    const reads = String(powershell(["-NoProfile", "-Command", "Add-Type -AssemblyName PresentationCore; try { [void][Windows.Media.Imaging.BitmapDecoder]::Create([Uri]$env:A, 'None', 'OnLoad'); [Console]::Out.Write('yes') } catch { [Console]::Out.Write('no') }"], { A: webp }));
+    if (reads === "yes") assert.notEqual(Buffer.from(thumbs[1].bytes).toString("latin1", 0, 4), "RIFF", "decoded by Windows");
+    else assert.deepEqual(Buffer.from(thumbs[1].bytes), fs.readFileSync(webp), "no decoder: the whole file");
     assert.equal(Buffer.from(thumbs[2].bytes).toString(), "not a webp", "what Windows cannot read goes as it is");
     assert.equal(Buffer.from(full[0].bytes).toString("latin1", 0, 3), "GIF", "with its animation");
   } finally {
